@@ -2,7 +2,7 @@ name: Auto-Sync Upstream and Build Switch NRO
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 0 1 * *'
   workflow_dispatch:
     inputs:
       force_rebuild:
@@ -122,11 +122,8 @@ jobs:
           cv.save(f"{wk}/icon.png", format="PNG")
 
           subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", f"{wk}/app/romfs/key.pem", "-out", f"{wk}/app/romfs/client.pem", "-days", "3650", "-nodes", "-subj", "/CN=NVIDIA GameStream Client"], check=True)
-
-          # Clone ITotalJustice/sphaira for official Sphaira .ini themes
           subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ITotalJustice/sphaira.git", f"{wk}/sphaira"], check=True)
 
-          # Extract ONLY the Switch-ported C protocol library (libnx + mbedtls moonlight-common-c), deleting everything else!
           subprocess.run(["git", "clone", "--depth", "1", "https://github.com/antoinebou12/Artemis-Switch.git", f"{wk}/tmp_src"], check=True)
           subprocess.run(["git", "submodule", "update", "--init", "--recursive", "extern/moonlight-common-c"], cwd=f"{wk}/tmp_src", check=True)
           shutil.copytree(f"{wk}/tmp_src/extern/moonlight-common-c", f"{wk}/mlc")
@@ -157,6 +154,7 @@ jobs:
           cat << 'EOF' > /tmp/nj_sp/app/main.cpp
           #define SDL_MAIN_HANDLED
           #include "nj_gen.h"
+          #include <signal.h>
           #include <switch.h>
           #include <SDL2/SDL.h>
           #include <ft2build.h>
@@ -167,6 +165,7 @@ jobs:
           #include <Limelight.h>
           #include <libavcodec/avcodec.h>
           #include <libavutil/hwcontext.h>
+          int sigaction(int s, const struct sigaction* a, struct sigaction* o) { (void)s; (void)a; (void)o; return 0; }
           }
           #include <sys/stat.h>
           #include <dirent.h>
@@ -556,192 +555,4 @@ jobs:
                       if (kd & HidNpadButton_A) {
                           if (tab == 0) {
                               if (sel == 0) fetch_applist();
-                              else if (sel - 1 < (int)g_apps.size()) launch_app(g_apps.at((size_t)(sel - 1)).second);
-                          } else if (tab == 1) {
-                              if (sel == 0) { SwkbdConfig k; if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_cfg.host);swkbdShow(&k,g_cfg.host,sizeof(g_cfg.host));swkbdClose(&k);g_cfg.save();fetch_applist();} }
-                              else if (sel == 1) fetch_applist();
-                              else if (sel == 2) https_get("/cancel?uniqueid=0123456789ABCDEF");
-                          } else if (tab == 2) {
-                              if (sel == 0) { pop = 0; psel = g_cfg.preset; }
-                              else if (sel == 1) { g_cfg.res = 1 - g_cfg.res; g_cfg.save(); }
-                              else if (sel == 2) { g_cfg.fps = 1 - g_cfg.fps; g_cfg.save(); }
-                              else if (sel == 3) { g_cfg.codec = 1 - g_cfg.codec; g_cfg.save(); }
-                              else if (sel == 4) { g_cfg.bitrate = (g_cfg.bitrate >= 50) ? 10 : g_cfg.bitrate + 5; g_cfg.save(); }
-                              else if (sel == 5) { g_cfg.adaptive_br = !g_cfg.adaptive_br; g_cfg.save(); }
-                              else if (sel == 6) { g_cfg.sgsr_deband = !g_cfg.sgsr_deband; g_cfg.save(); }
-                              else if (sel == 7) { g_cfg.gyro = !g_cfg.gyro; g_cfg.save(); }
-                              else if (sel == 8) { g_cfg.swap_ab = !g_cfg.swap_ab; g_cfg.save(); }
-                              else if (sel == 9) { pop = 1; psel = g_cfg.theme_idx; }
-                          } else if (tab == 4 && sel == 2) run_ota();
-                      }
-                  }
-
-                  SDL_SetRenderDrawColor(g_ren, g_thm.bg.r, g_thm.bg.g, g_thm.bg.b, 255); SDL_RenderClear(g_ren);
-                  fillCard(24, 16, 1232, 58, g_thm.grid);
-                  drawText("Nightjar", 46, 28, 26, g_thm.acc);
-                  drawText("v" NJ_VER "  •  Sphaira Theme Engine", 162, 34, 18, SDL_Color{165, 174, 196, 255});
-                  u32 bat = 100, ip = 0; psmGetBatteryChargePercentage(&bat); nifmGetCurrentIpAddress(&ip);
-                  time_t now = time(nullptr); tm* lt = localtime(&now);
-                  char hbuf[96];
-                  snprintf(hbuf, sizeof(hbuf), "%u.%u.%u.%u  |  %02d:%02d  |  %u%%", ip&255, (ip>>8)&255, (ip>>16)&255, (ip>>24)&255, lt?lt->tm_hour:0, lt?lt->tm_min:0, bat);
-                  fillCard(876, 24, 360, 42, g_thm.sel); strokeCard(876, 24, 360, 42, g_thm.acc);
-                  drawText(hbuf, 1220, 34, 17, g_thm.txt, 336, true);
-
-                  for (int i = 0; i < 5; i++) {
-                      int tx = 24 + i * 248; bool act = (i == tab);
-                      fillCard(tx, 86, 238, 44, act ? g_thm.sel : g_thm.grid);
-                      if (act) strokeCard(tx, 86, 238, 44, g_thm.acc);
-                      drawText(tabs_lbl[i], tx + 20, 96, 19, act ? g_thm.tsel : g_thm.txt, 200);
-                  }
-
-                  auto row = [&](int idx, const char* t, const char* v, const char* s = nullptr) {
-                      int ry = 146 + idx * (s ? 76 : 48), rh = s ? 68 : 43;
-                      bool is_s = (idx == sel && pop < 0);
-                      fillCard(24, ry, 1232, rh, is_s ? g_thm.sel : g_thm.grid);
-                      if (is_s) strokeCard(24, ry, 1232, rh, g_thm.acc);
-                      drawText(t, 48, ry + 10, 20, g_thm.txt, 680);
-                      if (s) drawText(s, 48, ry + 39, 15, SDL_Color{158, 166, 188, 255}, 760);
-                      if (v) drawText(v, 1232, ry + (s ? 21 : 10), 19, g_thm.tsel, 460, true);
-                  };
-
-                  if (tab == 0) {
-                      row(0, "Refresh Host Games List (/applist)", g_cfg.host);
-                      int lim = std::min((int)g_apps.size(), 6);
-                      for (int i = 0; i < lim; i++) row(i + 1, g_apps.at((size_t)i).first.c_str(), "Launch [A]");
-                  } else if (tab == 1) {
-                      row(0, "Host IP / Tailscale Address", g_cfg.host, "Press [A] to edit Sunshine / Apollo / Rubylight IP");
-                      row(1, "Query Paired Host App List", "Fetch :47984", "Uses client.pem in sdmc:/switch/nightjar/");
-                      row(2, "Quit Active Host Session (/cancel)", "Stop Session", "Cleanly closes running game on host PC");
-                  } else if (tab == 2) {
-                      char bs[64]; snprintf(bs, sizeof(bs), "%d Mbps", g_cfg.bitrate);
-                      row(0, "Nightjar Stream Preset", presets_lbl[g_cfg.preset]);
-                      row(1, "Resolution", g_cfg.res ? "1080p (Docked)" : "720p (Handheld)");
-                      row(2, "Frame Rate (Switch 1 Max 60Hz)", g_cfg.fps ? "60 FPS" : "30 FPS");
-                      row(3, "Hardware Video Codec (Tegra X1 NVDEC)", g_cfg.codec ? "HEVC (NVDEC)" : "H.264 (NVDEC)");
-                      row(4, "Target Video Bitrate", bs);
-                      row(5, "Experimental: Adaptive Bitrate", g_cfg.adaptive_br ? "Enabled" : "Off");
-                      row(6, "Experimental: Spatial Upscale & Filter", g_cfg.sgsr_deband ? "Enabled" : "Off");
-                      row(7, "Experimental: 250Hz SixAxis Gyro Aiming", g_cfg.gyro ? "Enabled" : "Off");
-                      row(8, "Swap A/B and X/Y (Xbox Layout)", g_cfg.swap_ab ? "Swapped" : "Nintendo Default");
-                      row(9, "Sphaira Live UI Theme (.ini)", g_thm.name.c_str());
-                  } else if (tab == 3) {
-                      char dm[64]; snprintf(dm, sizeof(dm), "%.2f ms (Direct NV12 GPU)", g_dec_ms.load());
-                      row(0, "Stream Doctor Verdict", "Healthy", "Zero-copy NV12 GPU upload & low-delay NVDEC active");
-                      row(1, "Hardware Decode Frame Time", dm, "Tegra X1 NVTEGRA hardware video engine");
-                      row(2, "Active Sphaira Theme", g_thm.name.c_str(), g_cfg.theme_path);
-                  } else {
-                      row(0, "Nightjar — Game Streaming Client", "v" NJ_VER, "Author: Ramazan Kara • https://github.com/RamazanKara/nightjar");
-                      row(1, "Switch UI & .ini Theme Architecture", "Sphaira Engine", "Adapted from ITotalJustice/sphaira (GPL-3.0)");
-                      row(2, "Update Nightjar Switch Build", NJ_GH_REPO, "Press [A] or [Y] to download latest nightjar.nro");
-                  }
-
-                  if (pop >= 0) {
-                      fillCard(200, 140, 880, 440, SDL_Color{12, 15, 24, 250}); strokeCard(200, 140, 880, 440, g_thm.acc);
-                      drawText(pop == 0 ? "Select Nightjar Stream Preset" : "Select Sphaira .ini Theme", 232, 160, 22, g_thm.acc);
-                      int cnt = (pop == 0) ? 5 : std::min((int)themes.size(), 7);
-                      if (psel >= cnt) psel = std::max(0, cnt - 1);
-                      for (int i = 0; i < cnt; i++) {
-                          bool ps = (i == psel);
-                          fillCard(228, 206 + i * 48, 824, 42, ps ? g_thm.sel : g_thm.grid);
-                          if (ps) strokeCard(228, 206 + i * 48, 824, 42, g_thm.acc);
-                          drawText(pop == 0 ? presets_lbl[i] : themes.at((size_t)i).c_str(), 248, 215 + i * 48, 18, ps ? g_thm.tsel : g_thm.txt, 780);
-                      }
-                  }
-
-                  fillCard(24, 646, 1232, 56, g_thm.grid);
-                  drawText(g_status.c_str(), 44, 663, 17, g_thm.txt, 720);
-                  drawText("[L/R] Tabs   [A] Select   [X] Refresh   [Y] Update   [+] Quit", 1236, 663, 16, g_thm.acc, 490, true);
-                  SDL_RenderPresent(g_ren);
-              }
-
-              hidStopSixAxisSensor(gyro_h);
-              if (vid_tex) SDL_DestroyTexture(vid_tex);
-              SDL_DestroyRenderer(g_ren); SDL_DestroyWindow(win); SDL_Quit();
-              if (g_face) FT_Done_Face(g_face); FT_Done_FreeType(g_ft);
-              curl_global_cleanup(); plExit(); psmExit(); nifmExit(); socketExit(); romfsExit();
-              return 0;
-          }
-          EOF
-
-      - name: Compile NRO in devkitPro and Publish Release
-        if: steps.prep.outputs.build == 'true'
-        shell: python3 {0}
-        run: |
-          import json, os, shutil, subprocess, zipfile
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          ws = os.environ["GITHUB_WORKSPACE"]
-          ref = os.environ.get("GITHUB_REF_NAME", "main")
-          wk = "/tmp/nj_sp"
-          with open(f"{wk}/meta.json") as fm:
-              meta = json.load(fm)
-          tag, ver, rel, hw_excl = meta["tag"], meta["ver"], meta["rel"], meta["excl"]
-
-          sh = "\n".join([
-              "#!/bin/bash", "set -ex", "export DEVKITPRO=/opt/devkitpro",
-              "export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/portlibs/switch/bin:/usr/local/bin:/usr/bin:/bin",
-              "export CMAKE_POLICY_VERSION_MINIMUM=3.5",
-              "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates",
-              "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
-              'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
-              "dkp-pacman -Sy --noconfirm || true",
-              "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d uam; do dkp-pacman -S --needed --noconfirm $p || true; done",
-              "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true",
-              "rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
-              "# Build Switch-ported moonlight-common-c + enet static archives",
-              "cd /work/mlc",
-              "cat << 'CMEOF' > CMakeLists_nx.txt",
-              "cmake_minimum_required(VERSION 3.10)",
-              "project(mlc_nx C)",
-              "add_definitions(-D__SWITCH__ -DHAS_SOCKLEN_T -DUSE_MBEDTLS)",
-              "include_directories(/opt/devkitpro/libnx/include /opt/devkitpro/portlibs/switch/include enet/include src)",
-              "add_subdirectory(. mlc_sub)",
-              "CMEOF",
-              "if cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc); then",
-              "  MLC_LIBS=$(find /work/mlc/build -name '*.a')",
-              "else",
-              "  mkdir -p /work/mlc/raw_obj",
-              "  for cf in enet/*.c src/*.c; do aarch64-none-elf-gcc -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -D__SWITCH__ -DHAS_SOCKLEN_T -DUSE_MBEDTLS -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -Ienet/include -Isrc -c \"$cf\" -o \"/work/mlc/raw_obj/$(basename $cf).o\"; done",
-              "  aarch64-none-elf-ar rcs /work/mlc/libmlc_nx.a /work/mlc/raw_obj/*.o",
-              "  MLC_LIBS=/work/mlc/libmlc_nx.a",
-              "fi",
-              "cd /work/app",
-              "LINK_ARCHIVES=''",
-              "for ln in SDL2 freetype harfbuzz bz2 png16 png z zstd curl nghttp2 mbedtls mbedx509 mbedcrypto avcodec avutil swresample swscale opus expat dav1d vpx theoraenc theoradec vorbisenc vorbis ogg mp3lame ass fribidi GLESv2 EGL glapi drm_nouveau deko3d; do",
-              "  if [ -f \"/opt/devkitpro/portlibs/switch/lib/lib${ln}.a\" ] || [ -f \"/opt/devkitpro/libnx/lib/lib${ln}.a\" ]; then LINK_ARCHIVES=\"$LINK_ARCHIVES -l${ln}\"; fi",
-              "done",
-              "aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE \\",
-              "  -I/work/app -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include \\",
-              "  main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib \\",
-              "  -Wl,--start-group $MLC_LIBS $LINK_ARCHIVES -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
-              f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp',
-              "elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs",
-              "chmod -R a+rwX /work", ""
-          ])
-          with open(f"{wk}/b.sh", "w") as fsh:
-              fsh.write(sh)
-          os.chmod(f"{wk}/b.sh", 0o755)
-          subprocess.run(["docker", "run", "--rm", "-v", f"{wk}:/work", "-w", "/work", "devkitpro/devkita64:latest", "/bin/bash", "/work/b.sh"], check=True)
-
-          nro_s = f"{ws}/nightjar.nro"
-          shutil.copy2(f"{wk}/nightjar.nro", nro_s)
-          sgh = json.dumps({"url": f"https://api.github.com/repos/{repo}/releases", "assets": [{"name": "nightjar-switch.zip", "path": "/"}, {"name": "nightjar.nro", "path": "/switch/nightjar/nightjar.nro"}]}, indent=2)
-          inf = json.dumps({"title": "Nightjar", "author": "Ramazan Kara", "category": "app", "version": ver, "url": "https://github.com/RamazanKara/nightjar", "license": "GPL-3.0", "description": f"Nightjar {tag} for Nintendo Switch (Sphaira UI)"}, indent=2)
-          man = "U: switch/nightjar/nightjar.nro\nU: switch/nightjar/themes/nightjar_dusk.ini\nU: switch/.get/packages/nightjar/icon.png\nU: config/sphaira/github/nightjar.json\n"
-          zp_s = f"{ws}/nightjar-switch.zip"
-          with zipfile.ZipFile(zp_s, "w", zipfile.ZIP_DEFLATED) as zf:
-              zf.write(nro_s, "switch/nightjar/nightjar.nro")
-              zf.write(f"{wk}/icon.png", "switch/.get/packages/nightjar/icon.png")
-              for fn_t in os.listdir(f"{wk}/app/romfs/themes"):
-                  if fn_t.endswith(".ini"):
-                      zf.write(f"{wk}/app/romfs/themes/{fn_t}", f"switch/nightjar/themes/{fn_t}")
-              zf.writestr("config/sphaira/github/nightjar.json", sgh)
-              zf.writestr("switch/.get/packages/nightjar/info.json", inf)
-              zf.writestr("switch/.get/packages/nightjar/manifest.install", man)
-              zf.writestr("info.json", inf)
-
-          excl = ", ".join(hw_excl) if hw_excl else "None"
-          notes = f"Sphaira-UI Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Included: Live Sphaira .ini theme UI, direct NV12 GPU + NVTEGRA (H.264/HEVC) low-delay decode, Opus audio, SixAxis gyro.\n- Excluded by Switch 1 hardware: {excl}."
-          subprocess.run(["gh", "release", "delete", rel, "--repo", repo, "--yes", "--cleanup-tag"], check=False)
-          subprocess.run(["gh", "release", "create", rel, "--repo", repo, "--target", ref, zp_s, nro_s, "--title", f"Nightjar {tag} (Nintendo Switch)", "--notes", notes], check=True)
-# === END OF WORKFLOW ===
+                              else if (sel - 1 < 
