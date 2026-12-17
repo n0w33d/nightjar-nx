@@ -1,0 +1,118 @@
+name: Auto-Sync Upstream and Build Switch NRO
+on:
+  schedule:
+    - cron: '0 0 1 * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild even if release exists'
+        required: false
+        default: true
+        type: boolean
+permissions:
+  contents: write
+jobs:
+  sync-and-build-nro:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      FORCE_REBUILD: ${{ inputs.force_rebuild }}
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Install Host Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends git librsvg2-bin python3-pil curl openssl
+      - name: Build Sphaira-UI Nightjar NRO and Publish
+        shell: python3 {0}
+        run: |
+          import json, os, shutil, subprocess, sys, urllib.request, zipfile
+          from PIL import Image
+
+          def walk_s(b):
+            return sorted(os.path.join(r,f) for r,_,fs in os.walk(b,followlinks=False) if ".git" not in r for f in fs if not os.path.islink(os.path.join(r,f)))
+
+          repo, ev = os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
+          force = False if ev == "schedule" else (os.environ.get("FORCE_REBUILD", "true").strip().lower() != "false")
+          tok = os.environ.get("GH_TOKEN", "")
+          hd = {"User-Agent": "nj-nx", "Accept": "application/vnd.github+json"}
+          if tok: hd["Authorization"] = f"Bearer {tok}"
+
+          tag = ""
+          try:
+            tag = (json.loads(urllib.request.urlopen(urllib.request.Request("https://api.github.com/repos/RamazanKara/nightjar/releases/latest", headers=hd), timeout=20).read().decode()).get("tag_name") or "").strip()
+          except Exception: pass
+          if not tag:
+            ls = subprocess.check_output(["git","ls-remote","--tags","--refs","--sort=v:refname","https://github.com/RamazanKara/nightjar.git","v*"], text=True).splitlines()
+            tgs = [l.split("refs/tags/")[-1].strip() for l in ls if all(x not in l for x in ("-rc","-test","-alpha","-beta"))]
+            tag = tgs[-1] if tgs else "v7.9.5"
+
+          ver, rel = tag.lstrip("v"), f"{tag}-switch"
+          if subprocess.run(["gh","release","view",rel,"--repo",repo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 and not force:
+            sys.exit(0)
+
+          wk = "/tmp/nj_sp"
+          shutil.rmtree(wk, ignore_errors=True)
+          os.makedirs(f"{wk}/app/romfs/themes", exist_ok=True)
+
+          subprocess.run(["git","clone","--depth","1","--branch",tag,"https://github.com/RamazanKara/nightjar.git",f"{wk}/up"], check=True)
+          org_r, org_g, org_b = 242, 169, 59
+          corp = []
+          for p in walk_s(f"{wk}/up"):
+            if os.path.basename(p.lower()) == "ic_launcher.png" and "xxxhdpi" in p.lower():
+              try:
+                r,g,b,a = Image.open(p).convert("RGBA").resize((256,256)).getpixel((128,36))
+                if a > 230 and r > 180 and r > g: org_r, org_g, org_b = r, g, b
+              except Exception: pass
+            elif p.endswith((".rs",".kt",".xml")) and os.path.getsize(p) < 200000:
+              with open(p, errors="ignore") as fi: corp.append(fi.read().lower())
+          up_t = "\n".join(corp)
+          hw_excl = [l for k,l in (("pyrowave","PyroWave"),("av1","AV1 HW decode"),("hdr","HDR10/DV"),("120",">60Hz/VRR"),("444","YUV 4:4:4")) if k in up_t]
+          shutil.rmtree(f"{wk}/up", ignore_errors=True)
+
+          with open(f"{wk}/b.svg", "w") as fs:
+            fs.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600"><path fill="#000000" d="M 538,278 L 508,272 C 492,254 464,250 440,262 C 424,270 410,275 394,274 C 362,202 288,132 152,98 C 210,152 254,214 268,276 C 190,280 108,292 46,310 L 124,318 L 64,352 C 142,344 210,330 268,316 C 254,376 218,434 162,486 C 264,452 350,384 396,310 C 438,308 476,298 506,286 L 538,278 Z"/></svg>')
+          subprocess.run(["rsvg-convert","-w","1024","-h","1024",f"{wk}/b.svg","-o",f"{wk}/b.png"], check=True)
+          bm = Image.open(f"{wk}/b.png").convert("RGBA").getchannel("A")
+          cr = bm.crop(bm.getbbox()); cw, ch = cr.size
+          cv = Image.new("RGBA", (256,256), (org_r,org_g,org_b,255))
+          sc = min(215.0/cw, 215.0/ch); nw, nh = max(1,round(cw*sc)), max(1,round(ch*sc))
+          ly = Image.new("RGBA", (nw,nh), (14,15,20,0)); ly.putalpha(cr.resize((nw,nh), Image.Resampling.LANCZOS))
+          cv.alpha_composite(ly, ((256-nw)//2, (256-nh)//2))
+          cv.convert("RGB").save(f"{wk}/app/icon.jpg", format="JPEG", quality=95, optimize=False, progressive=False, subsampling=2)
+          cv.save(f"{wk}/icon.png", format="PNG")
+
+          subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
+          subprocess.run(["git","clone","--depth","1","https://github.com/ITotalJustice/sphaira.git",f"{wk}/sphaira"], check=True)
+          subprocess.run(["git","clone","--depth","1","--recurse-submodules","https://github.com/XITRIX/moonlight-common-c.git",f"{wk}/mlc"], check=True)
+
+          for p in walk_s(f"{wk}/sphaira"):
+            if p.endswith(".ini") and "theme" in p.lower(): shutil.copy2(p, os.path.join(f"{wk}/app/romfs/themes", os.path.basename(p)))
+          hx = f"{org_r:02x}{org_g:02x}{org_b:02x}"
+          for fn, tx in (("nightjar_dusk.ini",f"[meta]\nname=Nightjar Dusk\n[theme]\nbackground=0x0a0c14ff\ngrid=0x171d2dd8\nselected=0x222a42ff\nselected_overlay=0x{hx}ff\ntext=0xf3f5faff\ntext_selected=0x{hx}ff\n"),("sphaira_abyss.ini","[meta]\nname=Sphaira Abyss\n[theme]\nbackground=0x0f111aff\ngrid=0x141838d0\nselected=0x1c2252ff\nselected_overlay=0x529cffff\ntext=0xffbc41ff\ntext_selected=0x529cffff\n")):
+            with open(f"{wk}/app/romfs/themes/{fn}", "w") as ft: ft.write(tx)
+
+          svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h", errors="ignore").read() else 0
+          cpp = "\n".join([
+            '#define SDL_MAIN_HANDLED', f'#define NJ_VER "{ver}"', f'#define NJ_GH "{repo}"',
+            '#include <signal.h>','#include <switch.h>','#include <SDL2/SDL.h>','#include <ft2build.h>','#include FT_FREETYPE_H','#include <curl/curl.h>','#include <opus/opus.h>',
+            'extern "C"{#include <Limelight.h>','#include <libavcodec/avcodec.h>','#include <libavutil/hwcontext.h>','int sigaction(int s,const struct sigaction* a,struct sigaction* o){(void)s;(void)a;(void)o;return 0;}}',
+            '#include <sys/stat.h>','#include <dirent.h>','#include <unistd.h>','#include <time.h>','#include <ctype.h>','#include <atomic>','#include <mutex>','#include <string>','#include <vector>','#include <unordered_map>','#include <algorithm>',
+            f'struct SpT{{std::string nm="Nightjar Dusk";SDL_Color bg{{10,12,20,255}},gd{{23,29,45,216}},sl{{34,42,66,255}},ac{{{org_r},{org_g},{org_b},255}},tx{{243,245,250,255}},ts{{{org_r},{org_g},{org_b},255}};',
+            'static SDL_Color hx(const char* v,SDL_Color d){while(*v&&(*v==32||*v==9||*v==61))v++;if(*v==48&&(*(v+1)==120||*(v+1)==88))v+=2;else if(*v==35)v++;unsigned long h=strtoul(v,0,16);size_t n=0;while(isxdigit((unsigned char)*(v+n)))n++;return n>=8?SDL_Color{(Uint8)(h>>24),(Uint8)(h>>16),(Uint8)(h>>8),(Uint8)h}:(n>=6?SDL_Color{(Uint8)(h>>16),(Uint8)(h>>8),(Uint8)h,255}:d);}',
+            'bool ld(const char* p){FILE* f=fopen(p,"r");if(!f)return false;char ln[256];while(fgets(ln,256,f)){char* s=ln;while(*s==32||*s==9)s++;if(*s==59||*s==35||*s==91||!*s||*s==10)continue;char* q=strchr(s,61);if(!q)continue;*q=0;char* e=q-1;while(e>s&&(*e==32||*e==9))*e--=0;char* v=q+1;if(char* n=strpbrk(v,"\\r\\n"))*n=0;if(!strcmp(s,"name"))nm=v;else if(!strcmp(s,"background"))bg=hx(v,bg);else if(!strcmp(s,"grid"))gd=hx(v,gd);else if(!strcmp(s,"selected"))sl=hx(v,sl);else if(!strcmp(s,"selected_overlay"))ac=hx(v,ac);else if(!strcmp(s,"text"))tx=hx(v,tx);else if(!strcmp(s,"text_selected"))ts=hx(v,ts);}fclose(f);return true;}}static g_t;',
+            'struct Cfg{int pr=0,res=0,fps=1,cod=1,br=20,ti=0;bool abr=true,flt=true,gyr=true,swp=false;char host[64]="192.168.1.100",tp[128]="romfs:/themes/nightjar_dusk.ini";',
+            'void setP(int p){pr=p;res=(p==3)?1:0;fps=1;cod=1;br=(p==0)?25:(p==1?20:(p==2?18:(p==3?35:10)));flt=(p!=4);sv();}',
+            'void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/state.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}',
+            'void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/state.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}}static g_c;',
+            'struct GI{SDL_Texture* t=0;int w=0,h=0,l=0,tp=0,ad=0;};static std::unordered_map<uint32_t,GI> g_g;static FT_Library g_ft;static FT_Face g_fc;static SDL_Renderer* g_r=0;',
+            'static const GI& glf(int px,unsigned char c){uint32_t k=((uint32_t)px<<16)|c;auto it=g_g.find(k);if(it!=g_g.end())return it->second;GI g{};FT_Set_Pixel_Sizes(g_fc,0,(FT_UInt)px);if(!FT_Load_Char(g_fc,c,FT_LOAD_RENDER)){auto s=g_fc->glyph;g.w=s->bitmap.width;g.h=s->bitmap.rows;g.l=s->bitmap_left;g.tp=s->bitmap_top;g.ad=s->advance.x>>6;if(g.w>0&&g.h>0)if(SDL_Surface* sf=SDL_CreateRGBSurfaceWithFormat(0,g.w,g.h,32,SDL_PIXELFORMAT_RGBA32)){Uint32* d=(Uint32*)sf->pixels;for(int r=0;r<g.h;r++)for(int x=0;x<g.w;x++)d[r*g.w+x]=SDL_MapRGBA(sf->format,255,255,255,s->bitmap.buffer[r*s->bitmap.pitch+x]);g.t=SDL_CreateTextureFromSurface(g_r,sf);if(g.t)SDL_SetTextureBlendMode(g.t,SDL_BLENDMODE_BLEND);SDL_FreeSurface(sf);}}return g_g.emplace(k,g).first->second;}',
+            'static void box(int x,int y,int w,int h,SDL_Color c,bool bd=false,SDL_Color bc={}){SDL_SetRenderDrawBlendMode(g_r,SDL_BLENDMODE_BLEND);SDL_SetRenderDrawColor(g_r,c.r,c.g,c.b,c.a);SDL_Rect a{x+6,y,w-12,h},b{x,y+6,w,h-12},m{x+2,y+2,w-4,h-4};SDL_RenderFillRect(g_r,&a);SDL_RenderFillRect(g_r,&b);SDL_RenderFillRect(g_r,&m);if(bd){SDL_SetRenderDrawColor(g_r,bc.r,bc.g,bc.b,bc.a);for(int i=0;i<2;i++){SDL_Rect r{x+i,y+i,w-2*i,h-2*i};SDL_RenderDrawRect(g_r,&r);}}}',
+            'static void txt(const char* s0,int x,int y,int px,SDL_Color c,int mw=0,bool ra=false){if(!s0||!*s0||!g_fc)return;std::string s(s0);int tw=0;for(char ch:s)tw+=glf(px,(unsigned char)ch).ad;if(mw>0&&tw>mw){while(s.size()>3&&tw>mw-px){tw-=glf(px,(unsigned char)s.back()).ad;s.pop_back();}s+="...";tw+=glf(px,46).ad*3;}if(ra)x-=tw;for(char ch:s){const auto& g=glf(px,(unsigned char)ch);if(g.t){SDL_SetTextureColorMod(g.t,c.r,c.g,c.b);SDL_SetTextureAlphaMod(g.t,c.a);SDL_Rect d{x+g.l,y+px-g.tp,g.w,g.h};SDL_RenderCopy(g_r,g.t,0,&d);}x+=g.ad;}}',
+            'static std::atomic<bool> g_st{false};static std::atomic<float> g_ms{1.6f};static std::mutex g_mx;static std::vector<uint8_t> g_yp,g_uv;static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280;static bool g_vd=false;',
+            'static std::string g_msg="Ready — Select App on Home or Set PC Host IP";static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};',
+            'static AVCodecContext* s_vc=0;static AVBufferRef* s_hw=0;static AVFrame *s_f1=0,*s_f2=0;static AVPacket* s_pk=0;static OpusDecoder* s_op=0;static SDL_AudioDeviceID s_ad=0;',
+            'static int vs(int vf,int w,int h,int,void*,int){g_vw=w;g_vh=h;bool hv=(vf&256)!=0;const AVCodec* d=avcodec_find_decoder_by_name(hv?"hevc_nvtegra":"h264_nvtegra");if(!d)d=avcodec_find_decoder_by_name(hv?"hevc_nvdec":"h264_nvdec");if(!d)d=avcodec_find_decoder(hv?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264);if(!d)return -1;s_vc=avcodec_alloc_context3(d);s_vc->width=w;s_vc->height=h;s_vc->flags|=AV_CODEC_FLAG_LOW_DELAY;AVHWDeviceType ht=av_hwdevice_find_type_by_name("nvtegra");if(ht!=AV_HWDEVICE_TYPE_NONE&&!av_hwdevice_ctx_create(&s_hw,ht,0,0,0))s_vc->hw_device_ctx=av_buffer_ref(s_hw);if(avcodec_open2(s_vc,d,0)<0)return -2;s_f1=av_frame_alloc();s_f2=av_frame_alloc();s_pk=av_packet_alloc();return 0;}',
+            'static void vc(void){if(s_pk)av_packet_free(&s_pk);if(s_f1)av_frame_free(&s_f1);if(s_f2)av_frame_free(&s_f2);if(s_vc)avcodec_free_context(&s_vc);if(s_hw)av_buffer_unref(&s_hw);}',
+            'static int vu(PDECODE_UNIT du){if(!s_vc)return DR_OK;u64 t0=armGetSystemTick();std::vector<uint8_t> b(du->fullLength+AV_INPUT_BUFFER_PADDING_SIZE,0);size_t o=0;for(PLENTRY e=du->bufferList;e;e=e->next){memcpy(b.data()+o,e->data,e->length);o+=e->length;}s_pk->data=b.data();s_pk->size=o;if(!avcodec_send_packet(s_vc,s_pk)&&!avcodec_receive_frame(s_vc,s_f1)){AVFrame* sr=(s_f1->hw_frames_ctx&&!av_hwframe_transfer_data(s_f2,s_f1,0))?s_f2:s_f1;std::lock_guard<std::mutex> lk(g_mx);g_ys=sr->linesize[0];g_us=sr->linesize[1];if(sr->data[0]&&sr->data[1]){g_yp.assign(sr->data[0],sr->data[0]+(size_t)g_ys*sr->height);g_uv.assign(sr->data[1],sr->data[1]+(size_t)g_us*(sr->height/2));g_vd=true;}g_ms.store((float)armTicksToNs(armGetSystemTick()-t0)/1e6f);}return DR_OK;}',
+            'static int ai(int,const POPUS_MULTISTREAM_CONFIGURATION op,void*,int){int e=0;s_op=opus_decoder_create(op->sampleRate,op->channelCount,&e);SDL_AudioSpec w{},h{};w.freq=op->sampleRate;w.format=AUDIO_S16SYS;w.channels=op->ch
