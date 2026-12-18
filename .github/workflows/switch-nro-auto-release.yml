@@ -79,7 +79,7 @@ jobs:
           return cv
         mk_ico(256,(org_r,org_g,org_b,255),(14,15,20)).convert("RGB").save(f"{wk}/app/icon.jpg",format="JPEG",quality=95,subsampling=2)
         mk_ico(256,(org_r,org_g,org_b,255),(14,15,20)).save(f"{wk}/icon.png",format="PNG")
-        mk_ico(96,(0,0,0,0),(org_r,org_g,org_b)).save(f"{wk}/app/romfs/logo.png",format="PNG")
+        mk_ico(84,(0,0,0,0),(org_r,org_g,org_b)).save(f"{wk}/app/romfs/logo.png",format="PNG")
 
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
         subprocess.run(["git","clone","--depth","1","https://github.com/XorTroll/Plutonium.git",f"{wk}/pu"], check=True)
@@ -97,8 +97,11 @@ jobs:
 
         svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read() else 0
         menu_h = open(f"{wk}/pu/Plutonium/include/pu/ui/elm/elm_Menu.hpp",errors="ignore").read()
+        app_h = open(f"{wk}/pu/Plutonium/include/pu/ui/ui_Application.hpp",errors="ignore").read()
         mcol = "ly->menu->SetItemsColor(Color::FromHex(g_t.cd));" if "SetItemsColor(" in menu_h else ""
-        open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MCOL {mcol}\n')
+        app_init = "app->Initialize();" if "Initialize(" in app_h else ""
+        print("Detected Plutonium Application init call:", app_init)
+        open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MCOL {mcol}\n#define NJ_APP_INIT {app_init}\n')
 
         cpp = r'''#include "nj_gen.h"
         #include <pu/Plutonium>
@@ -143,7 +146,7 @@ jobs:
         } static g_c;
         static std::atomic<bool> g_st{false}; static std::atomic<float> g_ms{1.6f}; static std::mutex g_mx;
         static std::vector<uint8_t> g_yp,g_uv; static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280; static bool g_vd=false;
-        static std::string g_msg="Ready — Select a Host App or Press [L/R] to Switch Views";
+        static std::string g_msg="Ready — Select a Host App or Press [L/R] to Switch Tabs";
         static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};
         static std::vector<std::string> g_ths;
         static AVCodecContext* s_vc=0; static AVBufferRef* s_hw=0; static AVFrame *s_f1=0,*s_f2=0; static AVPacket* s_pk=0;
@@ -178,7 +181,7 @@ jobs:
           CONNECTION_LISTENER_CALLBACKS l;LiInitializeConnectionCallbacks(&l);l.connectionTerminated=ct;
           if(LiStartConnection(&si,&sc,&l,&v,&a,0,0,0,0)!=0){g_msg="Handshake failed — verify PC host is paired & awake";return;}
           g_st.store(true); SDL_Renderer* sr=render::GetMainRenderer(); SDL_Texture* vt=0; int tw=0,th=0;
-          PadState pad; padInitializeAny(&pad); HidSixAxisSensorHandle gh; hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld); hidStartSixAxisSensor(gh);
+          PadState pad; padInitializeDefault(&pad); HidSixAxisSensorHandle gh; hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld); hidStartSixAxisSensor(gh);
           while(appletMainLoop()&&g_st.load()){
             padUpdate(&pad); u64 kh=padGetButtons(&pad); HidAnalogStickState ls=padGetStickPos(&pad,0),rs=padGetStickPos(&pad,1);
             if((kh&HidNpadButton_Minus)&&(kh&HidNpadButton_Plus)){LiStopConnection();g_st.store(false);break;}
@@ -198,22 +201,25 @@ jobs:
         static void ota(){CURL* c=curl_easy_init();if(!c)return;if(FILE* fp=fopen("sdmc:/switch/nightjar/nightjar.nro.tmp","wb")){curl_easy_setopt(c,CURLOPT_URL,"https://github.com/" NJ_GH "/releases/latest/download/nightjar.nro");curl_easy_setopt(c,CURLOPT_USERAGENT,"nj-nx");curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,0L);curl_easy_setopt(c,CURLOPT_TIMEOUT,60L);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wf);curl_easy_setopt(c,CURLOPT_WRITEDATA,fp);CURLcode r=curl_easy_perform(c);fclose(fp);if(r==CURLE_OK){remove("sdmc:/switch/nightjar/nightjar.nro");rename("sdmc:/switch/nightjar/nightjar.nro.tmp","sdmc:/switch/nightjar/nightjar.nro");g_msg="Updated nightjar.nro! Press [+] to restart.";}else{remove("sdmc:/switch/nightjar/nightjar.nro.tmp");g_msg="OTA download failed.";}}curl_easy_cleanup(c);}
         class NjLayout : public Layout {
         public:
-          Rectangle::Ref topBar, accentLine, botBar; Image::Ref logo;
-          TextBlock::Ref titleTxt, subTxt, hudTxt, statusTxt, hintTxt; Menu::Ref menu;
+          Rectangle::Ref topBar, tabBar, tabInd, botBar; Image::Ref logo;
+          TextBlock::Ref titleTxt, subTxt, tabsTxt, hudTxt, statusTxt, hintTxt; Menu::Ref menu;
           NjLayout() : Layout() {
             this->SetBackgroundColor(Color::FromHex(g_t.bg));
-            topBar = Rectangle::New(0,0,1920,118,Color::FromHex(g_t.cd));
-            accentLine = Rectangle::New(0,118,1920,4,Color::FromHex(g_t.ac));
+            topBar = Rectangle::New(0,0,1920,108,Color::FromHex(g_t.cd));
+            tabBar = Rectangle::New(0,108,1920,64,Color::FromHex(g_t.bg));
+            tabInd = Rectangle::New(60,166,260,5,Color::FromHex(g_t.ac));
             botBar = Rectangle::New(0,992,1920,88,Color::FromHex(g_t.cd));
-            logo = Image::New(36,16,pu::sdl2::TextureHandle::New(render::LoadImageFromFile("romfs:/logo.png")));
-            titleTxt = TextBlock::New(148,22,"Nightjar"); titleTxt->SetColor(Color::FromHex(g_t.ac));
-            subTxt = TextBlock::New(150,68,"v" NJ_VER "  •  Plutonium / uLaunch UI"); subTxt->SetColor(Color::FromHex(g_t.tx));
-            hudTxt = TextBlock::New(1380,42,"Switch Ready"); hudTxt->SetColor(Color::FromHex(g_t.ac));
-            menu = Menu::New(60,148,1800,Color::FromHex(g_t.cd),Color::FromHex(g_t.fc),96,8);
+            this->Add(topBar); this->Add(tabBar); this->Add(tabInd); this->Add(botBar);
+            auto ltex = render::LoadImageFromFile("romfs:/logo.png");
+            if(ltex){ logo = Image::New(36,12,pu::sdl2::TextureHandle::New(ltex)); this->Add(logo); }
+            titleTxt = TextBlock::New(138,18,"Nightjar"); titleTxt->SetColor(Color::FromHex(g_t.ac));
+            subTxt = TextBlock::New(140,62,"v" NJ_VER "  •  Plutonium UI"); subTxt->SetColor(Color::FromHex(g_t.tx));
+            tabsTxt = TextBlock::New(72,122,"Home          PCs & Pairing          Presets & Settings          Stream Doctor          About"); tabsTxt->SetColor(Color::FromHex(g_t.tx));
+            hudTxt = TextBlock::New(1360,38,"Switch Ready"); hudTxt->SetColor(Color::FromHex(g_t.ac));
+            menu = Menu::New(60,184,1800,Color::FromHex(g_t.cd),Color::FromHex(g_t.fc),92,8);
             statusTxt = TextBlock::New(48,1018,g_msg); statusTxt->SetColor(Color::FromHex(g_t.tx));
-            hintTxt = TextBlock::New(1120,1018,"[L/R] Views   [A] Select   [X] Refresh   [Y] Update   [+] Quit"); hintTxt->SetColor(Color::FromHex(g_t.ac));
-            this->Add(topBar); this->Add(accentLine); this->Add(botBar); this->Add(logo);
-            this->Add(titleTxt); this->Add(subTxt); this->Add(hudTxt); this->Add(menu); this->Add(statusTxt); this->Add(hintTxt);
+            hintTxt = TextBlock::New(1120,1018,"[L/R] Tabs   [A] Select   [X] Refresh   [Y] Update   [+] Quit"); hintTxt->SetColor(Color::FromHex(g_t.ac));
+            this->Add(titleTxt); this->Add(subTxt); this->Add(tabsTxt); this->Add(hudTxt); this->Add(menu); this->Add(statusTxt); this->Add(hintTxt);
           }
           PU_SMART_CTOR(NjLayout)
         };
@@ -223,9 +229,9 @@ jobs:
           using Application::Application;
           PU_SMART_CTOR(NjApp)
           void applyTheme(){
-            ly->SetBackgroundColor(Color::FromHex(g_t.bg)); ly->topBar->SetColor(Color::FromHex(g_t.cd));
-            ly->accentLine->SetColor(Color::FromHex(g_t.ac)); ly->botBar->SetColor(Color::FromHex(g_t.cd));
-            ly->titleTxt->SetColor(Color::FromHex(g_t.ac)); ly->subTxt->SetColor(Color::FromHex(g_t.tx));
+            ly->SetBackgroundColor(Color::FromHex(g_t.bg)); ly->topBar->SetColor(Color::FromHex(g_t.cd)); ly->tabBar->SetColor(Color::FromHex(g_t.bg));
+            ly->tabInd->SetColor(Color::FromHex(g_t.ac)); ly->botBar->SetColor(Color::FromHex(g_t.cd));
+            ly->titleTxt->SetColor(Color::FromHex(g_t.ac)); ly->subTxt->SetColor(Color::FromHex(g_t.tx)); ly->tabsTxt->SetColor(Color::FromHex(g_t.tx));
             ly->hudTxt->SetColor(Color::FromHex(g_t.ac)); ly->statusTxt->SetColor(Color::FromHex(g_t.tx));
             ly->hintTxt->SetColor(Color::FromHex(g_t.ac)); NJ_MCOL ly->menu->SetItemsFocusColor(Color::FromHex(g_t.fc));
           }
@@ -234,8 +240,10 @@ jobs:
           }
           void rebuildMenu(){
             ly->menu->ClearItems();
-            const char* views[] = {"Home — Library","PCs & Pairing","Nightjar Presets & Settings","Stream Doctor","About Nightjar"};
-            ly->subTxt->SetText(std::string("v" NJ_VER "  •  ") + *(views+tab) + "  •  " + g_t.nm);
+            const int ind_x[] = {60, 232, 505, 868, 1150};
+            const int ind_w[] = {110, 205, 290, 215, 120};
+            ly->tabInd->SetX(*(ind_x+tab)); ly->tabInd->SetWidth(*(ind_w+tab));
+            ly->subTxt->SetText(std::string("v" NJ_VER "  •  Theme: ") + g_t.nm);
             const char* pl[] = {"Enthusiast (Ultra-Low Latency)","Smoothest (60Hz Paced)","Balanced (Wi-Fi Safe)","Sharp Detail (1080p + Filter)","Handheld Battery Saver"};
             if(tab==0){
               addItem(std::string("Refresh Host App Library (") + g_c.host + ")", [this](){ fetch_apps(); rebuildMenu(); });
@@ -268,6 +276,14 @@ jobs:
             ly->statusTxt->SetText(g_msg);
           }
           void OnLoad() override {
+            g_c.ld(); mkdir("sdmc:/switch",0777); mkdir("sdmc:/switch/nightjar",0777);
+            if(access("sdmc:/switch/nightjar/client.pem",F_OK)){
+              for(const char* od:{"sdmc:/switch/Moonlight-Switch","sdmc:/switch/Artemis-Switch"})if(DIR* d=opendir(od)){while(dirent* e=readdir(d)){std::string fn(e->d_name),fp=std::string(od)+"/"+fn;if(fn.find("client")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/client.pem");else if(fn.find("key")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/key.pem");}closedir(d);}
+              if(access("sdmc:/switch/nightjar/client.pem",F_OK)){cpf("romfs:/client.pem","sdmc:/switch/nightjar/client.pem");cpf("romfs:/key.pem","sdmc:/switch/nightjar/key.pem");}
+            }
+            g_ths.clear();
+            for(const char* td:{"romfs:/themes","sdmc:/switch/nightjar/themes"})if(DIR* d=opendir(td)){while(dirent* e=readdir(d)){std::string f(e->d_name);if(f.size()>5&&f.substr(f.size()-5)==".json")g_ths.push_back(std::string(td)+"/"+f);}closedir(d);}
+            std::sort(g_ths.begin(),g_ths.end()); g_t.load(g_c.tp);
             ly = NjLayout::New(); rebuildMenu(); this->LoadLayout(ly);
             this->AddRenderCallback([this](){
               static u32 tk=0; if((tk++&63)==0){ u32 bt=100,ip=0; psmGetBatteryChargePercentage(&bt); nifmGetCurrentIpAddress(&ip); time_t nw=time(0); tm* lt=localtime(&nw); enum{HB=96}; char hb[HB]; snprintf(hb,HB,"%u.%u.%u.%u  |  %02d:%02d  |  %u%%",ip&255,(ip>>8)&255,(ip>>16)&255,(ip>>24)&255,lt?lt->tm_hour:0,lt?lt->tm_min:0,bt); ly->hudTxt->SetText(hb); ly->statusTxt->SetText(g_msg); }
@@ -283,17 +299,12 @@ jobs:
         };
         int main(int,char**){
           socketInitializeDefault(); nifmInitialize(NifmServiceType_User); psmInitialize(); curl_global_init(CURL_GLOBAL_DEFAULT);
-          auto ropts = render::RendererInitOptions(SDL_INIT_EVERYTHING, render::RendererHardwareFlags);
+          auto ropts = render::RendererInitOptions(SDL_INIT_VIDEO | SDL_INIT_AUDIO, render::RendererHardwareFlags);
           ropts.UseImage(render::ImgAllFlags); ropts.AddDefaultAllSharedFonts(); ropts.UseRomfs();
           auto ren = render::Renderer::New(ropts);
-          g_c.ld(); mkdir("sdmc:/switch",0777); mkdir("sdmc:/switch/nightjar",0777);
-          if(access("sdmc:/switch/nightjar/client.pem",F_OK)){
-            for(const char* od:{"sdmc:/switch/Moonlight-Switch","sdmc:/switch/Artemis-Switch"})if(DIR* d=opendir(od)){while(dirent* e=readdir(d)){std::string fn(e->d_name),fp=std::string(od)+"/"+fn;if(fn.find("client")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/client.pem");else if(fn.find("key")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/key.pem");}closedir(d);}
-            if(access("sdmc:/switch/nightjar/client.pem",F_OK)){cpf("romfs:/client.pem","sdmc:/switch/nightjar/client.pem");cpf("romfs:/key.pem","sdmc:/switch/nightjar/key.pem");}
-          }
-          for(const char* td:{"romfs:/themes","sdmc:/switch/nightjar/themes"})if(DIR* d=opendir(td)){while(dirent* e=readdir(d)){std::string f(e->d_name);if(f.size()>5&&f.substr(f.size()-5)==".json")g_ths.push_back(std::string(td)+"/"+f);}closedir(d);}
-          std::sort(g_ths.begin(),g_ths.end()); g_t.load(g_c.tp);
-          auto app = NjApp::New(ren); app->ShowWithFadeIn();
+          auto app = NjApp::New(ren);
+          NJ_APP_INIT
+          app->ShowWithFadeIn();
           curl_global_cleanup(); psmExit(); nifmExit(); socketExit(); return 0;
         }
         '''
