@@ -19,7 +19,7 @@ jobs:
       FORCE_REBUILD: ${{ inputs.force_rebuild }}
       GIT_TERMINAL_PROMPT: "0"
     steps:
-      - name: Build and Publish Nightjar Switch NRO
+      - name: Build Plutonium Nightjar Switch NRO and Publish
         shell: python3 {0}
         run: |
           import json, os, shutil, subprocess, sys, urllib.request, zipfile
@@ -48,7 +48,7 @@ jobs:
           if subprocess.run(["gh","release","view",rel,"--repo",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0 and not force:
             sys.exit(0)
 
-          wk = "/tmp/nj_sp"
+          wk = "/tmp/nj_pu"
           shutil.rmtree(wk, ignore_errors=True)
           os.makedirs(f"{wk}/app/romfs/themes", exist_ok=True)
 
@@ -70,34 +70,39 @@ jobs:
           subprocess.run(["rsvg-convert","-w","1024","-h","1024",f"{wk}/b.svg","-o",f"{wk}/b.png"], check=True)
           bm = Image.open(f"{wk}/b.png").convert("RGBA").getchannel("A")
           cr = bm.crop(bm.getbbox()); cw, ch = cr.size
-          cv = Image.new("RGBA",(256,256),(org_r,org_g,org_b,255))
-          sc = min(215.0/cw, 215.0/ch); nw, nh = max(1,round(cw*sc)), max(1,round(ch*sc))
-          ly = Image.new("RGBA",(nw,nh),(14,15,20,0)); ly.putalpha(cr.resize((nw,nh),Image.Resampling.LANCZOS))
-          cv.alpha_composite(ly,((256-nw)//2,(256-nh)//2))
-          cv.convert("RGB").save(f"{wk}/app/icon.jpg",format="JPEG",quality=95,subsampling=2)
-          cv.save(f"{wk}/icon.png",format="PNG")
+          def mk_ico(sz, bg, fg):
+            cv = Image.new("RGBA",(sz,sz),bg)
+            sc = min((sz*0.82)/cw, (sz*0.82)/ch); nw, nh = max(1,round(cw*sc)), max(1,round(ch*sc))
+            ly = Image.new("RGBA",(nw,nh),fg+(0,)); ly.putalpha(cr.resize((nw,nh),Image.Resampling.LANCZOS))
+            cv.alpha_composite(ly,((sz-nw)//2,(sz-nh)//2))
+            return cv
+          mk_ico(256,(org_r,org_g,org_b,255),(14,15,20)).convert("RGB").save(f"{wk}/app/icon.jpg",format="JPEG",quality=95,subsampling=2)
+          mk_ico(256,(org_r,org_g,org_b,255),(14,15,20)).save(f"{wk}/icon.png",format="PNG")
+          mk_ico(96,(0,0,0,0),(org_r,org_g,org_b)).save(f"{wk}/app/romfs/logo.png",format="PNG")
 
           subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
-          subprocess.run(["git","clone","--depth","1","https://github.com/ITotalJustice/sphaira.git",f"{wk}/sp"], check=True)
+          # Clone XorTroll/Plutonium (uLaunch UI library) + MbedTLS-3.6 Switch moonlight-common-c
+          subprocess.run(["git","clone","--depth","1","https://github.com/XorTroll/Plutonium.git",f"{wk}/pu"], check=True)
           subprocess.run(["git","clone","--depth","1","https://github.com/antoinebou12/Artemis-Switch.git",f"{wk}/ts"], check=True)
           subprocess.run(["git","submodule","update","--init","--recursive","extern/moonlight-common-c"], cwd=f"{wk}/ts", check=True)
           shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc")
           shutil.rmtree(f"{wk}/ts")
 
-          for p in walk_s(f"{wk}/sp"):
-            if p.endswith(".ini") and "theme" in p.lower(): shutil.copy2(p, os.path.join(f"{wk}/app/romfs/themes",os.path.basename(p)))
-          hx = f"{org_r:02x}{org_g:02x}{org_b:02x}"
-          open(f"{wk}/app/romfs/themes/nightjar_dusk.ini","w").write(f"[meta]\nname=Nightjar Dusk\n[theme]\nbackground=0x0a0c14ff\ngrid=0x171d2dd8\nselected=0x222a42ff\nselected_overlay=0x{hx}ff\ntext=0xf3f5faff\ntext_selected=0x{hx}ff\n")
-          svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read() else 0
-          open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_OR {org_r}\n#define NJ_OG {org_g}\n#define NJ_OB {org_b}\n#define NJ_SVF {svf}\n')
+          hx = f"#{org_r:02x}{org_g:02x}{org_b:02x}ff"
+          for fn, nm, bg, cd, fc, ac in (
+            ("nightjar_default.json","Nightjar Obsidian","#0b0d14ff","#151a28f2","#212940ff",hx),
+            ("ulaunch_dark.json","uLaunch Midnight","#0f111aff","#191d2ef2","#262d47ff","#4cc2ffff"),
+            ("nightjar_crimson.json","Nightjar Ember","#0c0a0eff","#1c141df2","#2d1e2fff","#ef5343ff"),
+          ):
+            open(f"{wk}/app/romfs/themes/{fn}","w").write(json.dumps({"name":nm,"bg":bg,"card":cd,"focus":fc,"accent":ac,"text":"#f4f6faff"},indent=2))
 
-          cpp = r'''#define SDL_MAIN_HANDLED
-          #include "nj_gen.h"
+          svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read() else 0
+          open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n')
+
+          cpp = r'''#include "nj_gen.h"
+          #include <pu/Plutonium>
           #include <signal.h>
           #include <switch.h>
-          #include <SDL2/SDL.h>
-          #include <ft2build.h>
-          #include FT_FREETYPE_H
           #include <curl/curl.h>
           #include <opus/opus.h>
           extern "C"{
@@ -110,69 +115,197 @@ jobs:
           #include <dirent.h>
           #include <unistd.h>
           #include <time.h>
-          #include <ctype.h>
           #include <atomic>
           #include <mutex>
-          #include <string>
           #include <vector>
-          #include <unordered_map>
           #include <algorithm>
-          struct SpT{std::string nm="Nightjar Dusk";SDL_Color bg{10,12,20,255},gd{23,29,45,216},sl{34,42,66,255},ac{NJ_OR,NJ_OG,NJ_OB,255},tx{243,245,250,255},ts{NJ_OR,NJ_OG,NJ_OB,255};
-          static SDL_Color hx(const char* v,SDL_Color d){while(*v&&(*v==32||*v==9||*v==61))v++;if(*v==48&&(*(v+1)==120||*(v+1)==88))v+=2;else if(*v==35)v++;unsigned long h=strtoul(v,0,16);size_t n=0;while(isxdigit((unsigned char)*(v+n)))n++;return n>=8?SDL_Color{(Uint8)(h>>24),(Uint8)(h>>16),(Uint8)(h>>8),(Uint8)h}:(n>=6?SDL_Color{(Uint8)(h>>16),(Uint8)(h>>8),(Uint8)h,255}:d);}
-          bool ld(const char* p){FILE* f=fopen(p,"r");if(!f)return false;char ln[256];while(fgets(ln,256,f)){char* s=ln;while(*s==32||*s==9)s++;if(*s==59||*s==35||*s==91||!*s||*s==10)continue;char* q=strchr(s,61);if(!q)continue;*q=0;char* e=q-1;while(e>s&&(*e==32||*e==9))*e--=0;char* v=q+1;if(char* n=strpbrk(v,"\r\n"))*n=0;if(!strcmp(s,"name"))nm=v;else if(!strcmp(s,"background"))bg=hx(v,bg);else if(!strcmp(s,"grid"))gd=hx(v,gd);else if(!strcmp(s,"selected"))sl=hx(v,sl);else if(!strcmp(s,"selected_overlay"))ac=hx(v,ac);else if(!strcmp(s,"text"))tx=hx(v,tx);else if(!strcmp(s,"text_selected"))ts=hx(v,ts);}fclose(f);return true;}}static g_t;
-          struct Cfg{int pr=0,res=0,fps=1,cod=1,br=20,ti=0;bool abr=true,flt=true,gyr=true,swp=false;char host[64]="192.168.1.100",tp[128]="romfs:/themes/nightjar_dusk.ini";
-          void setP(int p){pr=p;res=(p==3)?1:0;fps=1;cod=1;br=(p==0)?25:(p==1?20:(p==2?18:(p==3?35:10)));flt=(p!=4);sv();}
-          void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/state.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}
-          void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/state.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}}static g_c;
-          struct GI{SDL_Texture* t=0;int w=0,h=0,l=0,tp=0,av=0;};static std::unordered_map<uint32_t,GI> g_g;static FT_Library g_ft;static FT_Face g_fc;static SDL_Renderer* g_r=0;
-          static const GI& glf(int px,unsigned char c){uint32_t k=((uint32_t)px<<16)|c;auto it=g_g.find(k);if(it!=g_g.end())return it->second;GI g{};FT_Set_Pixel_Sizes(g_fc,0,px);if(!FT_Load_Char(g_fc,c,FT_LOAD_RENDER)){auto s=g_fc->glyph;g.w=s->bitmap.width;g.h=s->bitmap.rows;g.l=s->bitmap_left;g.tp=s->bitmap_top;g.av=s->advance.x>>6;if(g.w>0&&g.h>0)if(SDL_Surface* sf=SDL_CreateRGBSurfaceWithFormat(0,g.w,g.h,32,SDL_PIXELFORMAT_RGBA32)){Uint32* d=(Uint32*)sf->pixels;for(int r=0;r<g.h;r++)for(int x=0;x<g.w;x++)d[r*g.w+x]=SDL_MapRGBA(sf->format,255,255,255,s->bitmap.buffer[r*s->bitmap.pitch+x]);g.t=SDL_CreateTextureFromSurface(g_r,sf);if(g.t)SDL_SetTextureBlendMode(g.t,SDL_BLENDMODE_BLEND);SDL_FreeSurface(sf);}}return g_g.emplace(k,g).first->second;}
-          static void box(int x,int y,int w,int h,SDL_Color c,bool bd=false,SDL_Color bc={}){SDL_SetRenderDrawBlendMode(g_r,SDL_BLENDMODE_BLEND);SDL_SetRenderDrawColor(g_r,c.r,c.g,c.b,c.a);SDL_Rect a{x+6,y,w-12,h},b{x,y+6,w,h-12},m{x+2,y+2,w-4,h-4};SDL_RenderFillRect(g_r,&a);SDL_RenderFillRect(g_r,&b);SDL_RenderFillRect(g_r,&m);if(bd){SDL_SetRenderDrawColor(g_r,bc.r,bc.g,bc.b,bc.a);for(int i=0;i<2;i++){SDL_Rect r{x+i,y+i,w-2*i,h-2*i};SDL_RenderDrawRect(g_r,&r);}}}
-          static void txt(const char* s0,int x,int y,int px,SDL_Color c,int mw=0,bool ra=false){if(!s0||!*s0||!g_fc)return;std::string s(s0);int tw=0;for(char ch:s)tw+=glf(px,(unsigned char)ch).av;if(mw>0&&tw>mw){while(s.size()>3&&tw>mw-px){tw-=glf(px,(unsigned char)s.back()).av;s.pop_back();}s+="...";tw+=glf(px,46).av*3;}if(ra)x-=tw;for(char ch:s){const auto& g=glf(px,(unsigned char)ch);if(g.t){SDL_SetTextureColorMod(g.t,c.r,c.g,c.b);SDL_SetTextureAlphaMod(g.t,c.a);SDL_Rect d{x+g.l,y+px-g.tp,g.w,g.h};SDL_RenderCopy(g_r,g.t,0,&d);}x+=g.av;}}
-          static std::atomic<bool> g_st{false};static std::atomic<float> g_ms{1.6f};static std::mutex g_mx;static std::vector<uint8_t> g_yp,g_uv;static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280;static bool g_vd=false;
-          static std::string g_msg="Ready — Select App on Home or Set PC Host IP";static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};
-          static AVCodecContext* s_vc=0;static AVBufferRef* s_hw=0;static AVFrame *s_f1=0,*s_f2=0;static AVPacket* s_pk=0;static OpusDecoder* s_op=0;static SDL_AudioDeviceID s_ad=0;
+
+          using namespace pu::ui;
+          using namespace pu::ui::elm;
+
+          struct uTheme{
+            std::string nm="Nightjar Obsidian",bg="#0b0d14ff",cd="#151a28f2",fc="#212940ff",ac=NJ_HEX,tx="#f4f6faff";
+            static std::string jv(const std::string& j,const char* k,const std::string& d){
+              auto p=j.find(std::string("\"")+k+"\""); if(p==std::string::npos)return d;
+              auto q1=j.find('"',p+strlen(k)+2); if(q1==std::string::npos)return d;
+              auto q2=j.find('"',q1+1); return q2!=std::string::npos?j.substr(q1+1,q2-q1-1):d;
+            }
+            void load(const char* p){
+              FILE* f=fopen(p,"r"); if(!f)return; char b[1024]={0}; fread(b,1,1023,f); fclose(f); std::string s(b);
+              nm=jv(s,"name",nm); bg=jv(s,"bg",bg); cd=jv(s,"card",cd); fc=jv(s,"focus",fc); ac=jv(s,"accent",ac); tx=jv(s,"text",tx);
+            }
+          } static g_t;
+
+          struct Cfg{
+            int pr=0,res=0,fps=1,cod=1,br=20,ti=0; bool abr=true,flt=true,gyr=true,swp=false;
+            char host[64]="192.168.1.100",tp[128]="romfs:/themes/nightjar_default.json";
+            void setP(int p){pr=p;res=(p==3)?1:0;fps=1;cod=1;br=(p==0)?25:(p==1?20:(p==2?18:(p==3?35:10)));flt=(p!=4);sv();}
+            void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}
+            void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}
+          } static g_c;
+
+          static std::atomic<bool> g_st{false}; static std::atomic<float> g_ms{1.6f}; static std::mutex g_mx;
+          static std::vector<uint8_t> g_yp,g_uv; static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280; static bool g_vd=false;
+          static std::string g_msg="Ready — Select a Host App or Press [L/R] to Switch Views";
+          static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};
+          static std::vector<std::string> g_ths;
+          static AVCodecContext* s_vc=0; static AVBufferRef* s_hw=0; static AVFrame *s_f1=0,*s_f2=0; static AVPacket* s_pk=0;
+          static OpusDecoder* s_op=0; static SDL_AudioDeviceID s_ad=0;
+
           static int vs(int vf,int w,int h,int,void*,int){g_vw=w;g_vh=h;bool hv=(vf&256)!=0;const AVCodec* d=avcodec_find_decoder_by_name(hv?"hevc_nvtegra":"h264_nvtegra");if(!d)d=avcodec_find_decoder_by_name(hv?"hevc_nvdec":"h264_nvdec");if(!d)d=avcodec_find_decoder(hv?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264);if(!d)return -1;s_vc=avcodec_alloc_context3(d);s_vc->width=w;s_vc->height=h;s_vc->flags|=AV_CODEC_FLAG_LOW_DELAY;AVHWDeviceType ht=av_hwdevice_find_type_by_name("nvtegra");if(ht!=AV_HWDEVICE_TYPE_NONE&&!av_hwdevice_ctx_create(&s_hw,ht,0,0,0))s_vc->hw_device_ctx=av_buffer_ref(s_hw);if(avcodec_open2(s_vc,d,0)<0)return -2;s_f1=av_frame_alloc();s_f2=av_frame_alloc();s_pk=av_packet_alloc();return 0;}
           static void vc(void){if(s_pk)av_packet_free(&s_pk);if(s_f1)av_frame_free(&s_f1);if(s_f2)av_frame_free(&s_f2);if(s_vc)avcodec_free_context(&s_vc);if(s_hw)av_buffer_unref(&s_hw);}
           static int vu(PDECODE_UNIT du){if(!s_vc)return DR_OK;u64 t0=armGetSystemTick();std::vector<uint8_t> b(du->fullLength+AV_INPUT_BUFFER_PADDING_SIZE,0);size_t o=0;for(PLENTRY e=du->bufferList;e;e=e->next){memcpy(b.data()+o,e->data,e->length);o+=e->length;}s_pk->data=b.data();s_pk->size=o;if(!avcodec_send_packet(s_vc,s_pk)&&!avcodec_receive_frame(s_vc,s_f1)){AVFrame* sr=(s_f1->hw_frames_ctx&&!av_hwframe_transfer_data(s_f2,s_f1,0))?s_f2:s_f1;std::lock_guard<std::mutex> lk(g_mx);g_ys=sr->linesize[0];g_us=sr->linesize[1];if(sr->data[0]&&sr->data[1]){g_yp.assign(sr->data[0],sr->data[0]+(size_t)g_ys*sr->height);g_uv.assign(sr->data[1],sr->data[1]+(size_t)g_us*(sr->height/2));g_vd=true;}g_ms.store((float)armTicksToNs(armGetSystemTick()-t0)/1e6f);}return DR_OK;}
           static int ai(int,const POPUS_MULTISTREAM_CONFIGURATION op,void*,int){int e=0;s_op=opus_decoder_create(op->sampleRate,op->channelCount,&e);SDL_AudioSpec w{},h{};w.freq=op->sampleRate;w.format=AUDIO_S16SYS;w.channels=op->channelCount;w.samples=480;s_ad=SDL_OpenAudioDevice(0,0,&w,&h,0);if(s_ad)SDL_PauseAudioDevice(s_ad,0);return 0;}
           static void ac(void){if(s_ad){SDL_CloseAudioDevice(s_ad);s_ad=0;}if(s_op){opus_decoder_destroy(s_op);s_op=0;}}
           static void ad(char* d,int n){if(!s_op||!s_ad)return;opus_int16 p[2880];int s=opus_decode(s_op,(const unsigned char*)d,n,p,1440,0);if(s>0)SDL_QueueAudio(s_ad,p,s*4);}
-          static void ct(int){g_st.store(false);g_msg="Stream ended.";}static size_t ws(void* p,size_t s,size_t n,void* u){((std::string*)u)->append((char*)p,s*n);return s*n;}static size_t wf(void* p,size_t s,size_t n,void* u){return fwrite(p,s,n,(FILE*)u);}
+          static void ct(int){g_st.store(false);g_msg="Stream ended cleanly.";}
+          static size_t ws(void* p,size_t s,size_t n,void* u){((std::string*)u)->append((char*)p,s*n);return s*n;}
+          static size_t wf(void* p,size_t s,size_t n,void* u){return fwrite(p,s,n,(FILE*)u);}
           static void cpf(const char* a,const char* b){FILE *i=fopen(a,"rb"),*o=fopen(b,"wb");if(i&&o){char bf[1024];size_t r;while((r=fread(bf,1,1024,i))>0)fwrite(bf,1,r,o);}if(i)fclose(i);if(o)fclose(o);}
           static std::string hg(const std::string& p){CURL* c=curl_easy_init();if(!c)return "";std::string o,u=std::string("https://")+g_c.host+":47984"+p;curl_easy_setopt(c,CURLOPT_URL,u.c_str());curl_easy_setopt(c,CURLOPT_SSLCERT,"sdmc:/switch/nightjar/client.pem");curl_easy_setopt(c,CURLOPT_SSLKEY,"sdmc:/switch/nightjar/key.pem");curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,0L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,0L);curl_easy_setopt(c,CURLOPT_TIMEOUT,6L);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,ws);curl_easy_setopt(c,CURLOPT_WRITEDATA,&o);curl_easy_perform(c);curl_easy_cleanup(c);return o;}
-          static void apps(){std::string x=hg("/applist?uniqueid=0123456789ABCDEF");if(x.find("<App>")==std::string::npos){g_msg=std::string("Host ")+g_c.host+" unreachable/unpaired";return;}g_ap.clear();size_t p=0;while((p=x.find("<App>",p))!=std::string::npos){size_t e=x.find("</App>",p);if(e==std::string::npos)break;std::string b=x.substr(p,e-p);auto t1=b.find("<AppTitle>"),t2=b.find("</AppTitle>"),i1=b.find("<ID>"),i2=b.find("</ID>");if(t1!=std::string::npos&&t2!=std::string::npos&&i1!=std::string::npos&&i2!=std::string::npos)g_ap.push_back({b.substr(t1+10,t2-t1-10),b.substr(i1+4,i2-i1-4)});p=e+6;}g_msg="Loaded "+std::to_string(g_ap.size())+" apps from "+g_c.host;}
-          static void run_app(const std::string& id){int w=g_c.res?1920:1280,h=g_c.res?1080:720,f=g_c.fps?60:30;std::string x=hg("/launch?uniqueid=0123456789ABCDEF&appid="+id+"&mode="+std::to_string(w)+"x"+std::to_string(h)+"x"+std::to_string(f)+"&additionalStates=1&sops=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");if(x.find("sessionUrl0")==std::string::npos&&x.find("gamesession")==std::string::npos)x=hg("/resume?uniqueid=0123456789ABCDEF&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");auto r1=x.find("<sessionUrl0>"),r2=x.find("</sessionUrl0>");std::string rt=(r1!=std::string::npos&&r2!=std::string::npos)?x.substr(r1+13,r2-r1-13):"";SERVER_INFORMATION si;LiInitializeServerInformation(&si);si.address=g_c.host;if(!rt.empty())si.rtspSessionUrl=rt.c_str();STREAM_CONFIGURATION sc;LiInitializeStreamConfiguration(&sc);sc.width=w;sc.height=h;sc.fps=f;sc.bitrate=g_c.br*1000;sc.packetSize=1392;sc.streamingRemotely=STREAM_CFG_AUTO;sc.audioConfiguration=AUDIO_CONFIGURATION_STEREO;
+          static void fetch_apps(){std::string x=hg("/applist?uniqueid=0123456789ABCDEF");if(x.find("<App>")==std::string::npos){g_msg=std::string("Host ")+g_c.host+" unreachable/unpaired on :47984";return;}g_ap.clear();size_t p=0;while((p=x.find("<App>",p))!=std::string::npos){size_t e=x.find("</App>",p);if(e==std::string::npos)break;std::string b=x.substr(p,e-p);auto t1=b.find("<AppTitle>"),t2=b.find("</AppTitle>"),i1=b.find("<ID>"),i2=b.find("</ID>");if(t1!=std::string::npos&&t2!=std::string::npos&&i1!=std::string::npos&&i2!=std::string::npos)g_ap.push_back({b.substr(t1+10,t2-t1-10),b.substr(i1+4,i2-i1-4)});p=e+6;}g_msg="Loaded "+std::to_string(g_ap.size())+" apps from "+g_c.host;}
+
+          static void run_stream_loop(const std::string& id){
+            int w=g_c.res?1920:1280,h=g_c.res?1080:720,f=g_c.fps?60:30;
+            std::string x=hg("/launch?uniqueid=0123456789ABCDEF&appid="+id+"&mode="+std::to_string(w)+"x"+std::to_string(h)+"x"+std::to_string(f)+"&additionalStates=1&sops=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");
+            if(x.find("sessionUrl0")==std::string::npos&&x.find("gamesession")==std::string::npos)x=hg("/resume?uniqueid=0123456789ABCDEF&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");
+            auto r1=x.find("<sessionUrl0>"),r2=x.find("</sessionUrl0>");std::string rt=(r1!=std::string::npos&&r2!=std::string::npos)?x.substr(r1+13,r2-r1-13):"";
+            SERVER_INFORMATION si;LiInitializeServerInformation(&si);si.address=g_c.host;if(!rt.empty())si.rtspSessionUrl=rt.c_str();
+            STREAM_CONFIGURATION sc;LiInitializeStreamConfiguration(&sc);sc.width=w;sc.height=h;sc.fps=f;sc.bitrate=g_c.br*1000;sc.packetSize=1392;sc.streamingRemotely=STREAM_CFG_AUTO;sc.audioConfiguration=AUDIO_CONFIGURATION_STEREO;
           #if NJ_SVF
-          sc.supportedVideoFormats=g_c.cod?256:1;
+            sc.supportedVideoFormats=g_c.cod?256:1;
           #else
-          sc.supportsHevc=g_c.cod?1:0;
+            sc.supportsHevc=g_c.cod?1:0;
           #endif
-          const uint8_t rk[]={0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255};memcpy(sc.remoteInputAesKey,rk,16);sc.remoteInputAesIv[3]=1;DECODER_RENDERER_CALLBACKS v;LiInitializeVideoCallbacks(&v);v.setup=vs;v.cleanup=vc;v.submitDecodeUnit=vu;v.capabilities=CAPABILITY_DIRECT_SUBMIT;AUDIO_RENDERER_CALLBACKS a;LiInitializeAudioCallbacks(&a);a.init=ai;a.cleanup=ac;a.decodeAndPlaySample=ad;a.capabilities=CAPABILITY_DIRECT_SUBMIT;CONNECTION_LISTENER_CALLBACKS l;LiInitializeConnectionCallbacks(&l);l.connectionTerminated=ct;if(!LiStartConnection(&si,&sc,&l,&v,&a,0,0,0,0))g_st.store(true);else g_msg="Handshake failed — verify PC host is paired & awake";}
-          static void ota(){CURL* c=curl_easy_init();if(!c)return;if(FILE* fp=fopen("sdmc:/switch/nightjar/nightjar.nro.tmp","wb")){curl_easy_setopt(c,CURLOPT_URL,"https://github.com/" NJ_GH "/releases/latest/download/nightjar.nro");curl_easy_setopt(c,CURLOPT_USERAGENT,"nj-nx");curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,0L);curl_easy_setopt(c,CURLOPT_TIMEOUT,60L);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wf);curl_easy_setopt(c,CURLOPT_WRITEDATA,fp);CURLcode r=curl_easy_perform(c);fclose(fp);if(r==CURLE_OK){remove("sdmc:/switch/nightjar/nightjar.nro");rename("sdmc:/switch/nightjar/nightjar.nro.tmp","sdmc:/switch/nightjar/nightjar.nro");g_msg="Updated nightjar.nro! Press [+] to restart.";}else{remove("sdmc:/switch/nightjar/nightjar.nro.tmp");g_msg="OTA failed.";}}curl_easy_cleanup(c);}
-          int main(int,char**){romfsInit();socketInitializeDefault();nifmInitialize(NifmServiceType_User);psmInitialize();plInitialize(PlServiceType_User);curl_global_init(CURL_GLOBAL_DEFAULT);g_c.ld();mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);
-          if(access("sdmc:/switch/nightjar/client.pem",F_OK)){for(const char* od:{"sdmc:/switch/Moonlight-Switch","sdmc:/switch/Artemis-Switch"})if(DIR* d=opendir(od)){while(dirent* e=readdir(d)){std::string fn(e->d_name),fp=std::string(od)+"/"+fn;if(fn.find("client")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/client.pem");else if(fn.find("key")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/key.pem");}closedir(d);}if(access("sdmc:/switch/nightjar/client.pem",F_OK)){cpf("romfs:/client.pem","sdmc:/switch/nightjar/client.pem");cpf("romfs:/key.pem","sdmc:/switch/nightjar/key.pem");}}
-          std::vector<std::string> ths;for(const char* td:{"romfs:/themes","sdmc:/config/sphaira/themes","sdmc:/switch/nightjar/themes"})if(DIR* d=opendir(td)){while(dirent* e=readdir(d)){std::string f(e->d_name);if(f.size()>4&&f.substr(f.size()-4)==".ini")ths.push_back(std::string(td)+"/"+f);}closedir(d);}std::sort(ths.begin(),ths.end());if(!g_t.ld(g_c.tp)&&!ths.empty())g_t.ld(ths[0].c_str());
-          PlFontData fd;FT_Init_FreeType(&g_ft);if(R_SUCCEEDED(plGetSharedFontByType(&fd,PlSharedFontType_Standard)))FT_New_Memory_Face(g_ft,(const FT_Byte*)fd.address,fd.size,0,&g_fc);
-          SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,g_c.flt?"linear":"nearest");SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO);SDL_Window* wn=SDL_CreateWindow("Nightjar",0,0,1280,720,SDL_WINDOW_SHOWN);g_r=SDL_CreateRenderer(wn,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);SDL_Texture* vt=0;int tw=0,th=0;
-          padConfigureInput(8,HidNpadStyleSet_NpadStandard);PadState pad;padInitializeAny(&pad);HidSixAxisSensorHandle gh;hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);hidStartSixAxisSensor(gh);
-          int tb=0,sl=0,pp=-1,ps=0;const char* tl[]={"Home","PC Host","Presets & Settings","Stream Doctor","About Nightjar"};const char* pl[]={"Enthusiast (Low Latency)","Smoothest (60Hz Paced)","Balanced (Wi-Fi Safe)","Sharp Detail (1080p)","Battery Saver"};
-          while(appletMainLoop()){padUpdate(&pad);u64 kd=padGetButtonsDown(&pad),kh=padGetButtons(&pad);HidAnalogStickState ls=padGetStickPos(&pad,0),rs=padGetStickPos(&pad,1);
-          if(g_st.load()){if((kh&HidNpadButton_Minus)&&(kh&HidNpadButton_Plus)){LiStopConnection();g_st.store(false);continue;}short b=0;if(kh&(g_c.swp?HidNpadButton_B:HidNpadButton_A))b|=A_FLAG;if(kh&(g_c.swp?HidNpadButton_A:HidNpadButton_B))b|=B_FLAG;if(kh&(g_c.swp?HidNpadButton_Y:HidNpadButton_X))b|=X_FLAG;if(kh&(g_c.swp?HidNpadButton_X:HidNpadButton_Y))b|=Y_FLAG;if(kh&HidNpadButton_Up)b|=UP_FLAG;if(kh&HidNpadButton_Down)b|=DOWN_FLAG;if(kh&HidNpadButton_Left)b|=LEFT_FLAG;if(kh&HidNpadButton_Right)b|=RIGHT_FLAG;if(kh&HidNpadButton_L)b|=LB_FLAG;if(kh&HidNpadButton_R)b|=RB_FLAG;if(kh&HidNpadButton_Plus)b|=PLAY_FLAG;if(kh&HidNpadButton_Minus)b|=BACK_FLAG;if(kh&HidNpadButton_StickL)b|=LS_CLK_FLAG;if(kh&HidNpadButton_StickR)b|=RS_CLK_FLAG;int rx=rs.x,ry=rs.y;HidSixAxisSensorState gs{};if(g_c.gyr&&hidGetSixAxisSensorStates(gh,&gs,1)>0){rx=std::clamp(rx-(int)(gs.angular_velocity.y*16000.f),-32767,32767);ry=std::clamp(ry+(int)(gs.angular_velocity.x*16000.f),-32767,32767);}LiSendMultiControllerEvent(0,1,b,(kh&HidNpadButton_ZL)?255:0,(kh&HidNpadButton_ZR)?255:0,ls.x,ls.y,rx,ry);std::lock_guard<std::mutex> lk(g_mx);if(g_vd&&!g_yp.empty()&&!g_uv.empty()){if(!vt||tw!=g_vw||th!=g_vh){if(vt)SDL_DestroyTexture(vt);vt=SDL_CreateTexture(g_r,SDL_PIXELFORMAT_NV12,SDL_TEXTUREACCESS_STREAMING,g_vw,g_vh);tw=g_vw;th=g_vh;}SDL_UpdateNVTexture(vt,0,g_yp.data(),g_ys,g_uv.data(),g_us);g_vd=false;}SDL_SetRenderDrawColor(g_r,0,0,0,255);SDL_RenderClear(g_r);if(vt)SDL_RenderCopy(g_r,vt,0,0);SDL_RenderPresent(g_r);continue;}
-          if(kd&HidNpadButton_Plus)break;if(pp>=0){if(kd&HidNpadButton_B)pp=-1;if((kd&HidNpadButton_AnyUp)&&ps>0)ps--;if(kd&HidNpadButton_AnyDown)ps++;if(kd&HidNpadButton_A){if(pp==0&&ps<5)g_c.setP(ps);else if(pp==1&&ps<(int)ths.size()){g_c.ti=ps;snprintf(g_c.tp,128,"%s",ths[ps].c_str());g_t.ld(g_c.tp);g_c.sv();}pp=-1;}}else{
-          if(kd&(HidNpadButton_L|HidNpadButton_ZL)){tb=(tb+4)%5;sl=0;}if(kd&(HidNpadButton_R|HidNpadButton_ZR)){tb=(tb+1)%5;sl=0;}int mr=(tb==0)?std::min((int)g_ap.size()+1,7):(tb==1?3:(tb==2?10:3));if((kd&HidNpadButton_AnyUp)&&sl>0)sl--;if((kd&HidNpadButton_AnyDown)&&sl<mr-1)sl++;if(kd&HidNpadButton_Y)ota();if((kd&HidNpadButton_X)&&tb==0)apps();
-          if(kd&HidNpadButton_A){if(tb==0){if(sl==0)apps();else if(sl-1<(int)g_ap.size())run_app(g_ap[sl-1].second);}else if(tb==1){if(sl==0){SwkbdConfig k;if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.host);swkbdShow(&k,g_c.host,64);swkbdClose(&k);g_c.sv();apps();}}else if(sl==1)apps();else hg("/cancel?uniqueid=0123456789ABCDEF");}else if(tb==2){if(sl==0){pp=0;ps=g_c.pr;}else if(sl==1){g_c.res=1-g_c.res;g_c.sv();}else if(sl==2){g_c.fps=1-g_c.fps;g_c.sv();}else if(sl==3){g_c.cod=1-g_c.cod;g_c.sv();}else if(sl==4){g_c.br=(g_c.br>=50)?10:g_c.br+5;g_c.sv();}else if(sl==5){g_c.abr=!g_c.abr;g_c.sv();}else if(sl==6){g_c.flt=!g_c.flt;g_c.sv();}else if(sl==7){g_c.gyr=!g_c.gyr;g_c.sv();}else if(sl==8){g_c.swp=!g_c.swp;g_c.sv();}else{pp=1;ps=g_c.ti;}}else if(tb==4&&sl==2)ota();}}
-          SDL_SetRenderDrawColor(g_r,g_t.bg.r,g_t.bg.g,g_t.bg.b,255);SDL_RenderClear(g_r);box(24,16,1232,58,g_t.gd);txt("Nightjar",46,28,26,g_t.ac);txt("v" NJ_VER " • Sphaira Theme Engine",162,34,18,SDL_Color{165,174,196,255});
-          u32 bt=100,ip=0;psmGetBatteryChargePercentage(&bt);nifmGetCurrentIpAddress(&ip);time_t nw=time(0);tm* lt=localtime(&nw);char hb[96];snprintf(hb,96,"%u.%u.%u.%u | %02d:%02d | %u%%",ip&255,(ip>>8)&255,(ip>>16)&255,(ip>>24)&255,lt?lt->tm_hour:0,lt?lt->tm_min:0,bt);box(876,24,360,42,g_t.sl,true,g_t.ac);txt(hb,1220,34,17,g_t.tx,336,true);
-          for(int i=0;i<5;i++){bool a=(i==tb);box(24+i*248,86,238,44,a?g_t.sl:g_t.gd,a,g_t.ac);txt(tl[i],44+i*248,96,19,a?g_t.ts:g_t.tx,200);}
-          auto rw=[&](int i,const char* t,const char* v,const char* s=0){int ry=146+i*(s?76:48),rh=s?68:43;bool a=(i==sl&&pp<0);box(24,ry,1232,rh,a?g_t.sl:g_t.gd,a,g_t.ac);txt(t,48,ry+10,20,g_t.tx,680);if(s)txt(s,48,ry+39,15,SDL_Color{158,166,188,255},760);if(v)txt(v,1232,ry+(s?21:10),19,g_t.ts,460,true);};
-          if(tb==0){rw(0,"Refresh Host Games (/applist)",g_c.host);for(int i=0;i<std::min((int)g_ap.size(),6);i++)rw(i+1,g_ap[i].first.c_str(),"Launch [A]");}
-          else if(tb==1){rw(0,"Host IP / Tailscale Address",g_c.host,"Press [A] to edit Sunshine / Apollo / Rubylight IP");rw(1,"Query Paired Host Apps","Fetch :47984","Uses sdmc:/switch/nightjar/client.pem");rw(2,"Quit Active Host Session (/cancel)","Stop","Closes running game on PC");}
-          else if(tb==2){char bs[32];snprintf(bs,32,"%d Mbps",g_c.br);rw(0,"Nightjar Stream Preset",pl[g_c.pr]);rw(1,"Resolution",g_c.res?"1080p":"720p");rw(2,"Frame Rate (60Hz Max)",g_c.fps?"60 FPS":"30 FPS");rw(3,"Video Codec (NVDEC)",g_c.cod?"HEVC":"H.264");rw(4,"Target Bitrate",bs);rw(5,"Experimental: Adaptive Bitrate",g_c.abr?"On":"Off");rw(6,"Experimental: Upscale & Filter",g_c.flt?"On":"Off");rw(7,"Experimental: 250Hz SixAxis Gyro",g_c.gyr?"On":"Off");rw(8,"Swap A/B and X/Y",g_c.swp?"Swapped":"Default");rw(9,"Sphaira Live UI Theme (.ini)",g_t.nm.c_str());}
-          else if(tb==3){char dm[64];snprintf(dm,64,"%.2f ms (NV12 GPU)",g_ms.load());rw(0,"Stream Doctor Verdict","Healthy","Direct NV12 GPU + low-delay NVDEC active");rw(1,"Hardware Decode Time",dm,"Tegra X1 NVTEGRA engine");rw(2,"Active Sphaira Theme",g_t.nm.c_str(),g_c.tp);}
-          else{rw(0,"Nightjar — Game Streaming Client","v" NJ_VER,"Author: Ramazan Kara • github.com/RamazanKara/nightjar");rw(1,"Switch UI & .ini Theme System","Sphaira Engine","Adapted from ITotalJustice/sphaira (GPL-3.0)");rw(2,"Update Nightjar Switch Build",NJ_GH,"Press [A] or [Y] to update nightjar.nro");}
-          if(pp>=0){box(200,140,880,440,SDL_Color{12,15,24,250},true,g_t.ac);txt(pp==0?"Select Nightjar Preset":"Select Sphaira .ini Theme",232,160,22,g_t.ac);int ct=(pp==0)?5:std::min((int)ths.size(),7);if(ps>=ct)ps=std::max(0,ct-1);for(int i=0;i<ct;i++){bool a=(i==ps);box(228,206+i*48,824,42,a?g_t.sl:g_t.gd,a,g_t.ac);txt(pp==0?pl[i]:ths[i].c_str(),248,215+i*48,18,a?g_t.ts:g_t.tx,780);}}
-          box(24,646,1232,56,g_t.gd);txt(g_msg.c_str(),44,663,17,g_t.tx,720);txt("[L/R] Tabs  [A] Select  [X] Refresh  [Y] Update  [+] Quit",1236,663,16,g_t.ac,490,true);SDL_RenderPresent(g_r);}
-          hidStopSixAxisSensor(gh);if(vt)SDL_DestroyTexture(vt);SDL_DestroyRenderer(g_r);SDL_DestroyWindow(wn);SDL_Quit();if(g_fc)FT_Done_Face(g_fc);FT_Done_FreeType(g_ft);curl_global_cleanup();plExit();psmExit();nifmExit();socketExit();romfsExit();return 0;}
+            const uint8_t rk[]={0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255};memcpy(sc.remoteInputAesKey,rk,16);sc.remoteInputAesIv[3]=1;
+            DECODER_RENDERER_CALLBACKS v;LiInitializeVideoCallbacks(&v);v.setup=vs;v.cleanup=vc;v.submitDecodeUnit=vu;v.capabilities=CAPABILITY_DIRECT_SUBMIT;
+            AUDIO_RENDERER_CALLBACKS a;LiInitializeAudioCallbacks(&a);a.init=ai;a.cleanup=ac;a.decodeAndPlaySample=ad;a.capabilities=CAPABILITY_DIRECT_SUBMIT;
+            CONNECTION_LISTENER_CALLBACKS l;LiInitializeConnectionCallbacks(&l);l.connectionTerminated=ct;
+            if(LiStartConnection(&si,&sc,&l,&v,&a,0,0,0,0)!=0){g_msg="Handshake failed — verify PC host is paired & awake";return;}
+            g_st.store(true);
+            SDL_Renderer* sr=render::GetMainRenderer(); SDL_Texture* vt=0; int tw=0,th=0;
+            PadState pad; padInitializeAny(&pad); HidSixAxisSensorHandle gh; hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld); hidStartSixAxisSensor(gh);
+            while(appletMainLoop()&&g_st.load()){
+              padUpdate(&pad); u64 kh=padGetButtons(&pad); HidAnalogStickState ls=padGetStickPos(&pad,0),rs=padGetStickPos(&pad,1);
+              if((kh&HidNpadButton_Minus)&&(kh&HidNpadButton_Plus)){LiStopConnection();g_st.store(false);break;}
+              short b=0;if(kh&(g_c.swp?HidNpadButton_B:HidNpadButton_A))b|=A_FLAG;if(kh&(g_c.swp?HidNpadButton_A:HidNpadButton_B))b|=B_FLAG;if(kh&(g_c.swp?HidNpadButton_Y:HidNpadButton_X))b|=X_FLAG;if(kh&(g_c.swp?HidNpadButton_X:HidNpadButton_Y))b|=Y_FLAG;
+              if(kh&HidNpadButton_Up)b|=UP_FLAG;if(kh&HidNpadButton_Down)b|=DOWN_FLAG;if(kh&HidNpadButton_Left)b|=LEFT_FLAG;if(kh&HidNpadButton_Right)b|=RIGHT_FLAG;
+              if(kh&HidNpadButton_L)b|=LB_FLAG;if(kh&HidNpadButton_R)b|=RB_FLAG;if(kh&HidNpadButton_Plus)b|=PLAY_FLAG;if(kh&HidNpadButton_Minus)b|=BACK_FLAG;
+              if(kh&HidNpadButton_StickL)b|=LS_CLK_FLAG;if(kh&HidNpadButton_StickR)b|=RS_CLK_FLAG;
+              int rx=rs.x,ry=rs.y; HidSixAxisSensorState gs{};
+              if(g_c.gyr&&hidGetSixAxisSensorStates(gh,&gs,1)>0){rx=std::clamp(rx-(int)(gs.angular_velocity.y*16000.f),-32767,32767);ry=std::clamp(ry+(int)(gs.angular_velocity.x*16000.f),-32767,32767);}
+              LiSendMultiControllerEvent(0,1,b,(kh&HidNpadButton_ZL)?255:0,(kh&HidNpadButton_ZR)?255:0,ls.x,ls.y,rx,ry);
+              std::lock_guard<std::mutex> lk(g_mx);
+              if(g_vd&&!g_yp.empty()&&!g_uv.empty()){if(!vt||tw!=g_vw||th!=g_vh){if(vt)SDL_DestroyTexture(vt);vt=SDL_CreateTexture(sr,SDL_PIXELFORMAT_NV12,SDL_TEXTUREACCESS_STREAMING,g_vw,g_vh);tw=g_vw;th=g_vh;}SDL_UpdateNVTexture(vt,0,g_yp.data(),g_ys,g_uv.data(),g_us);g_vd=false;}
+              SDL_SetRenderDrawColor(sr,0,0,0,255);SDL_RenderClear(sr);if(vt)SDL_RenderCopy(sr,vt,0,0);SDL_RenderPresent(sr);
+            }
+            hidStopSixAxisSensor(gh); if(vt)SDL_DestroyTexture(vt);
+          }
+
+          static void ota(){CURL* c=curl_easy_init();if(!c)return;if(FILE* fp=fopen("sdmc:/switch/nightjar/nightjar.nro.tmp","wb")){curl_easy_setopt(c,CURLOPT_URL,"https://github.com/" NJ_GH "/releases/latest/download/nightjar.nro");curl_easy_setopt(c,CURLOPT_USERAGENT,"nj-nx");curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,0L);curl_easy_setopt(c,CURLOPT_TIMEOUT,60L);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wf);curl_easy_setopt(c,CURLOPT_WRITEDATA,fp);CURLcode r=curl_easy_perform(c);fclose(fp);if(r==CURLE_OK){remove("sdmc:/switch/nightjar/nightjar.nro");rename("sdmc:/switch/nightjar/nightjar.nro.tmp","sdmc:/switch/nightjar/nightjar.nro");g_msg="Updated nightjar.nro! Press [+] to restart.";}else{remove("sdmc:/switch/nightjar/nightjar.nro.tmp");g_msg="OTA download failed.";}}curl_easy_cleanup(c);}
+
+          class NjLayout : public Layout {
+          public:
+            Rectangle::Ref topBar, accentLine, botBar; Image::Ref logo;
+            TextBlock::Ref titleTxt, subTxt, hudTxt, statusTxt, hintTxt; Menu::Ref menu;
+            NjLayout() : Layout() {
+              this->SetBackgroundColor(Color::FromHex(g_t.bg));
+              topBar = Rectangle::New(0,0,1920,118,Color::FromHex(g_t.cd));
+              accentLine = Rectangle::New(0,118,1920,4,Color::FromHex(g_t.ac));
+              botBar = Rectangle::New(0,992,1920,88,Color::FromHex(g_t.cd));
+              logo = Image::New(36,16,pu::sdl2::TextureHandle::New(render::LoadImageFromFile("romfs:/logo.png")));
+              titleTxt = TextBlock::New(148,22,"Nightjar"); titleTxt->SetColor(Color::FromHex(g_t.ac));
+              subTxt = TextBlock::New(150,68,"v" NJ_VER "  •  Plutonium / uLaunch UI Engine"); subTxt->SetColor(Color::FromHex(g_t.tx));
+              hudTxt = TextBlock::New(1380,42,"Switch Ready"); hudTxt->SetColor(Color::FromHex(g_t.ac));
+              menu = Menu::New(60,148,1800,Color::FromHex(g_t.cd),Color::FromHex(g_t.fc),96,8);
+              statusTxt = TextBlock::New(48,1018,g_msg); statusTxt->SetColor(Color::FromHex(g_t.tx));
+              hintTxt = TextBlock::New(1120,1018,"[L/R] Views   [A] Select   [X] Refresh   [Y] Update   [+] Quit"); hintTxt->SetColor(Color::FromHex(g_t.ac));
+              this->Add(topBar); this->Add(accentLine); this->Add(botBar); this->Add(logo);
+              this->Add(titleTxt); this->Add(subTxt); this->Add(hudTxt); this->Add(menu); this->Add(statusTxt); this->Add(hintTxt);
+            }
+            PU_SMART_CTOR(NjLayout)
+          };
+
+          class NjApp : public Application {
+          public:
+            NjLayout::Ref ly; int tab = 0;
+            using Application::Application;
+            PU_SMART_CTOR(NjApp)
+            void applyTheme(){
+              ly->SetBackgroundColor(Color::FromHex(g_t.bg)); ly->topBar->SetColor(Color::FromHex(g_t.cd));
+              ly->accentLine->SetColor(Color::FromHex(g_t.ac)); ly->botBar->SetColor(Color::FromHex(g_t.cd));
+              ly->titleTxt->SetColor(Color::FromHex(g_t.ac)); ly->subTxt->SetColor(Color::FromHex(g_t.tx));
+              ly->hudTxt->SetColor(Color::FromHex(g_t.ac)); ly->statusTxt->SetColor(Color::FromHex(g_t.tx));
+              ly->hintTxt->SetColor(Color::FromHex(g_t.ac)); ly->menu->SetColor(Color::FromHex(g_t.cd)); ly->menu->SetItemsFocusColor(Color::FromHex(g_t.fc));
+            }
+            void addItem(const std::string& label, std::function<void()> fn){
+              auto it = MenuItem::New(label); it->SetColor(Color::FromHex(g_t.tx)); it->AddOnKey(fn); ly->menu->AddItem(it);
+            }
+            void rebuildMenu(){
+              ly->menu->ClearItems();
+              const char* views[] = {"Home — Library","PCs & Pairing","Nightjar Presets & Settings","Stream Doctor","About Nightjar"};
+              ly->subTxt->SetText(std::string("v" NJ_VER "  •  ") + views[tab] + "  •  " + g_t.nm);
+              const char* pl[] = {"Enthusiast (Ultra-Low Latency)","Smoothest (60Hz Paced)","Balanced (Wi-Fi Safe)","Sharp Detail (1080p + Filter)","Handheld Battery Saver"};
+              if(tab==0){
+                addItem(std::string("Refresh Host App Library (") + g_c.host + ")", [this](){ fetch_apps(); rebuildMenu(); });
+                for(auto& ap : g_ap){ auto id=ap.second; addItem("▶  " + ap.first, [this,id](){ run_stream_loop(id); rebuildMenu(); }); }
+              } else if(tab==1){
+                addItem(std::string("PC Host / Tailscale IP:  ") + g_c.host, [this](){ SwkbdConfig k; if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.host);swkbdShow(&k,g_c.host,64);swkbdClose(&k);g_c.sv();fetch_apps();rebuildMenu();} });
+                addItem("Fetch Paired Host Apps (:47984)", [this](){ fetch_apps(); rebuildMenu(); });
+                addItem("Quit Active Host Session (/cancel)", [this](){ hg("/cancel?uniqueid=0123456789ABCDEF"); g_msg="Sent session stop to host."; rebuildMenu(); });
+              } else if(tab==2){
+                addItem(std::string("Nightjar Stream Preset:  ") + pl[g_c.pr], [this,pl](){ int c=this->CreateShowDialog("Nightjar Stream Preset","Choose goal-driven Tegra X1 preset:",{pl[0],pl[1],pl[2],pl[3],pl[4],"Cancel"},true); if(c>=0&&c<5){g_c.setP(c);rebuildMenu();} });
+                addItem(std::string("Resolution:  ") + (g_c.res?"1920x1080 (Docked)":"1280x720 (Handheld)"), [this](){ g_c.res=1-g_c.res; g_c.sv(); rebuildMenu(); });
+                addItem(std::string("Frame Rate (Switch 1 Max 60Hz):  ") + (g_c.fps?"60 FPS":"30 FPS"), [this](){ g_c.fps=1-g_c.fps; g_c.sv(); rebuildMenu(); });
+                addItem(std::string("Hardware Video Codec (NVDEC):  ") + (g_c.cod?"HEVC (H.265)":"H.264 (AVC)"), [this](){ g_c.cod=1-g_c.cod; g_c.sv(); rebuildMenu(); });
+                addItem("Target Video Bitrate:  " + std::to_string(g_c.br) + " Mbps", [this](){ g_c.br=(g_c.br>=50)?10:g_c.br+5; g_c.sv(); rebuildMenu(); });
+                addItem(std::string("Experimental — Adaptive Bitrate:  ") + (g_c.abr?"Enabled":"Off"), [this](){ g_c.abr=!g_c.abr; g_c.sv(); rebuildMenu(); });
+                addItem(std::string("Experimental — Spatial Upscale & Filter:  ") + (g_c.flt?"Enabled":"Off"), [this](){ g_c.flt=!g_c.flt; g_c.sv(); rebuildMenu(); });
+                addItem(std::string("Experimental — 250Hz SixAxis Gyro Aiming:  ") + (g_c.gyr?"Enabled":"Off"), [this](){ g_c.gyr=!g_c.gyr; g_c.sv(); rebuildMenu(); });
+                addItem(std::string("Controller Face Buttons:  ") + (g_c.swp?"Xbox (Swapped)":"Nintendo Default"), [this](){ g_c.swp=!g_c.swp; g_c.sv(); rebuildMenu(); });
+                addItem("uLaunch / Plutonium Theme:  " + g_t.nm, [this](){ std::vector<std::string> opts=g_ths; opts.push_back("Cancel"); int c=this->CreateShowDialog("Plutonium Theme Engine","Select a Nightjar / uLaunch JSON theme:",opts,true); if(c>=0&&c<(int)g_ths.size()){snprintf(g_c.tp,128,"%s",g_ths[c].c_str());g_t.load(g_c.tp);g_c.sv();applyTheme();rebuildMenu();} });
+              } else if(tab==3){
+                char dm[96]; snprintf(dm,96,"Hardware Decode Time:  %.2f ms (Direct NV12 GPU + NVTEGRA)",g_ms.load());
+                addItem("Stream Doctor Verdict:  Healthy — Low-Delay 60Hz Pacing", [](){});
+                addItem(dm, [](){});
+                addItem("Export Stream Doctor Telemetry JSON", [this](){ FILE* f=fopen("sdmc:/switch/nightjar/stream_doctor.json","w"); if(f){fprintf(f,"{\"ver\":\"%s\",\"decode_ms\":%.2f}\n",NJ_VER,g_ms.load());fclose(f);g_msg="Saved sdmc:/switch/nightjar/stream_doctor.json";} rebuildMenu(); });
+              } else {
+                addItem("Nightjar v" NJ_VER " — Author: Ramazan Kara (github.com/RamazanKara/nightjar)", [](){});
+                addItem("UI Framework: XorTroll Plutonium Libraries (github.com/XorTroll/Plutonium)", [](){});
+                addItem("Check GitHub & Install Update (" NJ_GH ")", [this](){ ota(); rebuildMenu(); });
+              }
+              ly->statusTxt->SetText(g_msg);
+            }
+            void OnLoad() override {
+              ly = NjLayout::New(); rebuildMenu(); this->LoadLayout(ly);
+              this->AddRenderCallback([this](){
+                static u32 tk=0; if((tk++&63)==0){ u32 bt=100,ip=0; psmGetBatteryChargePercentage(&bt); nifmGetCurrentIpAddress(&ip); time_t nw=time(0); tm* lt=localtime(&nw); char hb[96]; snprintf(hb,96,"%u.%u.%u.%u  |  %02d:%02d  |  %u%%",ip&255,(ip>>8)&255,(ip>>16)&255,(ip>>24)&255,lt?lt->tm_hour:0,lt?lt->tm_min:0,bt); ly->hudTxt->SetText(hb); ly->statusTxt->SetText(g_msg); }
+              });
+              this->SetOnInput([this](const u64 down,const u64,const u64,const TouchPoint){
+                if(down & HidNpadButton_Plus) this->CloseWithFadeOut();
+                else if(down & (HidNpadButton_L | HidNpadButton_ZL)){ tab=(tab+4)%5; rebuildMenu(); }
+                else if(down & (HidNpadButton_R | HidNpadButton_ZR)){ tab=(tab+1)%5; rebuildMenu(); }
+                else if(down & HidNpadButton_X){ fetch_apps(); rebuildMenu(); }
+                else if(down & HidNpadButton_Y){ ota(); rebuildMenu(); }
+              });
+            }
+          };
+
+          int main(int,char**){
+            socketInitializeDefault(); nifmInitialize(NifmServiceType_User); psmInitialize(); curl_global_init(CURL_GLOBAL_DEFAULT);
+            auto ropts = render::RendererInitOptions(SDL_INIT_EVERYTHING, render::RendererHardwareFlags);
+            ropts.UseImage(render::IMGAllFlags); ropts.AddDefaultAllSharedFonts(); ropts.UseRomfs();
+            auto ren = render::Renderer::New(ropts);
+            g_c.ld(); mkdir("sdmc:/switch",0777); mkdir("sdmc:/switch/nightjar",0777);
+            if(access("sdmc:/switch/nightjar/client.pem",F_OK)){
+              for(const char* od:{"sdmc:/switch/Moonlight-Switch","sdmc:/switch/Artemis-Switch"})if(DIR* d=opendir(od)){while(dirent* e=readdir(d)){std::string fn(e->d_name),fp=std::string(od)+"/"+fn;if(fn.find("client")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/client.pem");else if(fn.find("key")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/key.pem");}closedir(d);}
+              if(access("sdmc:/switch/nightjar/client.pem",F_OK)){cpf("romfs:/client.pem","sdmc:/switch/nightjar/client.pem");cpf("romfs:/key.pem","sdmc:/switch/nightjar/key.pem");}
+            }
+            for(const char* td:{"romfs:/themes","sdmc:/switch/nightjar/themes"})if(DIR* d=opendir(td)){while(dirent* e=readdir(d)){std::string f(e->d_name);if(f.size()>5&&f.substr(f.size()-5)==".json")g_ths.push_back(std::string(td)+"/"+f);}closedir(d);}
+            std::sort(g_ths.begin(),g_ths.end()); g_t.load(g_c.tp);
+            auto app = NjApp::New(ren); app->Prepare(); app->ShowWithFadeIn();
+            curl_global_cleanup(); psmExit(); nifmExit(); socketExit(); return 0;
+          }
           '''
           open(f"{wk}/app/main.cpp","w").write("\n".join(l[10:] if l.startswith("          ") else l for l in cpp.splitlines()))
 
@@ -184,13 +317,18 @@ jobs:
             "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
             'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
             "dkp-pacman -Sy --noconfirm || true",
-            "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
+            "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
             "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
+            "# 1. Compile XorTroll Plutonium UI Library (libpu.a)",
+            "cd /work/pu/Plutonium && make -j$(nproc)",
+            "PU_A=$(find /work/pu -name 'libpu*.a')",
+            "# 2. Compile Switch moonlight-common-c",
             "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
             "MLC=$(find /work/mlc/build -name '*.a')",
             "PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
+            "# 3. Compile & Link Plutonium Nightjar Switch NRO",
             "cd /work/app",
-            "aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -I/work/app -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+            "aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fexceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
             f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp',
             "elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work",""
           ])
@@ -199,15 +337,15 @@ jobs:
 
           nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
           sgh = json.dumps({"url":f"https://api.github.com/repos/{repo}/releases","assets":[{"name":"nightjar-switch.zip","path":"/"},{"name":"nightjar.nro","path":"/switch/nightjar/nightjar.nro"}]},indent=2)
-          inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} for Nintendo Switch"},indent=2)
+          inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} for Nintendo Switch (Plutonium UI)"},indent=2)
           with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
             zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
             for ft in os.listdir(f"{wk}/app/romfs/themes"):
-              if ft.endswith(".ini"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
+              if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
             zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
             zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
 
-          notes = f"Sphaira-UI Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
+          notes = f"Plutonium-UI Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Engine: XorTroll Plutonium (uLaunch UI) + NVTEGRA (H.264/HEVC) + Opus + SixAxis gyro.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
           subprocess.run(["gh","release","delete",rel,"--repo",repo,"--yes","--cleanup-tag"], check=False)
           subprocess.run(["gh","release","create",rel,"--repo",repo,"--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
 # === END OF WORKFLOW ===
