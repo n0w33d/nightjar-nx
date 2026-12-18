@@ -327,7 +327,7 @@ jobs:
             "MLC=$(find /work/mlc/build -name '*.a')",
             "PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
             "cd /work/app",
-            "aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fexceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+            "aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
             f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp',
             "elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work",""
           ])
@@ -340,11 +340,4 @@ jobs:
           with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
             zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
             for ft in os.listdir(f"{wk}/app/romfs/themes"):
-              if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
-            zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
-            zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
-
-          notes = f"Plutonium-UI Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Engine: XorTroll Plutonium (uLaunch UI) + NVTEGRA (H.264/HEVC) + Opus + SixAxis gyro.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
-          subprocess.run(["gh","release","delete",rel,"--repo",repo,"--yes","--cleanup-tag"], check=False)
-          subprocess.run(["gh","release","create",rel,"--repo",repo,"--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
-# === END OF WORKFLOW ===
+              if ft.endswith(".json"): zf.write
