@@ -79,13 +79,18 @@ jobs:
           return cv
         mk_ico(256,(org_r,org_g,org_b,255),(14,15,20)).convert("RGB").save(f"{wk}/app/icon.jpg",format="JPEG",quality=95,subsampling=2)
         mk_ico(256,(org_r,org_g,org_b,255),(14,15,20)).save(f"{wk}/icon.png",format="PNG")
-        mk_ico(80,(0,0,0,0),(org_r,org_g,org_b)).save(f"{wk}/app/romfs/logo.png",format="PNG")
+        mk_ico(64,(0,0,0,0),(org_r,org_g,org_b)).save(f"{wk}/app/romfs/logo.png",format="PNG")
 
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
         subprocess.run(["git","clone","--depth","1","https://github.com/XorTroll/Plutonium.git",f"{wk}/pu"], check=True)
         subprocess.run(["git","clone","--depth","1","https://github.com/antoinebou12/Artemis-Switch.git",f"{wk}/ts"], check=True)
         subprocess.run(["git","submodule","update","--init","--recursive","extern/moonlight-common-c"], cwd=f"{wk}/ts", check=True)
         shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc"); shutil.rmtree(f"{wk}/ts")
+
+        # Inspect Plutonium headers + Example/source/Main.cpp so fonts, input, resolution & lifecycle match 100%!
+        ex_files = [p for p in walk_s(f"{wk}/pu") if "example" in p.lower() and p.lower().endswith(".cpp")]
+        if ex_files:
+          print("=== Plutonium Official Example Main.cpp ===\n" + open(ex_files.pop(),errors="ignore").read()[:1500])
 
         for p in walk_s(f"{wk}/pu"):
           if p.endswith((".cpp",".hpp")):
@@ -97,19 +102,39 @@ jobs:
 
         hx = f"#{org_r:02x}{org_g:02x}{org_b:02x}ff"
         for fn, nm, bg, cd, fc, ac in (
-          ("nightjar_official.json","Nightjar Official","#0b0c10ff","#131620f5","#1e2333ff",hx),
-          ("nightjar_oled.json","Nightjar Mariko OLED","#000000ff","#10131cf5","#1b2030ff",hx),
-          ("nightjar_ember.json","Nightjar Ember","#0c0a0eff","#18131cf5","#281d2dff","#e14b3bff"),
+          ("nightjar_official.json","Nightjar Official","#0b0c10ff","#131620f5","#22293eff",hx),
+          ("nightjar_oled.json","Nightjar Mariko OLED","#000000ff","#10131cf5","#1e2538ff",hx),
+          ("nightjar_ember.json","Nightjar Ember","#0c0a0eff","#18131cf5","#2b1f32ff","#e14b3bff"),
         ):
           open(f"{wk}/app/romfs/themes/{fn}","w").write(json.dumps({"name":nm,"bg":bg,"card":cd,"focus":fc,"accent":ac,"text":"#f4f5f8ff"}))
 
         svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read() else 0
         mh = open(f"{wk}/pu/Plutonium/include/pu/ui/elm/elm_Menu.hpp",errors="ignore").read()
         ah = open(f"{wk}/pu/Plutonium/include/pu/ui/ui_Application.hpp",errors="ignore").read()
-        mc = "ly->menu->SetItemsColor(Color::FromHex(g_t.cd));" if "SetItemsColor(" in mh else ""
-        ap_ld = "app->Load();" if re.search(r"\bLoad\s*\(\s*\)", ah) else ("app->Prepare();" if re.search(r"\bPrepare\s*\(\s*\)", ah) else "")
-        print("Plutonium init method:", ap_ld)
-        open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MC {mc}\n#define NJ_LOAD {ap_ld}\n')
+        rh = "\n".join(open(p,errors="ignore").read() for p in walk_s(f"{wk}/pu/Plutonium/include") if "render" in p.lower() or "types" in p.lower())
+        acpp = "\n".join(open(p,errors="ignore").read() for p in walk_s(f"{wk}/pu/Plutonium/source") if "application" in p.lower())
+
+        # Dynamically detect exact Application prepare/load method that invokes OnLoad()
+        m_onload = re.search(r"(?:bool|void)\s+Application::(\w+)\s*\(\s*\)[^{]*\{[^}]*OnLoad\s*\(", acpp)
+        ap_ld = f"app->{m_onload.group(1)}();" if m_onload else ("app->Prepare();" if "Prepare(" in ah else ("app->Load();" if "Load(" in ah else "app->OnLoad();"))
+
+        # Dynamically detect RendererInitOptions input, pl, & resolution methods
+        ro_extra = []
+        if "SetInputPlayerCount(" in rh: ro_extra.append("ropts.SetInputPlayerCount(8);")
+        if "AddInputNpadStyleTag(" in rh: ro_extra.append("ropts.AddInputNpadStyleTag(HidNpadStyleSet_NpadStandard);")
+        elif "SetInputNpadStyleTag(" in rh: ro_extra.append("ropts.SetInputNpadStyleTag(HidNpadStyleSet_NpadStandard);")
+        if "AddDefaultInputConfig(" in rh: ro_extra.append("ropts.AddDefaultInputConfig();")
+        if "UseTouch(" in rh: ro_extra.append("ropts.UseTouch();")
+        if "UsePl(" in rh: ro_extra.append("ropts.UsePl(PlServiceType_User);")
+        sw = 1920 if "1920" in rh else 1280
+        mc = "ly->menu->SetItemsColor(njClr(g_t.cd));" if "SetItemsColor(" in mh else ""
+        print(f"Detected Plutonium width={sw}, init='{ap_ld}', ropts={ro_extra}")
+
+        open(f"{wk}/app/nj_gen.h","w").write(
+          f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n'
+          f'#define NJ_SVF {svf}\n#define NJ_SW {sw}\n#define NJ_MC {mc}\n'
+          f'#define NJ_ROPTS {" ".join(ro_extra)}\n#define NJ_LOAD {ap_ld}\n'
+        )
 
         cpp = r'''#define SDL_MAIN_HANDLED
         #include "nj_gen.h"
@@ -130,13 +155,21 @@ jobs:
         #include <dirent.h>
         #include <unistd.h>
         #include <time.h>
+        #include <ctype.h>
         #include <atomic>
         #include <mutex>
         #include <vector>
         #include <algorithm>
         using namespace pu::ui; using namespace pu::ui::elm;
+        static inline i32 S(i32 v){ return (v * NJ_SW) / 1920; }
+        static Color njClr(const std::string& s){
+          const char* v = s.c_str(); while(*v=='#'||*v==' ') v++;
+          unsigned long h = strtoul(v, nullptr, 16);
+          return s.size()>=9 ? Color((u8)((h>>24)&255),(u8)((h>>16)&255),(u8)((h>>8)&255),(u8)(h&255))
+                             : Color((u8)((h>>16)&255),(u8)((h>>8)&255),(u8)(h&255),255);
+        }
         struct uT{
-          std::string nm="Nightjar Official",bg="#0b0c10ff",cd="#131620f5",fc="#1e2333ff",ac=NJ_HEX,tx="#f4f5f8ff";
+          std::string nm="Nightjar Official",bg="#0b0c10ff",cd="#131620f5",fc="#22293eff",ac=NJ_HEX,tx="#f4f5f8ff";
           static std::string jv(const std::string& j,const char* k,const std::string& d){auto p=j.find(std::string("\"")+k+"\"");if(p==std::string::npos)return d;auto q1=j.find('"',p+strlen(k)+2);if(q1==std::string::npos)return d;auto q2=j.find('"',q1+1);return q2!=std::string::npos?j.substr(q1+1,q2-q1-1):d;}
           void ld(const char* p){FILE* f=fopen(p,"r");if(!f)return;enum{B=1024};char b[B]={0};fread(b,1,B-1,f);fclose(f);std::string s(b);nm=jv(s,"name",nm);bg=jv(s,"bg",bg);cd=jv(s,"card",cd);fc=jv(s,"focus",fc);ac=jv(s,"accent",ac);tx=jv(s,"text",tx);}
         } static g_t;
@@ -147,10 +180,10 @@ jobs:
           void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}
           void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}
         } static g_c;
-        static bool g_mariko=false; static HidVibrationDeviceHandle g_vib;
+        static bool g_mariko=false; static HidVibrationDeviceHandle g_vib; static PadState g_fb_pad;
         static std::atomic<bool> g_st{false};static std::atomic<float> g_ms{1.6f};static std::atomic<u32> g_idr{0};static std::mutex g_mx;
         static std::vector<uint8_t> g_yp,g_uv;static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280;static bool g_vd=false;
-        static std::string g_msg="Ready — Select Host App or Press [L/R] to Switch Views";
+        static std::string g_msg="Ready — Use D-Pad/Stick & [A] to Select, [L/R] to Switch Views";
         static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};static std::vector<std::string> g_ths;
         static AVCodecContext* s_vc=0;static AVBufferRef* s_hw=0;static AVFrame *s_f1=0,*s_f2=0;static AVPacket* s_pk=0;static OpusDecoder* s_op=0;static SDL_AudioDeviceID s_ad=0;
         static int vs(int vf,int w,int h,int,void*,int){g_vw=w;g_vh=h;bool hv=(vf&256)!=0;const AVCodec* d=avcodec_find_decoder_by_name(hv?"hevc_nvtegra":"h264_nvtegra");if(!d)d=avcodec_find_decoder_by_name(hv?"hevc_nvdec":"h264_nvdec");if(!d)d=avcodec_find_decoder(hv?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264);if(!d)return -1;s_vc=avcodec_alloc_context3(d);s_vc->width=w;s_vc->height=h;s_vc->flags|=AV_CODEC_FLAG_LOW_DELAY;AVHWDeviceType ht=av_hwdevice_find_type_by_name("nvtegra");if(ht!=AV_HWDEVICE_TYPE_NONE&&!av_hwdevice_ctx_create(&s_hw,ht,0,0,0))s_vc->hw_device_ctx=av_buffer_ref(s_hw);if(avcodec_open2(s_vc,d,0)<0)return -2;s_f1=av_frame_alloc();s_f2=av_frame_alloc();s_pk=av_packet_alloc();return 0;}
@@ -183,11 +216,10 @@ jobs:
           CONNECTION_LISTENER_CALLBACKS l;LiInitializeConnectionCallbacks(&l);l.connectionTerminated=ct;l.rumble=cb_rmb;
           if(LiStartConnection(&si,&sc,&l,&v,&a,0,0,0,0)!=0){g_msg="Handshake failed — verify PC host is paired & awake";return;}
           g_st.store(true);SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,g_c.flt?"linear":"nearest");SDL_Renderer* sr=render::GetMainRenderer();SDL_Texture* vt=0;int tw=0,th=0,lx=-1,ly=-1;
-          PadState pad;padInitializeDefault(&pad);HidSixAxisSensorHandle gh,gp;
-          hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);hidGetSixAxisSensorHandles(&gp,1,HidNpadIdType_No1,HidNpadStyleTag_NpadFullKey);
+          HidSixAxisSensorHandle gh,gp;hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);hidGetSixAxisSensorHandles(&gp,1,HidNpadIdType_No1,HidNpadStyleTag_NpadFullKey);
           hidStartSixAxisSensor(gh);hidStartSixAxisSensor(gp);
           while(appletMainLoop()&&g_st.load()){
-            padUpdate(&pad);u64 kh=padGetButtons(&pad);HidAnalogStickState ls=padGetStickPos(&pad,0),rs=padGetStickPos(&pad,1);
+            padUpdate(&g_fb_pad);u64 kh=padGetButtons(&g_fb_pad);HidAnalogStickState ls=padGetStickPos(&g_fb_pad,0),rs=padGetStickPos(&g_fb_pad,1);
             if((kh&HidNpadButton_Minus)&&(kh&HidNpadButton_Plus)){LiStopConnection();g_st.store(false);break;}
             short b=0;if(kh&(g_c.swp?HidNpadButton_B:HidNpadButton_A))b|=A_FLAG;if(kh&(g_c.swp?HidNpadButton_A:HidNpadButton_B))b|=B_FLAG;if(kh&(g_c.swp?HidNpadButton_Y:HidNpadButton_X))b|=X_FLAG;if(kh&(g_c.swp?HidNpadButton_X:HidNpadButton_Y))b|=Y_FLAG;
             if(kh&HidNpadButton_Up)b|=UP_FLAG;if(kh&HidNpadButton_Down)b|=DOWN_FLAG;if(kh&HidNpadButton_Left)b|=LEFT_FLAG;if(kh&HidNpadButton_Right)b|=RIGHT_FLAG;if(kh&HidNpadButton_L)b|=LB_FLAG;if(kh&HidNpadButton_R)b|=RB_FLAG;if(kh&HidNpadButton_Plus)b|=PLAY_FLAG;if(kh&HidNpadButton_Minus)b|=BACK_FLAG;if(kh&HidNpadButton_StickL)b|=LS_CLK_FLAG;if(kh&HidNpadButton_StickR)b|=RS_CLK_FLAG;
@@ -205,29 +237,29 @@ jobs:
         public:
           Rectangle::Ref topB,indB,botB;Image::Ref lg;std::vector<Rectangle::Ref> pills;std::vector<TextBlock::Ref> lbls;TextBlock::Ref ttl,sub,hud,sts,hnt;Menu::Ref menu;
           NjLayout():Layout(){
-            this->SetBackgroundColor(Color::FromHex(g_t.bg));
-            topB=Rectangle::New(40,20,1840,96,Color::FromHex(g_t.cd),18);botB=Rectangle::New(40,986,1840,72,Color::FromHex(g_t.cd),16);this->Add(topB);this->Add(botB);
-            if(auto lt=render::LoadImageFromFile("romfs:/logo.png")){lg=Image::New(64,28,pu::sdl2::TextureHandle::New(lt));this->Add(lg);}
-            ttl=TextBlock::New(162,28,"Nightjar");ttl->SetColor(Color::FromHex(g_t.ac));
-            sub=TextBlock::New(164,72,"v" NJ_VER);sub->SetColor(Color::FromHex(g_t.tx));
-            hud=TextBlock::New(1340,50,"Switch Ready");hud->SetColor(Color::FromHex(g_t.ac));
+            this->SetBackgroundColor(njClr(g_t.bg));
+            topB=Rectangle::New(S(40),S(20),S(1840),S(96),njClr(g_t.cd),S(18));botB=Rectangle::New(S(40),S(986),S(1840),S(72),njClr(g_t.cd),S(16));this->Add(topB);this->Add(botB);
+            if(auto lt=render::LoadImageFromFile("romfs:/logo.png")){lg=Image::New(S(64),S(28),pu::sdl2::TextureHandle::New(lt));this->Add(lg);}
+            ttl=TextBlock::New(S(162),S(28),"Nightjar");ttl->SetColor(njClr(g_t.ac));
+            sub=TextBlock::New(S(164),S(70),"v" NJ_VER);sub->SetColor(njClr(g_t.tx));
+            hud=TextBlock::New(S(1340),S(48),"Switch Ready");hud->SetColor(njClr(g_t.ac));
             const char* tn[]={"Home","PCs & Wake","Presets & Settings","Stream Doctor","About"};
-            for(int i=0;i<5;i++){int px=40+i*372;auto pl=Rectangle::New(px,130,356,56,Color::FromHex(i==0?g_t.fc:g_t.cd),12);auto lb=TextBlock::New(px+26,143,*(tn+i));lb->SetColor(Color::FromHex(i==0?g_t.ac:g_t.tx));pills.push_back(pl);lbls.push_back(lb);this->Add(pl);this->Add(lb);}
-            indB=Rectangle::New(52,182,332,4,Color::FromHex(g_t.ac));menu=Menu::New(40,202,1840,Color::FromHex(g_t.cd),Color::FromHex(g_t.fc),90,8);
-            sts=TextBlock::New(68,1006,g_msg);sts->SetColor(Color::FromHex(g_t.tx));hnt=TextBlock::New(1120,1006,"[L/R] Views  [A] Select  [X] Refresh  [Y] Update  [+] Quit");hnt->SetColor(Color::FromHex(g_t.ac));
+            for(int i=0;i<5;i++){int px=S(40+i*372);auto pl=Rectangle::New(px,S(130),S(356),S(56),njClr(i==0?g_t.fc:g_t.cd),S(12));auto lb=TextBlock::New(px+S(24),S(143),*(tn+i));lb->SetColor(njClr(i==0?g_t.ac:g_t.tx));pills.push_back(pl);lbls.push_back(lb);this->Add(pl);this->Add(lb);}
+            indB=Rectangle::New(S(52),S(182),S(332),S(4),njClr(g_t.ac));menu=Menu::New(S(40),S(202),S(1840),njClr(g_t.cd),njClr(g_t.fc),S(92),8);
+            sts=TextBlock::New(S(68),S(1006),g_msg);sts->SetColor(njClr(g_t.tx));hnt=TextBlock::New(S(1120),S(1006),"[L/R] Views  [A] Select  [X] Refresh  [Y] Update  [+] Quit");hnt->SetColor(njClr(g_t.ac));
             this->Add(indB);this->Add(ttl);this->Add(sub);this->Add(hud);this->Add(menu);this->Add(sts);this->Add(hnt);
           }
           PU_SMART_CTOR(NjLayout)
         };
         class NjApp:public Application{
         public:
-          NjLayout::Ref ly;int tab=0;using Application::Application;PU_SMART_CTOR(NjApp)
-          void applyT(){ly->SetBackgroundColor(Color::FromHex(g_t.bg));ly->topB->SetColor(Color::FromHex(g_t.cd));ly->botB->SetColor(Color::FromHex(g_t.cd));ly->indB->SetColor(Color::FromHex(g_t.ac));ly->ttl->SetColor(Color::FromHex(g_t.ac));ly->sub->SetColor(Color::FromHex(g_t.tx));ly->hud->SetColor(Color::FromHex(g_t.ac));ly->sts->SetColor(Color::FromHex(g_t.tx));ly->hnt->SetColor(Color::FromHex(g_t.ac));NJ_MC ly->menu->SetItemsFocusColor(Color::FromHex(g_t.fc));}
-          void item(const std::string& l,std::function<void()> f){auto i=MenuItem::New(l);i->SetColor(Color::FromHex(g_t.tx));i->AddOnKey(f);ly->menu->AddItem(i);}
+          NjLayout::Ref ly;int tab=0;std::vector<std::function<void()>> acts;using Application::Application;PU_SMART_CTOR(NjApp)
+          void applyT(){ly->SetBackgroundColor(njClr(g_t.bg));ly->topB->SetColor(njClr(g_t.cd));ly->botB->SetColor(njClr(g_t.cd));ly->indB->SetColor(njClr(g_t.ac));ly->ttl->SetColor(njClr(g_t.ac));ly->sub->SetColor(njClr(g_t.tx));ly->hud->SetColor(njClr(g_t.ac));ly->sts->SetColor(njClr(g_t.tx));ly->hnt->SetColor(njClr(g_t.ac));NJ_MC ly->menu->SetItemsFocusColor(njClr(g_t.fc));}
+          void item(const std::string& l,std::function<void()> f){auto i=MenuItem::New(l);i->SetColor(njClr(g_t.tx));i->AddOnKey(f);ly->menu->AddItem(i);acts.push_back(f);}
           void build(){
-            ly->menu->ClearItems();
-            for(int i=0;i<5;i++){ly->pills.at((size_t)i)->SetColor(Color::FromHex(i==tab?g_t.fc:g_t.cd));ly->lbls.at((size_t)i)->SetColor(Color::FromHex(i==tab?g_t.ac:g_t.tx));}
-            ly->indB->SetX(52+tab*372);ly->sub->SetText(std::string("v" NJ_VER " • ") + (g_mariko?"Mariko T210B01":"Erista T210") + " • " + g_t.nm);
+            ly->menu->ClearItems();acts.clear();
+            for(int i=0;i<5;i++){ly->pills.at((size_t)i)->SetColor(njClr(i==tab?g_t.fc:g_t.cd));ly->lbls.at((size_t)i)->SetColor(njClr(i==tab?g_t.ac:g_t.tx));}
+            ly->indB->SetX(S(52+tab*372));ly->sub->SetText(std::string("v" NJ_VER " • ")+(g_mariko?"Mariko T210B01":"Erista T210")+" • "+g_t.nm);
             const char* pl[]={"Enthusiast (Ultra-Low Latency)","Smoothest (60Hz Paced)","Balanced (Wi-Fi Safe)","Sharp Detail (1080p + Filter)","Handheld Battery Saver"};
             if(tab==0){item(std::string("Refresh Host Apps (")+g_c.host+")",[this](){apps();build();});for(auto& a:g_ap){auto id=a.second;item("▶  "+a.first,[this,id](){stream(id);build();});}}
             else if(tab==1){
@@ -253,6 +285,7 @@ jobs:
               item("Streaming & Video: cgutman (moonlight-common-c) • averne (FFmpeg nvtegra)",[](){});
               item("Check GitHub & Install Update (" NJ_GH ")",[this](){ota();build();});
             }
+            ly->menu->SetSelectedIndex(0);
             ly->sts->SetText(g_msg);
           }
           void OnLoad() override {
@@ -268,14 +301,15 @@ jobs:
           }
         };
         int main(int,char**){
-          socketInitializeDefault();nifmInitialize(NifmServiceType_User);psmInitialize();hidInitializeTouchScreen();
+          plInitialize(PlServiceType_User);socketInitializeDefault();nifmInitialize(NifmServiceType_User);psmInitialize();
+          padConfigureInput(8,HidNpadStyleSet_NpadStandard);padInitializeAny(&g_fb_pad);hidInitializeTouchScreen();
           hidInitializeVibrationDevices(&g_vib,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);
           if(R_SUCCEEDED(splInitialize())){u64 hw=0;if(R_SUCCEEDED(splGetConfig(SplConfigItem_HardwareType,&hw)))g_mariko=(hw>=2);splExit();}
           curl_global_init(CURL_GLOBAL_DEFAULT);
           auto ropts=render::RendererInitOptions(SDL_INIT_VIDEO|SDL_INIT_AUDIO,render::RendererHardwareFlags);
-          ropts.UseImage(IMG_INIT_PNG|IMG_INIT_JPG);ropts.AddDefaultAllSharedFonts();ropts.UseRomfs();
+          ropts.UseImage(IMG_INIT_PNG|IMG_INIT_JPG);ropts.AddDefaultAllSharedFonts();ropts.UseRomfs();NJ_ROPTS
           auto app=NjApp::New(render::Renderer::New(ropts));NJ_LOAD app->ShowWithFadeIn();
-          curl_global_cleanup();psmExit();nifmExit();socketExit();return 0;
+          curl_global_cleanup();psmExit();nifmExit();socketExit();plExit();return 0;
         }
         '''
         open(f"{wk}/app/main.cpp","w").write("\n".join(l[8:] if l.startswith("        ") else l for l in cpp.splitlines()))
