@@ -42,8 +42,7 @@ jobs:
         except Exception: pass
         if not tag:
           ls = subprocess.check_output(["git","ls-remote","--tags","--refs","--sort=v:refname","https://github.com/RamazanKara/nightjar.git","v*"],text=True).splitlines()
-          tgs = [l.split("refs/tags/").pop().strip() for l in ls if all(x not in l for x in ("-rc","-test","-alpha","-beta"))]
-          tag = tgs.pop() if tgs else "v7.9.5"
+          tag = ([l.split("refs/tags/")[-1].strip() for l in ls if all(x not in l for x in ("-rc","-test","-alpha","-beta"))] or ["v7.9.5"])[-1]
 
         ver, rel = tag.lstrip("v"), f"{tag}-switch"
         if subprocess.run(["gh","release","view",rel,"--repo",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0 and not force:
@@ -103,45 +102,16 @@ jobs:
         ):
           open(f"{wk}/app/romfs/themes/{fn}","w").write(json.dumps({"name":nm,"bg":bg,"card":cd,"focus":fc,"accent":ac,"text":"#f4f5f8ff"}))
 
-        # Inspect Example/source/Main.cpp tail to copy Plutonium's exact int main() setup!
-        ex_main = ""
-        for p in walk_s(f"{wk}/pu"):
-          if "example" in p.lower() and p.lower().endswith("main.cpp"):
-            ex_main = open(p,errors="ignore").read()
-            print("=== Plutonium Example int main() ===\n" + ex_main[-1200:])
-
         svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read() else 0
         mh = open(f"{wk}/pu/Plutonium/include/pu/ui/elm/elm_Menu.hpp",errors="ignore").read()
-        ah = open(f"{wk}/pu/Plutonium/include/pu/ui/ui_Application.hpp",errors="ignore").read()
         rh = "\n".join(open(p,errors="ignore").read() for p in walk_s(f"{wk}/pu/Plutonium/include") if "render" in p.lower())
-
-        # Exact Application init method from Example/source/Main.cpp or ui_Application.hpp
-        if "->Prepare()" in ex_main or re.search(r"\bvoid\s+Prepare\s*\(\s*\)", ah) or re.search(r"\bbool\s+Prepare\s*\(\s*\)", ah):
-          ap_ld = "app->Prepare();"
-        elif "->Load()" in ex_main or re.search(r"\b(?:void|bool)\s+Load\s*\(\s*\)", ah):
-          ap_ld = "app->Load();"
-        else:
-          ap_ld = ""
-
-        # Exact HidNpadStyleTag enum calls (NOT HidNpadStyleSet bitmask!)
-        ro_extra = []
-        if "SetInputPlayerCount(" in rh:
-          ro_extra.append("ropts.SetInputPlayerCount(8);")
+        ro = []
+        if "SetInputPlayerCount(" in rh: ro.append("ropts.SetInputPlayerCount(8);")
         if "AddInputNpadStyleTag(" in rh:
-          for stag in ("HidNpadStyleTag_NpadFullKey","HidNpadStyleTag_NpadHandheld","HidNpadStyleTag_NpadJoyDual","HidNpadStyleTag_NpadSystemExt"):
-            ro_extra.append(f"ropts.AddInputNpadStyleTag({stag});")
-        if "AddDefaultAllSharedFonts(" in rh:
-          ro_extra.append("ropts.AddDefaultAllSharedFonts();")
-        if "UseRomfs(" in rh:
-          ro_extra.append("ropts.UseRomfs();")
+          for st in ("HidNpadStyleTag_NpadFullKey","HidNpadStyleTag_NpadHandheld","HidNpadStyleTag_NpadJoyDual","HidNpadStyleTag_NpadJoyLeft","HidNpadStyleTag_NpadJoyRight"):
+            ro.append(f"ropts.AddInputNpadStyleTag({st});")
         mc = "ly->menu->SetItemsColor(njClr(g_t.cd));" if "SetItemsColor(" in mh else ""
-        print(f"Using Plutonium startup='{ap_ld}', ropts_count={len(ro_extra)}")
-
-        open(f"{wk}/app/nj_gen.h","w").write(
-          f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n'
-          f'#define NJ_SVF {svf}\n#define NJ_MC {mc}\n'
-          f'#define NJ_ROPTS {" ".join(ro_extra)}\n#define NJ_LOAD {ap_ld}\n'
-        )
+        open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MC {mc}\n#define NJ_RO {" ".join(ro)}\n')
 
         cpp = r'''#define SDL_MAIN_HANDLED
         #include "nj_gen.h"
@@ -162,43 +132,186 @@ jobs:
         #include <dirent.h>
         #include <unistd.h>
         #include <time.h>
-        #include <ctype.h>
         #include <atomic>
         #include <mutex>
         #include <vector>
         #include <algorithm>
         using namespace pu::ui; using namespace pu::ui::elm;
-        static Color njClr(const std::string& s){
-          const char* v = s.c_str(); while(*v=='#'||*v==' ') v++;
-          unsigned long h = strtoul(v, nullptr, 16);
-          return s.size()>=9 ? Color((u8)((h>>24)&255),(u8)((h>>16)&255),(u8)((h>>8)&255),(u8)(h&255))
-                             : Color((u8)((h>>16)&255),(u8)((h>>8)&255),(u8)(h&255),255);
-        }
+        static Color njClr(const std::string& s){const char* v=s.c_str();while(*v=='#'||*v==' ')v++;unsigned long h=strtoul(v,0,16);return s.size()>=9?Color((u8)(h>>24),(u8)(h>>16),(u8)(h>>8),(u8)h):Color((u8)(h>>16),(u8)(h>>8),(u8)h,255);}
         struct uT{
           std::string nm="Nightjar Official",bg="#0b0c10ff",cd="#131620f5",fc="#22293eff",ac=NJ_HEX,tx="#f4f5f8ff";
           static std::string jv(const std::string& j,const char* k,const std::string& d){auto p=j.find(std::string("\"")+k+"\"");if(p==std::string::npos)return d;auto q1=j.find('"',p+strlen(k)+2);if(q1==std::string::npos)return d;auto q2=j.find('"',q1+1);return q2!=std::string::npos?j.substr(q1+1,q2-q1-1):d;}
-          void ld(const char* p){FILE* f=fopen(p,"r");if(!f)return;enum{B=1024};char b[B]={0};fread(b,1,B-1,f);fclose(f);std::string s(b);nm=jv(s,"name",nm);bg=jv(s,"bg",bg);cd=jv(s,"card",cd);fc=jv(s,"focus",fc);ac=jv(s,"accent",ac);tx=jv(s,"text",tx);}
+          void ld(const char* p){FILE* f=fopen(p,"r");if(!f)return;char b[1024]={0};fread(b,1,1023,f);fclose(f);std::string s(b);nm=jv(s,"name",nm);bg=jv(s,"bg",bg);cd=jv(s,"card",cd);fc=jv(s,"focus",fc);ac=jv(s,"accent",ac);tx=jv(s,"text",tx);}
         } static g_t;
         struct Cfg{
           int pr=0,res=0,fps=1,cod=1,br=20,ti=0;bool abr=true,flt=true,gyr=true,rmb=true,tch=true,swp=false;
-          enum{HL=64,ML=32,PL=128};char host[HL]="192.168.1.100",mac[ML]="",tp[PL]="romfs:/themes/nightjar_official.json";
-          void setP(int p,bool mrk){pr=p;res=(p==3)?1:0;fps=1;cod=1;br=(p==0)?(mrk?35:25):(p==1?20:(p==2?18:(p==3?(mrk?55:38):10)));flt=(p!=4);sv();}
+          char host[64]="192.168.1.100",mac[32]="",tp[128]="romfs:/themes/nightjar_official.json";
+          void setP(int p,bool m){pr=p;res=(p==3)?1:0;fps=1;cod=1;br=(p==0)?(m?35:25):(p==1?20:(p==2?18:(p==3?(m?55:38):10)));flt=(p!=4);sv();}
           void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}
           void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}
         } static g_c;
-        static bool g_mariko=false; static HidVibrationDeviceHandle g_vib;
+        static bool g_mrk=false; static HidVibrationDeviceHandle g_vib;
         static std::atomic<bool> g_st{false};static std::atomic<float> g_ms{1.6f};static std::atomic<u32> g_idr{0};static std::mutex g_mx;
         static std::vector<uint8_t> g_yp,g_uv;static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280;static bool g_vd=false;
-        static std::string g_msg="Ready — D-Pad/Stick + [A] to Select, [L/R] to Switch Views";
+        static std::string g_msg="Ready — D-Pad/Stick + [A] Select, [L/R] Switch Views";
         static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};static std::vector<std::string> g_ths;
         static AVCodecContext* s_vc=0;static AVBufferRef* s_hw=0;static AVFrame *s_f1=0,*s_f2=0;static AVPacket* s_pk=0;static OpusDecoder* s_op=0;static SDL_AudioDeviceID s_ad=0;
         static int vs(int vf,int w,int h,int,void*,int){g_vw=w;g_vh=h;bool hv=(vf&256)!=0;const AVCodec* d=avcodec_find_decoder_by_name(hv?"hevc_nvtegra":"h264_nvtegra");if(!d)d=avcodec_find_decoder_by_name(hv?"hevc_nvdec":"h264_nvdec");if(!d)d=avcodec_find_decoder(hv?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264);if(!d)return -1;s_vc=avcodec_alloc_context3(d);s_vc->width=w;s_vc->height=h;s_vc->flags|=AV_CODEC_FLAG_LOW_DELAY;AVHWDeviceType ht=av_hwdevice_find_type_by_name("nvtegra");if(ht!=AV_HWDEVICE_TYPE_NONE&&!av_hwdevice_ctx_create(&s_hw,ht,0,0,0))s_vc->hw_device_ctx=av_buffer_ref(s_hw);if(avcodec_open2(s_vc,d,0)<0)return -2;s_f1=av_frame_alloc();s_f2=av_frame_alloc();s_pk=av_packet_alloc();return 0;}
         static void vc(void){if(s_pk)av_packet_free(&s_pk);if(s_f1)av_frame_free(&s_f1);if(s_f2)av_frame_free(&s_f2);if(s_vc)avcodec_free_context(&s_vc);if(s_hw)av_buffer_unref(&s_hw);}
-        static int vu(PDECODE_UNIT du){if(!s_vc)return DR_OK;u64 t0=armGetSystemTick();std::vector<uint8_t> b(du->fullLength+AV_INPUT_BUFFER_PADDING_SIZE,0);size_t o=0;for(PLENTRY e=du->bufferList;e;e=e->next){memcpy(b.data()+o,e->data,e->length);o+=e->length;}s_pk->data=b.data();s_pk->size=o;int sr_rc=avcodec_send_packet(s_vc,s_pk);if(!sr_rc&&!avcodec_receive_frame(s_vc,s_f1)){AVFrame* sr=(s_f1->hw_frames_ctx&&!av_hwframe_transfer_data(s_f2,s_f1,0))?s_f2:s_f1;std::lock_guard<std::mutex> lk(g_mx);g_ys=*sr->linesize;g_us=*(sr->linesize+1);if(*sr->data&&*(sr->data+1)){g_yp.assign(*sr->data,*sr->data+(size_t)g_ys*sr->height);g_uv.assign(*(sr->data+1),*(sr->data+1)+(size_t)g_us*(sr->height/2));g_vd=true;}float ms=(float)armTicksToNs(armGetSystemTick()-t0)/1e6f;g_ms.store(ms);if(g_c.abr&&ms>15.5f){g_idr++;LiRequestIdrFrame();}}else if(sr_rc<0&&g_c.abr){g_idr++;return DR_NEED_IDR;}return DR_OK;}
+        static int vu(PDECODE_UNIT du){if(!s_vc)return DR_OK;u64 t0=armGetSystemTick();std::vector<uint8_t> b(du->fullLength+AV_INPUT_BUFFER_PADDING_SIZE,0);size_t o=0;for(PLENTRY e=du->bufferList;e;e=e->next){memcpy(b.data()+o,e->data,e->length);o+=e->length;}s_pk->data=b.data();s_pk->size=o;int rc=avcodec_send_packet(s_vc,s_pk);if(!rc&&!avcodec_receive_frame(s_vc,s_f1)){AVFrame* sr=(s_f1->hw_frames_ctx&&!av_hwframe_transfer_data(s_f2,s_f1,0))?s_f2:s_f1;std::lock_guard<std::mutex> lk(g_mx);g_ys=sr->linesize[0];g_us=sr->linesize[1];if(sr->data[0]&&sr->data[1]){g_yp.assign(sr->data[0],sr->data[0]+(size_t)g_ys*sr->height);g_uv.assign(sr->data[1],sr->data[1]+(size_t)g_us*(sr->height/2));g_vd=true;}float ms=(float)armTicksToNs(armGetSystemTick()-t0)/1e6f;g_ms.store(ms);if(g_c.abr&&ms>15.5f){g_idr++;LiRequestIdrFrame();}}else if(rc<0&&g_c.abr){g_idr++;return DR_NEED_IDR;}return DR_OK;}
         static int ai(int,const POPUS_MULTISTREAM_CONFIGURATION op,void*,int){int e=0;s_op=opus_decoder_create(op->sampleRate,op->channelCount,&e);SDL_AudioSpec w{},h{};w.freq=op->sampleRate;w.format=AUDIO_S16SYS;w.channels=op->channelCount;w.samples=480;s_ad=SDL_OpenAudioDevice(0,0,&w,&h,0);if(s_ad)SDL_PauseAudioDevice(s_ad,0);return 0;}
         static void ac(void){if(s_ad){SDL_CloseAudioDevice(s_ad);s_ad=0;}if(s_op){opus_decoder_destroy(s_op);s_op=0;}}
-        static void ad(char* d,int n){if(!s_op||!s_ad)return;enum{OP=2880};opus_int16 p[OP];int s=opus_decode(s_op,(const unsigned char*)d,n,p,OP/2,0);if(s>0)SDL_QueueAudio(s_ad,p,s*4);}
+        static void ad(char* d,int n){if(!s_op||!s_ad)return;opus_int16 p[2880];int s=opus_decode(s_op,(const unsigned char*)d,n,p,1440,0);if(s>0)SDL_QueueAudio(s_ad,p,s*4);}
         static void cb_rmb(unsigned short,unsigned short lf,unsigned short hf){if(!g_c.rmb)return;HidVibrationValue v{};v.amp_low=(float)lf/65535.f;v.freq_low=160.f;v.amp_high=(float)hf/65535.f;v.freq_high=320.f;hidSendVibrationValues(&g_vib,&v,1);}
         static void ct(int){g_st.store(false);g_msg="Stream ended.";}static size_t ws(void* p,size_t s,size_t n,void* u){((std::string*)u)->append((char*)p,s*n);return s*n;}static size_t wf(void* p,size_t s,size_t n,void* u){return fwrite(p,s,n,(FILE*)u);}
-        static void cpf(const char* a,const char* b){FILE *i=fopen(a,"rb"),*o=fopen(b,"wb");if(i&&o){enum{CB=1024};char bf[CB];size_t r;while((r=fread(bf,1,CB,i))>0)fwrite(bf,1,r,o);}if(i)fclose(i);if(o)fclose(o);}
-        static void wol(){unsigned int a,b,c,d,e,f;if(sscanf(g_c.mac,"%02x:%02x:%02x:%02x:%02x:%02x",&a,&b,&c,&d,&e,&f)!=6){g_msg="Set valid AA:BB:CC:DD:EE:FF MAC first.";return;}enum{PK=102};uint8_t pk[PK];memset(pk,255,6);uint8_t mc[]={(uint8_t)a,(uint8_t)b,(uint8_t)c,(uint8_t)d,(uint8_t)e,(uint8_t)f};for(int i=0;i<16;i++)memcpy(pk+6+i*6,mc,6);int s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(s>=0){int br=1;setsockopt(s,SOL_SOCKET,SO_BROADCAST,&br,sizeof(br));sockaddr_in sa{};sa.sin_family=AF_INET;sa.sin_port=htons(9);sa.sin_addr.s_addr=INADDR_BROADCAST;sendto(s,pk,PK,0,(sockaddr*)&sa,sizeof(sa));close(s)
+        static void cpf(const char* a,const char* b){FILE *i=fopen(a,"rb"),*o=fopen(b,"wb");if(i&&o){char bf[1024];size_t r;while((r=fread(bf,1,1024,i))>0)fwrite(bf,1,r,o);}if(i)fclose(i);if(o)fclose(o);}
+        static void wol(){unsigned int m[6];if(sscanf(g_c.mac,"%02x:%02x:%02x:%02x:%02x:%02x",&m[0],&m[1],&m[2],&m[3],&m[4],&m[5])!=6){g_msg="Set AA:BB:CC:DD:EE:FF MAC first.";return;}uint8_t pk[102];memset(pk,255,6);for(int i=0;i<16;i++)for(int j=0;j<6;j++)pk[6+i*6+j]=(uint8_t)m[j];int s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(s>=0){int br=1;setsockopt(s,SOL_SOCKET,SO_BROADCAST,&br,sizeof(br));sockaddr_in sa{};sa.sin_family=AF_INET;sa.sin_port=htons(9);sa.sin_addr.s_addr=INADDR_BROADCAST;sendto(s,pk,102,0,(sockaddr*)&sa,sizeof(sa));close(s);g_msg=std::string("Sent Wake-on-LAN to ")+g_c.mac;}}
+        static std::string hg(const std::string& p){CURL* c=curl_easy_init();if(!c)return "";std::string o,u=std::string("https://")+g_c.host+":47984"+p;curl_easy_setopt(c,CURLOPT_URL,u.c_str());curl_easy_setopt(c,CURLOPT_SSLCERT,"sdmc:/switch/nightjar/client.pem");curl_easy_setopt(c,CURLOPT_SSLKEY,"sdmc:/switch/nightjar/key.pem");curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,0L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,0L);curl_easy_setopt(c,CURLOPT_TIMEOUT,6L);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,ws);curl_easy_setopt(c,CURLOPT_WRITEDATA,&o);curl_easy_perform(c);curl_easy_cleanup(c);return o;}
+        static void apps(){std::string x=hg("/applist?uniqueid=0123456789ABCDEF");if(x.find("<App>")==std::string::npos){g_msg=std::string("Host ")+g_c.host+" unreachable/unpaired";return;}g_ap.clear();size_t p=0;while((p=x.find("<App>",p))!=std::string::npos){size_t e=x.find("</App>",p);if(e==std::string::npos)break;std::string b=x.substr(p,e-p);auto t1=b.find("<AppTitle>"),t2=b.find("</AppTitle>"),i1=b.find("<ID>"),i2=b.find("</ID>");if(t1!=std::string::npos&&t2!=std::string::npos&&i1!=std::string::npos&&i2!=std::string::npos)g_ap.push_back({b.substr(t1+10,t2-t1-10),b.substr(i1+4,i2-i1-4)});p=e+6;}g_msg="Loaded "+std::to_string(g_ap.size())+" apps from "+g_c.host;}
+        static void stream(const std::string& id){
+          int w=g_c.res?1920:1280,h=g_c.res?1080:720,f=g_c.fps?60:30;
+          std::string x=hg("/launch?uniqueid=0123456789ABCDEF&appid="+id+"&mode="+std::to_string(w)+"x"+std::to_string(h)+"x"+std::to_string(f)+"&additionalStates=1&sops=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");
+          if(x.find("sessionUrl0")==std::string::npos&&x.find("gamesession")==std::string::npos)x=hg("/resume?uniqueid=0123456789ABCDEF&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");
+          auto r1=x.find("<sessionUrl0>"),r2=x.find("</sessionUrl0>");std::string rt=(r1!=std::string::npos&&r2!=std::string::npos)?x.substr(r1+13,r2-r1-13):"";
+          SERVER_INFORMATION si;LiInitializeServerInformation(&si);si.address=g_c.host;if(!rt.empty())si.rtspSessionUrl=rt.c_str();
+          STREAM_CONFIGURATION sc;LiInitializeStreamConfiguration(&sc);sc.width=w;sc.height=h;sc.fps=f;sc.bitrate=g_c.br*1000;sc.packetSize=1392;sc.streamingRemotely=STREAM_CFG_AUTO;sc.audioConfiguration=AUDIO_CONFIGURATION_STEREO;
+        #if NJ_SVF
+          sc.supportedVideoFormats=g_c.cod?256:1;
+        #else
+          sc.supportsHevc=g_c.cod?1:0;
+        #endif
+          const uint8_t rk[]={0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255};memcpy(sc.remoteInputAesKey,rk,16);sc.remoteInputAesIv[3]=1;
+          DECODER_RENDERER_CALLBACKS v;LiInitializeVideoCallbacks(&v);v.setup=vs;v.cleanup=vc;v.submitDecodeUnit=vu;v.capabilities=CAPABILITY_DIRECT_SUBMIT;
+          AUDIO_RENDERER_CALLBACKS a;LiInitializeAudioCallbacks(&a);a.init=ai;a.cleanup=ac;a.decodeAndPlaySample=ad;a.capabilities=CAPABILITY_DIRECT_SUBMIT;
+          CONNECTION_LISTENER_CALLBACKS l;LiInitializeConnectionCallbacks(&l);l.connectionTerminated=ct;l.rumble=cb_rmb;
+          if(LiStartConnection(&si,&sc,&l,&v,&a,0,0,0,0)!=0){g_msg="Handshake failed — verify PC host is paired & awake";return;}
+          g_st.store(true);SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,g_c.flt?"linear":"nearest");SDL_Renderer* sr=render::GetMainRenderer();SDL_Texture* vt=0;int tw=0,th=0,lx=-1,ly=-1;
+          PadState spad;padInitializeAny(&spad);HidSixAxisSensorHandle gh,gp;
+          hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);hidGetSixAxisSensorHandles(&gp,1,HidNpadIdType_No1,HidNpadStyleTag_NpadFullKey);
+          hidStartSixAxisSensor(gh);hidStartSixAxisSensor(gp);
+          while(appletMainLoop()&&g_st.load()){
+            padUpdate(&spad);u64 kh=padGetButtons(&spad);HidAnalogStickState ls=padGetStickPos(&spad,0),rs=padGetStickPos(&spad,1);
+            if((kh&HidNpadButton_Minus)&&(kh&HidNpadButton_Plus)){LiStopConnection();g_st.store(false);break;}
+            short b=0;if(kh&(g_c.swp?HidNpadButton_B:HidNpadButton_A))b|=A_FLAG;if(kh&(g_c.swp?HidNpadButton_A:HidNpadButton_B))b|=B_FLAG;if(kh&(g_c.swp?HidNpadButton_Y:HidNpadButton_X))b|=X_FLAG;if(kh&(g_c.swp?HidNpadButton_X:HidNpadButton_Y))b|=Y_FLAG;
+            if(kh&HidNpadButton_Up)b|=UP_FLAG;if(kh&HidNpadButton_Down)b|=DOWN_FLAG;if(kh&HidNpadButton_Left)b|=LEFT_FLAG;if(kh&HidNpadButton_Right)b|=RIGHT_FLAG;if(kh&HidNpadButton_L)b|=LB_FLAG;if(kh&HidNpadButton_R)b|=RB_FLAG;if(kh&HidNpadButton_Plus)b|=PLAY_FLAG;if(kh&HidNpadButton_Minus)b|=BACK_FLAG;if(kh&HidNpadButton_StickL)b|=LS_CLK_FLAG;if(kh&HidNpadButton_StickR)b|=RS_CLK_FLAG;
+            int rx=rs.x,ry=rs.y;HidSixAxisSensorState gs{};
+            if(g_c.gyr&&(hidGetSixAxisSensorStates(gh,&gs,1)>0||hidGetSixAxisSensorStates(gp,&gs,1)>0)){rx=std::clamp(rx-(int)(gs.angular_velocity.y*16000.f),-32767,32767);ry=std::clamp(ry+(int)(gs.angular_velocity.x*16000.f),-32767,32767);}
+            LiSendMultiControllerEvent(0,1,b,(kh&HidNpadButton_ZL)?255:0,(kh&HidNpadButton_ZR)?255:0,ls.x,ls.y,rx,ry);
+            if(g_c.tch){HidTouchScreenState ts{};if(hidGetTouchScreenStates(&ts,1)&&ts.count>0){int tx=ts.touches[0].x,ty=ts.touches[0].y;if(lx>=0)LiSendMouseMoveEvent((short)(tx-lx),(short)(ty-ly));else LiSendMouseButtonEvent(BUTTON_ACTION_PRESS,1);lx=tx;ly=ty;}else if(lx>=0){LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE,1);lx=-1;}}
+            std::lock_guard<std::mutex> lk(g_mx);if(g_vd&&!g_yp.empty()&&!g_uv.empty()){if(!vt||tw!=g_vw||th!=g_vh){if(vt)SDL_DestroyTexture(vt);vt=SDL_CreateTexture(sr,SDL_PIXELFORMAT_NV12,SDL_TEXTUREACCESS_STREAMING,g_vw,g_vh);tw=g_vw;th=g_vh;}SDL_UpdateNVTexture(vt,0,g_yp.data(),g_ys,g_uv.data(),g_us);g_vd=false;}
+            SDL_SetRenderDrawColor(sr,0,0,0,255);SDL_RenderClear(sr);if(vt)SDL_RenderCopy(sr,vt,0,0);SDL_RenderPresent(sr);
+          }
+          hidStopSixAxisSensor(gh);hidStopSixAxisSensor(gp);if(vt)SDL_DestroyTexture(vt);
+        }
+        static void ota(){CURL* c=curl_easy_init();if(!c)return;if(FILE* fp=fopen("sdmc:/switch/nightjar/nightjar.nro.tmp","wb")){curl_easy_setopt(c,CURLOPT_URL,"https://github.com/" NJ_GH "/releases/latest/download/nightjar.nro");curl_easy_setopt(c,CURLOPT_USERAGENT,"nj-nx");curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,0L);curl_easy_setopt(c,CURLOPT_TIMEOUT,60L);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wf);curl_easy_setopt(c,CURLOPT_WRITEDATA,fp);CURLcode r=curl_easy_perform(c);fclose(fp);if(r==CURLE_OK){remove("sdmc:/switch/nightjar/nightjar.nro");rename("sdmc:/switch/nightjar/nightjar.nro.tmp","sdmc:/switch/nightjar/nightjar.nro");g_msg="Updated nightjar.nro! Press [+] to restart.";}else{remove("sdmc:/switch/nightjar/nightjar.nro.tmp");g_msg="OTA failed.";}}curl_easy_cleanup(c);}
+        class NjLayout:public Layout{
+        public:
+          Rectangle::Ref topB,indB,botB;Image::Ref lg;std::vector<Rectangle::Ref> pills;std::vector<TextBlock::Ref> lbls;TextBlock::Ref ttl,sub,hud,sts,hnt;Menu::Ref menu;
+          NjLayout():Layout(){
+            this->SetBackgroundColor(njClr(g_t.bg));
+            topB=Rectangle::New(40,20,1840,96,njClr(g_t.cd),18);botB=Rectangle::New(40,986,1840,72,njClr(g_t.cd),16);this->Add(topB);this->Add(botB);
+            if(auto lt=render::LoadImageFromFile("romfs:/logo.png")){lg=Image::New(64,24,pu::sdl2::TextureHandle::New(lt));this->Add(lg);}
+            ttl=TextBlock::New(148,26,"Nightjar");ttl->SetColor(njClr(g_t.ac));sub=TextBlock::New(150,70,"v" NJ_VER);sub->SetColor(njClr(g_t.tx));hud=TextBlock::New(1340,48,"Switch Ready");hud->SetColor(njClr(g_t.ac));
+            const char* tn[]={"Home","PCs & Wake","Presets & Settings","Stream Doctor","About"};
+            for(int i=0;i<5;i++){int px=40+i*372;auto pl=Rectangle::New(px,130,356,56,njClr(i==0?g_t.fc:g_t.cd),12);auto lb=TextBlock::New(px+24,143,tn[i]);lb->SetColor(njClr(i==0?g_t.ac:g_t.tx));pills.push_back(pl);lbls.push_back(lb);this->Add(pl);this->Add(lb);}
+            indB=Rectangle::New(52,182,332,4,njClr(g_t.ac));menu=Menu::New(40,202,1840,njClr(g_t.cd),njClr(g_t.fc),92,8);
+            sts=TextBlock::New(68,1006,g_msg);sts->SetColor(njClr(g_t.tx));hnt=TextBlock::New(1120,1006,"[L/R] Views  [A] Select  [X] Refresh  [Y] Update  [+] Quit");hnt->SetColor(njClr(g_t.ac));
+            this->Add(indB);this->Add(ttl);this->Add(sub);this->Add(hud);this->Add(menu);this->Add(sts);this->Add(hnt);
+          }
+          PU_SMART_CTOR(NjLayout)
+        };
+        class NjApp:public Application{
+        public:
+          NjLayout::Ref ly;int tab=0;using Application::Application;PU_SMART_CTOR(NjApp)
+          void applyT(){ly->SetBackgroundColor(njClr(g_t.bg));ly->topB->SetColor(njClr(g_t.cd));ly->botB->SetColor(njClr(g_t.cd));ly->indB->SetColor(njClr(g_t.ac));ly->ttl->SetColor(njClr(g_t.ac));ly->sub->SetColor(njClr(g_t.tx));ly->hud->SetColor(njClr(g_t.ac));ly->sts->SetColor(njClr(g_t.tx));ly->hnt->SetColor(njClr(g_t.ac));NJ_MC ly->menu->SetItemsFocusColor(njClr(g_t.fc));}
+          void item(const std::string& l,std::function<void()> f){auto i=MenuItem::New(l);i->SetColor(njClr(g_t.tx));i->AddOnKey(f);ly->menu->AddItem(i);}
+          void build(){
+            ly->menu->ClearItems();
+            for(int i=0;i<5;i++){ly->pills[i]->SetColor(njClr(i==tab?g_t.fc:g_t.cd));ly->lbls[i]->SetColor(njClr(i==tab?g_t.ac:g_t.tx));}
+            ly->indB->SetX(52+tab*372);ly->sub->SetText(std::string("v" NJ_VER " • ")+(g_mrk?"Mariko T210B01":"Erista T210")+" • "+g_t.nm);
+            const char* pl[]={"Enthusiast (Ultra-Low Latency)","Smoothest (60Hz Paced)","Balanced (Wi-Fi Safe)","Sharp Detail (1080p + Filter)","Handheld Battery Saver"};
+            if(tab==0){item(std::string("Refresh Host Apps (")+g_c.host+")",[this](){apps();build();});for(auto& a:g_ap){auto id=a.second;item("▶  "+a.first,[this,id](){stream(id);build();});}}
+            else if(tab==1){
+              item(std::string("PC Host / Tailscale IP:  ")+g_c.host,[this](){SwkbdConfig k;if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.host);swkbdShow(&k,g_c.host,64);swkbdClose(&k);g_c.sv();apps();build();}});
+              item(std::string("Wake-on-LAN MAC:  ")+(*g_c.mac?g_c.mac:"Set MAC"),[this](){int c=this->CreateShowDialog("Wake PC","Wake host or edit MAC:",{"Send Wake-on-LAN","Edit MAC","Cancel"},true);if(c==0)wol();else if(c==1){SwkbdConfig k;if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.mac);swkbdShow(&k,g_c.mac,32);swkbdClose(&k);g_c.sv();}}build();});
+              item("Fetch Paired Host Apps (:47984)",[this](){apps();build();});
+              item("Quit Active Host Session (/cancel)",[this](){hg("/cancel?uniqueid=0123456789ABCDEF");g_msg="Stopped host session.";build();});
+            }else if(tab==2){
+              item(std::string("Nightjar Preset:  ")+pl[g_c.pr],[this,pl](){int c=this->CreateShowDialog("Preset","Select Erista/Mariko preset:",{pl[0],pl[1],pl[2],pl[3],pl[4],"Cancel"},true);if(c>=0&&c<5){g_c.setP(c,g_mrk);build();}});
+              item(std::string("Resolution:  ")+(g_c.res?"1920x1080":"1280x720"),[this](){g_c.res=1-g_c.res;g_c.sv();build();});
+              item(std::string("Frame Rate:  ")+(g_c.fps?"60 FPS":"30 FPS"),[this](){g_c.fps=1-g_c.fps;g_c.sv();build();});
+              item(std::string("Codec (NVDEC):  ")+(g_c.cod?"HEVC":"H.264"),[this](){g_c.cod=1-g_c.cod;g_c.sv();build();});
+              item("Bitrate:  "+std::to_string(g_c.br)+" Mbps",[this](){int c=this->CreateShowDialog("Bitrate","Target bitrate:",{"10 Mbps","20 Mbps","25 Mbps","35 Mbps","50 Mbps","65 Mbps (Mariko)","Cancel"},true);const int bm[]={10,20,25,35,50,65};if(c>=0&&c<6){g_c.br=bm[c];g_c.sv();build();}});
+              item(std::string("Experimental — Adaptive Congestion/IDR:  ")+(g_c.abr?"On":"Off"),[this](){g_c.abr=!g_c.abr;g_c.sv();build();});
+              item(std::string("Experimental — Spatial Filter:  ")+(g_c.flt?"On":"Off"),[this](){g_c.flt=!g_c.flt;g_c.sv();build();});
+              item(std::string("Experimental — 250Hz SixAxis Gyro:  ")+(g_c.gyr?"On":"Off"),[this](){g_c.gyr=!g_c.gyr;g_c.sv();build();});
+              item(std::string("Experimental — HD Rumble & Touch:  ")+(g_c.rmb?"On":"Off"),[this](){g_c.rmb=!g_c.rmb;g_c.tch=g_c.rmb;g_c.sv();build();});
+              item("Theme:  "+g_t.nm,[this](){auto o=g_ths;o.push_back("Cancel");int c=this->CreateShowDialog("Theme","Select Nightjar JSON theme:",o,true);if(c>=0&&c<(int)g_ths.size()){snprintf(g_c.tp,128,"%s",g_ths[c].c_str());g_t.ld(g_c.tp);g_c.sv();applyT();build();}});
+            }else if(tab==3){char dm[96];snprintf(dm,96,"NVTEGRA Decode: %.2f ms | IDR Recoveries: %u",g_ms.load(),g_idr.load());item(std::string("SoC: ")+(g_mrk?"Mariko (T210B01)":"Erista (T210)")+" — 60Hz Low-Delay Active",[](){});item(dm,[](){});}
+            else{
+              item("Nightjar v" NJ_VER " — Author: Ramazan Kara (github.com/RamazanKara/nightjar)",[](){});
+              item("UI Engine: XorTroll Plutonium (github.com/XorTroll/Plutonium)",[](){});
+              item("Core: cgutman (moonlight-common-c) • averne (FFmpeg nvtegra)",[](){});
+              item("Update Nightjar Switch Build (" NJ_GH ")",[this](){ota();build();});
+            }
+            ly->menu->SetSelectedIndex(0);ly->sts->SetText(g_msg);
+          }
+          void OnLoad() override {
+            g_c.ld();mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);
+            if(access("sdmc:/switch/nightjar/client.pem",F_OK)){
+              for(const char* od:{"sdmc:/switch/Moonlight-Switch","sdmc:/switch/Artemis-Switch"})if(DIR* d=opendir(od)){while(dirent* e=readdir(d)){std::string fn(e->d_name),fp=std::string(od)+"/"+fn;if(fn.find("client")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/client.pem");else if(fn.find("key")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/key.pem");}closedir(d);}
+              if(access("sdmc:/switch/nightjar/client.pem",F_OK)){cpf("romfs:/client.pem","sdmc:/switch/nightjar/client.pem");cpf("romfs:/key.pem","sdmc:/switch/nightjar/key.pem");}
+            }
+            g_ths.clear();for(const char* td:{"romfs:/themes","sdmc:/switch/nightjar/themes"})if(DIR* d=opendir(td)){while(dirent* e=readdir(d)){std::string f(e->d_name);if(f.size()>5&&f.substr(f.size()-5)==".json")g_ths.push_back(std::string(td)+"/"+f);}closedir(d);}
+            std::sort(g_ths.begin(),g_ths.end());g_t.ld(g_c.tp);ly=NjLayout::New();build();this->LoadLayout(ly);
+            this->AddRenderCallback([this](){static u32 tk=0;if((tk++&63)==0){u32 bt=100,ip=0;psmGetBatteryChargePercentage(&bt);nifmGetCurrentIpAddress(&ip);time_t nw=time(0);tm* lt=localtime(&nw);char hb[96];snprintf(hb,96,"%u.%u.%u.%u  |  %02d:%02d  |  %u%%",ip&255,(ip>>8)&255,(ip>>16)&255,(ip>>24)&255,lt?lt->tm_hour:0,lt?lt->tm_min:0,bt);ly->hud->SetText(hb);ly->sts->SetText(g_msg);}});
+            this->SetOnInput([this](const u64 dn,const u64,const u64,const TouchPoint){if(dn&HidNpadButton_Plus)this->CloseWithFadeOut();else if(dn&(HidNpadButton_L|HidNpadButton_ZL)){tab=(tab+4)%5;build();}else if(dn&(HidNpadButton_R|HidNpadButton_ZR)){tab=(tab+1)%5;build();}else if(dn&HidNpadButton_X){apps();build();}else if(dn&HidNpadButton_Y){ota();build();}});
+          }
+        };
+        int main(int,char**){
+          plInitialize(PlServiceType_User);socketInitializeDefault();nifmInitialize(NifmServiceType_User);psmInitialize();hidInitializeTouchScreen();
+          hidInitializeVibrationDevices(&g_vib,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);
+          if(R_SUCCEEDED(splInitialize())){u64 hw=0;if(R_SUCCEEDED(splGetConfig(SplConfigItem_HardwareType,&hw)))g_mrk=(hw>=2);splExit();}
+          curl_global_init(CURL_GLOBAL_DEFAULT);
+          auto ropts=render::RendererInitOptions(SDL_INIT_VIDEO|SDL_INIT_AUDIO,render::RendererHardwareFlags);
+          ropts.UseImage(IMG_INIT_PNG|IMG_INIT_JPG);ropts.AddDefaultAllSharedFonts();ropts.UseRomfs();NJ_RO
+          auto app=NjApp::New(render::Renderer::New(ropts));app->Load();app->ShowWithFadeIn();
+          curl_global_cleanup();psmExit();nifmExit();socketExit();plExit();return 0;
+        }
+        '''
+        open(f"{wk}/app/main.cpp","w").write("\n".join(l[8:] if l.startswith("        ") else l for l in cpp.splitlines()))
+
+        sh = "\n".join([
+          "#!/bin/bash","set -e","export DEVKITPRO=/opt/devkitpro",
+          "export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/portlibs/switch/bin:/usr/local/bin:/usr/bin:/bin",
+          "export CMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates",
+          "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
+          'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
+          "dkp-pacman -Sy --noconfirm || true",
+          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-libtiff switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
+          "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
+          "cd /work/pu/Plutonium && make -j$(nproc) && PU_A=$(find /work/pu -name 'libpu*.a')",
+          "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
+          "MLC=$(find /work/mlc/build -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
+          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+          f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
+        ])
+        open(f"{wk}/b.sh","w").write(sh); os.chmod(f"{wk}/b.sh",0o755)
+        subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], check=True)
+
+        nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
+        sgh = json.dumps({"url":f"https://api.github.com/repos/{repo}/releases","assets":[{"name":"nightjar-switch.zip","path":"/"},{"name":"nightjar.nro","path":"/switch/nightjar/nightjar.nro"}]},indent=2)
+        inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} for Nintendo Switch (Erista & Mariko)"},indent=2)
+        with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
+          zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
+          for ft in os.listdir(f"{wk}/app/romfs/themes"):
+            if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
+          zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
+          zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
+
+        notes = f"Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Hardware: Erista (T210) & Mariko (T210B01) NVTEGRA (H.264/HEVC), Plutonium UI, Opus, HD Rumble, Touch Trackpad, 250Hz SixAxis Gyro, Wake-on-LAN.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
+        subprocess.run(["gh","release","delete",rel,"--repo",repo,"--yes","--cleanup-tag"], check=False)
+        subprocess.run(["gh","release","create",rel,"--repo",repo,"--target","main","--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
+        print("SUCCESS: Published release", rel)
+# === END OF WORKFLOW ===
