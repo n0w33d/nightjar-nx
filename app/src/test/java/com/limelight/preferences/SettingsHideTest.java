@@ -121,6 +121,36 @@ public class SettingsHideTest {
     }
 
     @Test
+    @Config(sdk = {28, 29})
+    public void passthroughFormatFollowsAndroidSupportAndTheMoreSwitch() {
+        String parent = "checkbox_audio_passthrough";
+        String format = "list_audio_passthrough_format";
+        prefs().edit().putString(format, "unknown").commit();
+        boolean available = android.os.Build.VERSION.SDK_INT >= 29;
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            StreamSettings.SettingsFragment audio = open(screen, "audio");
+            assertTrue(StreamSettings.foldsInSection(context(), "audio", format));
+            assertEquals(available, visible(audio).contains(parent));
+            assertFalse(visible(audio).contains(format));
+            ((TwoStatePreference) audio.findPreference(parent)).setChecked(true);
+            settle(screen);
+            assertEquals(available, visible(audio).contains(format));
+            if (available) {
+                assertEquals(visible(audio).indexOf(parent) + 1, visible(audio).indexOf(format));
+                android.preference.ListPreference picker = (android.preference.ListPreference) audio.findPreference(format);
+                assertEquals("auto", picker.getValue());
+                assertArrayEquals(new String[] {"auto", "ac3", "eac3"}, picker.getEntryValues());
+                picker.setValue("ac3");
+                ((TwoStatePreference) audio.findPreference(parent)).setChecked(false);
+                settle(screen);
+                assertFalse(visible(audio).contains(format));
+                assertEquals("ac3", prefs().getString(format, null));
+            }
+        }
+    }
+
+    @Test
     public void showDebugSettingsIsAnAppSwitchOffByDefaultAndItsValueIsKept() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
@@ -144,6 +174,7 @@ public class SettingsHideTest {
         StreamSettings.rememberRail(context(), true);
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             assertTrue("More settings is open", listed(screen, "advanced"));
             assertFalse("not by default", listed(screen, "debug"));
@@ -513,17 +544,20 @@ public class SettingsHideTest {
     }
 
     @Test
-    public void theMoreCountLeavesOutRowsThatDoNothing() {
+    public void aDeviceRowHiddenBecauseItDoesNothingComesBackInItsPlace() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment fragment = open(screen, "input");
-            screen.moreOpen.remove("input");
-            fragment.devicesChanged();
-            String without = String.valueOf(fragment.findPreference("more_input").getTitle());
+            assertFalse("no touchpad: its own row is left out",
+                    visible(fragment).contains("checkbox_native_touchpad"));
+            assertEquals(screen.getString(R.string.settings_more),
+                    String.valueOf(fragment.findPreference("more_input").getTitle()));
             devices.touchpad = true;
             fragment.devicesChanged();
-            String with = String.valueOf(fragment.findPreference("more_input").getTitle());
-            assertNotEquals("a touchpad adds its rows to the count", without, with);
+            assertTrue("a touchpad adds its rows", visible(fragment).contains("checkbox_native_touchpad"));
+            assertEquals("the fold keeps its plain label",
+                    screen.getString(R.string.settings_more),
+                    String.valueOf(fragment.findPreference("more_input").getTitle()));
         }
     }
 

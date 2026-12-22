@@ -53,11 +53,27 @@ def load_catalog(root=ROOT):
     data["_android_by_key"] = {s["key"]: s for s in data["android_setting"]}
     data["_desktop_by_key"] = {s["key"]: s for s in data["desktop_setting"]}
     for s in data["android_setting"]:
-        if "desktop_key" in s and s["desktop_key"] not in data["_desktop_by_key"]:
-            raise ValueError(f"Unknown desktop_key {s['desktop_key']!r} on android_setting {s['key']!r}")
+        if "desktop_key" in s:
+            dk = s["desktop_key"]
+            if dk not in data["_desktop_by_key"]:
+                raise ValueError(f"Unknown desktop_key {dk!r} on android_setting {s['key']!r}")
+            back = data["_desktop_by_key"][dk].get("android_key")
+            if back != s["key"]:
+                raise ValueError(
+                    f"Asymmetric mapping: android_setting {s['key']!r} -> desktop_key {dk!r}, "
+                    f"but desktop_setting {dk!r} has android_key {back!r}"
+                )
     for s in data["desktop_setting"]:
-        if "android_key" in s and s["android_key"] not in data["_android_by_key"]:
-            raise ValueError(f"Unknown android_key {s['android_key']!r} on desktop_setting {s['key']!r}")
+        if "android_key" in s:
+            ak = s["android_key"]
+            if ak not in data["_android_by_key"]:
+                raise ValueError(f"Unknown android_key {ak!r} on desktop_setting {s['key']!r}")
+            back = data["_android_by_key"][ak].get("desktop_key")
+            if back != s["key"]:
+                raise ValueError(
+                    f"Asymmetric mapping: desktop_setting {s['key']!r} -> android_key {ak!r}, "
+                    f"but android_setting {ak!r} has desktop_key {back!r}"
+                )
     return data
 
 
@@ -347,7 +363,6 @@ def generate_settings_md_body(cat, root=ROOT):
     res = root / "app/src/main/res"
     java = root / "app/src/main/java/com/limelight"
     by_key = cat["_android_by_key"]
-    const_map = {c["name"]: c["value"] for c in cat["android_const"] if c["type"] == "String"}
 
     resources = {}
     for file in sorted((res / "values").glob("*.xml")):
@@ -579,13 +594,7 @@ def generate_settings_md_body(cat, root=ROOT):
     names = array("@array/stream_preset_names")
     if presets != ["NATIVE", "ENTHUSIAST", "SMOOTH_TV", "WIFI_AWAY", "BATTERY_SAVER"] or len(names) != len(presets):
         raise ValueError("Review the changed presets")
-    block = source.split("LATENCY_SWITCHES = {", 1)[1].split("};", 1)[0]
-    switches = re.findall(r'^\s+(?:"([a-z_]+)"|PreferenceConfiguration\.([A-Z_]+)),$', block, re.M)
-    resolved_switches = [literal or const_map[constant] for literal, constant in switches]
-    switch_titles = [
-        resolve(nodes[key].get(ANDROID + "title"))
-        for key in resolved_switches
-    ]
+
     lines += [
         "## Presets",
         "",
@@ -601,8 +610,7 @@ def generate_settings_md_body(cat, root=ROOT):
         "| Frame pacing | Lowest latency | Lowest latency | Smoothest video | Balanced | Balanced with FPS limit |",
         f"| {resolve('@string/title_lower_refresh')} | Off | Off | Off | Off | On, or On, matched to the game, where that was chosen |",
         "",
-        "Native and Enthusiast also turn this back on; the other presets leave it as it is: " + ", ".join(switch_titles) + ".",
-        "",
+
         "## Profiles",
         "",
         f"{resolve(profiles.get(ANDROID + 'title'))} (`stream_profiles`), under the presets on the Settings overview: "

@@ -63,6 +63,8 @@ public final class HostCapabilities {
         /** CursorShapeVersion 3: the PC reports its cursor's state, so the mouse switches modes by itself. */
         AUTOMATIC_MOUSE(R.string.host_feature_automatic_mouse),
         FRAME_WARP(R.string.host_feature_frame_warp),
+        /** MotionCoverVersion: the PC says how each picture moved, to bridge missing ones. */
+        MOTION_COVER(0),
         NATIVE_API(0),
         SLEEP(0),
         FILE_UPLOAD(0),
@@ -84,7 +86,6 @@ public final class HostCapabilities {
         IMAGE_CLIPBOARD(0),
         SHARED_FOLDERS(0),
         COOP(0),
-        NEURAL_FRAME_GENERATION(0),
         MIC_ONLY(0),
         CONTINUE_HERE(0),
         PC_RESTART(0),
@@ -108,7 +109,15 @@ public final class HostCapabilities {
         ACKED_LTR(0),
         HDR_CALIBRATION(0),
         GAMEPAD_OVERRIDE(0),
-        WIFI_KEEP_AWAKE(0);
+        WORKSTATION_WORKSPACES(0),
+        WORKSTATION_CONTROL(0),
+        /** Pre-pairing guidance copy from this host's console: informational only, never authority. */
+        PAIRING_GUIDE(0),
+        WIFI_KEEP_AWAKE(0),
+        PRIVACY_CURTAIN(0),
+        MONITOR_SWITCH(0),
+        DVR_DOWNLOAD(0),
+        WORKSTATION_AGENT(0);
 
         @StringRes public final int label;
 
@@ -188,6 +197,8 @@ public final class HostCapabilities {
     public static final int NATIVE_CURSOR_SHAPE_LARGE = 4;
     /** The host advertised CursorShapeVersion 3 (cursor state for automatic mouse mode). */
     public static final int NATIVE_CURSOR_STATE = 8;
+    /** Not from serverinfo: MoonBridge adds it to the engine's bits for a stream that asks for motion cover. */
+    public static final int NATIVE_MOTION_COVER = 32;
     public static final String NVIDIA_ENHANCEMENTS_FIELD = "NvidiaEnhancements";
     public static final String MAX_VIDEO_PACKET_FIELD = "MaxVideoPacket";
     public static final int MAX_VIDEO_PACKET = 8192;
@@ -201,6 +212,7 @@ public final class HostCapabilities {
     private final Family family;
     private final String hostVersion;
     private final int nativeApiVersion;
+    private final int internetPlayVersion;
     private final int hdrFormats;
     private final int maxVideoPacket;
     private final int nvidiaEnhancements;
@@ -215,6 +227,7 @@ public final class HostCapabilities {
         this.family = Family.UNKNOWN;
         this.hostVersion = null;
         this.nativeApiVersion = -1;
+        this.internetPlayVersion = Integer.MIN_VALUE;
         this.hdrFormats = 0;
         this.maxVideoPacket = 0;
         this.nvidiaEnhancements = 0;
@@ -234,6 +247,7 @@ public final class HostCapabilities {
         this.family = Family.valueOf(snap.getString("family"));
         this.hostVersion = snap.isNull("host_version") ? null : snap.getString("host_version");
         this.nativeApiVersion = snap.getInt("native_api_version");
+        this.internetPlayVersion = snap.optInt("internet_play_version", Integer.MIN_VALUE);
         this.hdrFormats = snap.getInt("hdr_formats");
         this.maxVideoPacket = snap.getInt("max_video_packet");
         this.nvidiaEnhancements = snap.getInt("nvidia_enhancements");
@@ -293,7 +307,10 @@ public final class HostCapabilities {
     public boolean isRubylight() { return family == Family.RUBYLIGHT; }
     public String hostVersion() { return hostVersion; }
     public int nativeApiVersion() { return nativeApiVersion; }
+    /** Play over the internet on the PC: 0 while it is off there, -1 without it, {@code Integer.MIN_VALUE} unknown. */
+    public int internetPlayVersion() { return internetPlayVersion; }
     public boolean has(Feature feature) { return availability(feature).isSupported(); }
+    public boolean hasWorkstationAgent() { return has(Feature.WORKSTATION_AGENT); }
     public int maxVideoPacket() { return maxVideoPacket; }
     public int nvidiaEnhancements() { return nvidiaEnhancements; }
     public boolean offersEnhancement(int bit) { return bit != 0 && (nvidiaEnhancements & bit) == bit; }

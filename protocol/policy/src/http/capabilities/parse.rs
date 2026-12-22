@@ -88,6 +88,7 @@ impl Evidence {
             cursor_shape_version: -1,
             frame_warp_version: -1,
             frame_warp_protocol: -1,
+            motion_cover_version: -1,
             native_api_version: -1,
             power_action_version: -1,
             hdr_formats: -1,
@@ -116,6 +117,7 @@ impl Evidence {
             ltr_ack_version: -1,
             hdr_calibration_version: -1,
             gamepad_override_version: -1,
+            pairing_guide_version: -1,
             wifi_keepawake_version: -1,
             ..Default::default()
         };
@@ -150,9 +152,23 @@ impl Evidence {
                 }
                 "NetworkPathVersion" => e.network_path_version = i32::from(text.trim() == "1"),
                 "ControllerPreparation" => e.controller_preparation = text.trim() == "1",
+                "PairingGuide" => {
+                    // This hint is shown before pairing. Conflicting or malformed
+                    // hints leave the user with the host-independent directions.
+                    let version = unsigned(&text, 0xFFFF) as i32;
+                    e.pairing_guide_version = if e.pairing_guide_version == -1
+                        && field.elements().next().is_none()
+                        && text.trim() == version.to_string()
+                    {
+                        version
+                    } else {
+                        0
+                    };
+                }
                 "CursorShapeVersion" => e.cursor_shape_version = unsigned(&text, 0xFFFF) as i32,
                 "FrameWarpVersion" => e.frame_warp_version = unsigned(&text, 0xFFFF) as i32,
                 "FrameWarpProtocol" => e.frame_warp_protocol = unsigned(&text, 0xFFFF) as i32,
+                "MotionCoverVersion" => e.motion_cover_version = unsigned(&text, 0xFFFF) as i32,
                 "HdrFormats" => e.hdr_formats = unsigned(&text, 0xFF) as i32,
                 "FecControlVersion" => e.fec_control_version = unsigned(&text, 0xFFFF) as i32,
                 "BandwidthProbeVersion" => {

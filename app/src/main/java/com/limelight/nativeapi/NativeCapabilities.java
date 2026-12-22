@@ -39,6 +39,12 @@ public final class NativeCapabilities {
     public static final String AUDIO_PARTY = "audio.party";
     /** GET /session/suspend reads Quick Suspend's state; POST /session/suspend and /session/resume pause and resume the game. */
     public static final String QUICK_SUSPEND = "session.quick_suspend";
+    /** POST /workstation/workspaces syncs paired Work controller workspaces while this exact current listing is present. */
+    public static final String WORKSTATION_WORKSPACES = "workstation.workspaces.v1";
+    /** GET /workstation/status and the /workstation/* POST routes answer for this device while this exact current listing is present. */
+    public static final String WORKSTATION_CONTROL = "workstation.control.v1";
+    /** GET and POST /workstation/agent surface host AI agent HUD status and remote human-supervision controls. */
+    public static final String WORKSTATION_AGENT = "workstation_agent";
 
     public final int apiVersion;
     public final String hostName;
@@ -114,6 +120,30 @@ public final class NativeCapabilities {
         return (view || launch) && has(id);
     }
 
+    /**
+     * Whether paired Work controller workspace sync is offered: the current native
+     * {@code workstation.workspaces.v1} listing and live View streams permission. Launch and Host
+     * control alone never enable it.
+     */
+    public boolean offersWorkstationWorkspaces() {
+        return apiVersion == 1 && view && has(WORKSTATION_WORKSPACES);
+    }
+
+    /**
+     * Whether paired Work session control is offered: the current native
+     * {@code workstation.control.v1} listing and live View streams permission. Launch and Host
+     * control alone never enable it; the host's answer says which routes the live Work grant
+     * (view or control) allows.
+     */
+    public boolean offersWorkstationControl() {
+        return apiVersion == 1 && view && has(WORKSTATION_CONTROL);
+    }
+
+    /** Whether host AI agent HUD status and supervision controls are offered for this device. */
+    public boolean offersWorkstationAgent() {
+        return apiVersion == 1 && has(WORKSTATION_AGENT) && (view || launch || hostControl);
+    }
+
     /** Whether {@code knownJson} ({@link KnownCapabilities#of}) offers moving the game's stream to this device, which takes View and Launch. */
     public static boolean offersContinueHere(String knownJson) {
         if (knownJson == null) {
@@ -137,6 +167,15 @@ public final class NativeCapabilities {
         } catch (Json.SyntaxException e) {
             return false;
         }
+    }
+
+    /**
+     * Whether a device without Launch can join a game someone plays there: as a guest ({@code session.guests}), or as a
+     * friend with an invite, whom the host lets ask even while other devices may not ({@code session.guest-invites}).
+     */
+    public static boolean offersJoining(String knownJson) {
+        NativeCapabilities capabilities = parseOptional(knownJson);
+        return capabilities != null && (capabilities.has(SESSION_GUESTS) || capabilities.has(GUEST_INVITES));
     }
 
     /** Whether the host advertises {@code feature} (one of the constants here, or any other name). */

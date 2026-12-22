@@ -4,6 +4,7 @@
 use super::*;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 
+/// Fails for a hardware device where this machine has no graphics card.
 fn make_device(
     driver: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
 ) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -23,7 +24,20 @@ fn make_device(
             Some(&mut context),
         )?;
     }
-    Ok((device.unwrap(), context.unwrap()))
+    let device: ID3D11Device = device.unwrap();
+    if driver == D3D_DRIVER_TYPE_HARDWARE && crate::gpu_adapters::skips_without_a_gpu(&device) {
+        return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED.into());
+    }
+    Ok((device, context.unwrap()))
+}
+
+/// What Windows gives where there is no graphics card counts as software, with or without its flag.
+#[test]
+fn the_basic_render_driver_is_no_graphics_card() {
+    let (warp, _) = make_device(D3D_DRIVER_TYPE_WARP).expect("WARP device");
+    let (name, software) = crate::gpu_adapters::software_adapter(&warp);
+    eprintln!("{name}");
+    assert!(software, "{name}");
 }
 
 /// Tier 2.3: `CopySubresourceRegion1(..., D3D11_COPY_DISCARD)` copies pixel-exact NV12 data
@@ -275,7 +289,7 @@ fn ffmpeg_d3d11va_decodes_on_separate_device_and_renders_on_renderer_device() {
                     &rtv,
                     [0.0, 0.0, 256.0, 256.0],
                     &pic,
-                    Output { linear: false, color_scale: 1.0, headroom: 1.0 },
+                    Output { linear: false, dither_8bit: false, color_scale: 1.0, headroom: 1.0 },
                     Tone { white_nits: 80.0, ..Tone::default() },
                     |submit| held.with_decoder_lock(submit),
                 )

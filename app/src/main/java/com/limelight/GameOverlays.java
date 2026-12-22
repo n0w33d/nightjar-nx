@@ -95,8 +95,8 @@ final class GameOverlays {
     };
 
     /**
-     * Keeps passive 1 Hz HUD views from casting Android 15+ small-view 30/60 Hz frame-rate votes
-     * while the video surface or ARR governs the display refresh rate.
+     * Keeps passive HUD, touch, cursor, and overlay views from casting Android 15+ small-view
+     * 30/60 Hz frame-rate votes while the video surface or ARR governs the display refresh rate.
      */
     void applyPassiveFrameRateCategory() {
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -113,7 +113,20 @@ final class GameOverlays {
             }
         }
         setNoFrameRatePreference(game.streamMenuHint);
+        setNoFrameRatePreference(game.findViewById(R.id.callNotice));
+        setNoFrameRatePreference(game.findViewById(R.id.callNoticeText));
+        setNoFrameRatePreference(game.findViewById(R.id.callNoticeKeep));
         setNoFrameRatePreference(game.notificationOverlayView);
+        setNoFrameRatePreference(game.findViewById(R.id.backgroundTouchView));
+        setNoFrameRatePreference(game.findViewById(R.id.localCursor));
+        setNoFrameRatePreference(game.findViewById(R.id.overlaySnapGuides));
+        setNoFrameRatePreference(game.gameTouchControls);
+        if (game.modernController != null) {
+            game.modernController.applyPassiveFrameRateCategory();
+        }
+        setNoFrameRatePreference(game.micButton);
+        setNoFrameRatePreference(game.menuButton);
+        setNoFrameRatePreference(game.findViewById(R.id.inputOnlyStatus));
     }
 
     private static void setNoFrameRatePreference(View view) {
@@ -146,16 +159,26 @@ final class GameOverlays {
         if (game.prefConfig.enablePerfOverlay) togglePerformanceOverlay();
     }
 
+    // A pad that looks like a TV remote counts once the stream takes it, on its first gamepad button.
+    boolean hasController() {
+        return game.physicalControllerConnected || com.limelight.ui.StreamMenuHint.hasGamepad() ||
+                (game.controllerHandler != null && game.controllerHandler.hasUsbControllers());
+    }
+
+    // How to open the stream menu with the inputs in hand and the chosen button combination.
+    String streamMenuHintText() {
+        return com.limelight.ui.StreamMenuHint.text(game, hasController(),
+                game.prefConfig.gamepadMenuCombo, game.prefConfig.gamepadQuitCombo);
+    }
+
     // Once, on the first stream: how to open the stream menu with this device's own inputs.
     void showStreamMenuHint() {
-        if (!game.foreground || !game.connected || game.isFinishing() || game.streamMenu != null || game.streamMenuHint == null ||
-                game.isHidingOverlays || com.limelight.ui.StreamMenuHint.seen(game)) {
+        if ((game.prefConfig != null && game.prefConfig.disableWarnings)
+                || !game.foreground || !game.connected || game.isFinishing() || game.streamMenu != null || game.streamMenuHint == null ||
+                game.isHidingOverlays || game.callNotice.showing() || com.limelight.ui.StreamMenuHint.seen(game)) {
             return;
         }
-        boolean controller = com.limelight.ui.StreamMenuHint.hasGamepad() ||
-                (game.controllerHandler != null && game.controllerHandler.hasUsbControllers());
-        String text = com.limelight.ui.StreamMenuHint.text(game, controller,
-                game.prefConfig.gamepadMenuCombo, game.prefConfig.gamepadQuitCombo);
+        String text = streamMenuHintText();
         game.streamMenuHint.setText(text);
         game.streamMenuHint.setContentDescription(text + " " + game.getString(R.string.stream_menu_hint_close));
         game.streamMenuHint.setOnClickListener(view -> dismissStreamMenuHint(true));
@@ -286,17 +309,21 @@ final class GameOverlays {
     }
 
     /**
-     * Puts the first-stream hint where it stands clear of the performance overlay and visible on-screen
-     * controls: below them when they share the hint's columns at the top, at the top otherwise.
+     * Puts the first-stream hint, or what a call says in its place, where it stands clear of the performance overlay
+     * and visible on-screen controls: below them when they share the hint's columns at the top, at the top otherwise.
      */
     void placeStreamMenuHint() {
-        if (game.streamMenuHint != null && game.streamMenuHint.getVisibility() == View.VISIBLE) {
+        placeStreamMenuHint(game.streamMenuHint);
+        placeStreamMenuHint(game.findViewById(R.id.callNotice));
+    }
+
+    private void placeStreamMenuHint(View hint) {
+        if (hint != null && hint.getVisibility() == View.VISIBLE) {
             View localOverlay = game.externalPresentation == null
                     ? game.performanceOverlayScroll
                     : game.findViewById(R.id.performanceOverlayScroll);
             if (localOverlay != null) {
-                com.limelight.ui.StreamMenuHint.place(
-                        game.streamMenuHint, localOverlay, this::collectOverlayObstacles);
+                com.limelight.ui.StreamMenuHint.place(hint, localOverlay, this::collectOverlayObstacles);
             }
         }
     }
@@ -320,7 +347,8 @@ final class GameOverlays {
         }
         config.layersText = com.limelight.preferences.StreamLayersText.applied(game, layers);
         if (config.layersText == null) return;
-        if (firstStart && layers.reason == com.limelight.preferences.StreamLayers.Reason.NETWORK) {
+        if (firstStart && layers.reason == com.limelight.preferences.StreamLayers.Reason.NETWORK
+                && !config.disableWarnings) {
             game.messages.countedNotice(config.layersText);
         } else {
             game.messages.note(config.layersText);

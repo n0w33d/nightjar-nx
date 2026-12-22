@@ -143,6 +143,7 @@ public class SettingsCatalogGen {
     static final String RETIRED_RUST_ENGINE_DEFAULT_ON_PREF_STRING = "rust_engine_default_on";
     static final String PACKED_444_PREF_STRING = "experimental_packed_444";
     static final String FRAME_WARP_PREF_STRING = "checkbox_frame_warp";
+    static final String MOTION_COVER_PREF_STRING = "checkbox_motion_cover";
     static final String RTX_HDR_PREF_STRING = "list_rtx_hdr";
     static final String RTX_VIDEO_PREF_STRING = "list_rtx_video";
     static final String RETIRED_CHIPSET_TUNING_PREF_STRING = "checkbox_experimental_chipset_tuning";
@@ -150,8 +151,10 @@ public class SettingsCatalogGen {
     static final String ABSOLUTE_MOUSE_MODE_PREF_STRING = "checkbox_absolute_mouse_mode";
     static final String ENABLE_AUDIO_FX_PREF_STRING = "checkbox_enable_audiofx";
     static final String AUDIO_PASSTHROUGH_PREF_STRING = "checkbox_audio_passthrough";
+    static final String AUDIO_PASSTHROUGH_FORMAT_PREF_STRING = "list_audio_passthrough_format";
     static final String MUTE_AUDIO_PREF_STRING = "checkbox_mute_audio";
     static final String MUTE_ON_FOCUS_LOSS_PREF_STRING = "checkbox_mute_on_focus_loss";
+    static final String DURING_CALLS_PREF_STRING = "list_during_calls";
     static final String DUAL_SCREEN_PREF_STRING = "checkbox_dual_screen";
     static final String SECOND_SCREEN_RESOLUTION_PREF_STRING = "list_resolution_screen2";
     public static final String SECOND_SCREEN_NATIVE = "native";
@@ -195,7 +198,7 @@ public class SettingsCatalogGen {
     static final String DEFAULT_RESOLUTION = "1280x720";
     static final String DEFAULT_FPS = "60";
     static final boolean DEFAULT_STRETCH = false;
-    static final boolean DEFAULT_DISABLE_TOASTS = false;
+    static final boolean DEFAULT_DISABLE_TOASTS = true;
     static final boolean DEFAULT_HOST_AUDIO = false;
     static final boolean DEFAULT_ENABLE_MIC = false;
     static final int DEFAULT_DEADZONE = 7;
@@ -257,6 +260,7 @@ public class SettingsCatalogGen {
     public static final String RES_NATIVE = "Native";
     static final String PC_PROFILES_OVERRIDES_PREF_STRING = "pc_profiles_overrides";
     static final String AUTO_RECONNECT_DEFAULT_ON_PREF_STRING = "auto_reconnect_default_on";
+    static final String DISABLE_WARNINGS_DEFAULT_ON_PREF_STRING = "disable_warnings_default_on";
     static final String OVERLAY_MODE_PREF_STRING = "performance_overlay_mode";
     static final String OVERLAY_POSITION_PREF_STRING = "performance_overlay_position";
     static final String OVERLAY_OPACITY_PREF_STRING = "performance_overlay_opacity";
@@ -299,6 +303,8 @@ public class SettingsCatalogGen {
             "checkbox_enable_post_stream_toast",
             "checkbox_drop_late_frames",
             "checkbox_host_frame_times",
+            "checkbox_immediate_release",
+            "checkbox_fast_vsync",
             "checkbox_real_vrr",
             "checkbox_codec_low_latency",
             "checkbox_vendor_low_latency",

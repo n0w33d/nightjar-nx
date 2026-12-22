@@ -3,9 +3,11 @@ package com.limelight.binding.input;
 import android.os.Build;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.widget.Toast;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.input.MouseButtonPacket;
@@ -23,6 +25,11 @@ import java.util.List;
  * controller mouse emulation, and input release for {@link ControllerHandler}.
  */
 final class ControllerGamepadRouter {
+    private static final ControllerHandler.InputDeviceContext[] EMPTY_INPUT_CONTEXTS =
+            new ControllerHandler.InputDeviceContext[0];
+    private static final ControllerHandler.UsbDeviceContext[] EMPTY_USB_CONTEXTS =
+            new ControllerHandler.UsbDeviceContext[0];
+
     private final ControllerHandler handler;
     /** Last normalized touchpad position per (device, pointer), stored without boxing/array allocation. */
     private long[] touchKeys = new long[16];
@@ -41,7 +48,7 @@ final class ControllerGamepadRouter {
         if (handler.stopped) {
             return;
         }
-        for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.values()) {
+        for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.valuesSnapshot()) {
             releaseInput(context);
             cancelInputTouchpad(context);
             if (context.assignedControllerNumber && context.gyroListener != null) {
@@ -50,7 +57,7 @@ final class ControllerGamepadRouter {
             }
         }
         if (includeUsbPads) {
-            for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
+            for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
                 releaseUsbInput(context);
             }
         }
@@ -142,7 +149,7 @@ final class ControllerGamepadRouter {
     }
 
     boolean hasPendingControllerArrival(short controllerNumber) {
-        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
+        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber && context.arrivalPending) {
                 return true;
             }
@@ -159,7 +166,8 @@ final class ControllerGamepadRouter {
             // Unknown devices use the default context, or the built-in pad's with the on-screen controls on controller 1
             return handler.slots.handheldContext();
         }
-        else if (event.getDevice() == null) {
+        InputDevice device = event.getDevice();
+        if (device == null) {
             // During device removal, sometimes we can get events after the
             // input device has been destroyed. In this case we'll see a
             // != 0 device ID but no device attached.
@@ -173,8 +181,21 @@ final class ControllerGamepadRouter {
             }
         }
 
-        // Return or atomically register one context per device ID so launch prep and input never claim two slots.
-        return handler.slots.getOrCreateInputDeviceContext(event.getDeviceId(), event.getDevice());
+        // Only a physical gamepad press confirms a remote-like device. In particular a
+        // hat motion or an orphaned key release must not create a context and reserve a slot.
+        ControllerHandler.InputDeviceContext existing = handler.inputDeviceContexts.getInt(event.getDeviceId());
+        if (existing != null) return existing;
+        boolean pending = handler.classifier.awaitingGamepadButton(device);
+        if (pending && (!(event instanceof KeyEvent key) || key.getAction() != KeyEvent.ACTION_DOWN || key.getRepeatCount() != 0
+                || (key.getFlags() & KeyEvent.FLAG_FALLBACK) != 0 || !KeyEvent.isGamepadButton(key.getKeyCode()))) {
+            return null;
+        }
+        ControllerHandler.InputDeviceContext context = handler.slots.getOrCreateInputDeviceContext(event.getDeviceId(), device);
+        if (pending) {
+            LimeLog.info("Stream summary: Android input confirmed by gamepad button");
+            handler.slots.announcePresence();
+        }
+        return context;
     }
 
     private int packFusionContext(int count, int buttons, byte lt, byte rt, short lx, short ly, short rx, short ry) {
@@ -191,6 +212,34 @@ final class ControllerGamepadRouter {
         return count + 1;
     }
 
+    private boolean slotHasEstablishedInput(short controllerNumber) {
+        if (controllerNumber >= 0 && controllerNumber < ControllerHandler.MAX_GAMEPADS) {
+            return handler.controllerSlotsWithInput.get(controllerNumber) != 0;
+        }
+        return NightjarInputJni.slotHasInput(handler.slotStateHandle, controllerNumber);
+    }
+
+    private boolean canAdmitSharedUsbArrivals(ControllerHandler.GenericControllerContext originalContext,
+                                              short controllerNumber,
+                                              ControllerHandler.UsbDeviceContext[] usbContexts) {
+        if (originalContext instanceof ControllerHandler.UsbDeviceContext
+                && !handler.lifecycle.ensureUsbControllerArrival((ControllerHandler.UsbDeviceContext) originalContext)) {
+            return false;
+        }
+        for (ControllerHandler.UsbDeviceContext context : usbContexts) {
+            if (context != originalContext
+                    && context.assignedControllerNumber
+                    && context.controllerNumber == controllerNumber
+                    && !handler.lifecycle.ensureUsbControllerArrival(context)
+                    && !NightjarInputJni.slotHasInput(handler.slotStateHandle, controllerNumber)) {
+                // A new slot must wait for its USB capabilities. A context already
+                // using a shared slot must still be able to release its held input.
+                return false;
+            }
+        }
+        return true;
+    }
+
     void sendControllerInputPacket(ControllerHandler.GenericControllerContext originalContext) {
         // Controllers set to Off: no physical controller reaches the PC (the on-screen gamepad still does).
         boolean physical = handler.prefConfig.sendControllers;
@@ -199,18 +248,63 @@ final class ControllerGamepadRouter {
         if (!originalContext.assignedControllerNumber) {
             return;
         }
-        for (ControllerHandler.UsbDeviceContext context : physical ? handler.usbDeviceContexts.values() : Collections.<ControllerHandler.UsbDeviceContext>emptyList()) {
-            if (context.assignedControllerNumber && context.controllerNumber == originalContext.controllerNumber &&
-                    !context.ensureControllerArrival() && (context == originalContext ||
-                    !NightjarInputJni.slotHasInput(handler.slotStateHandle, originalContext.controllerNumber))) {
-                // A new slot must wait for its USB capabilities. A context already
-                // using a shared slot must still be able to release its held input.
-                return;
-            }
+        short controllerNumber = originalContext.controllerNumber;
+        long topologyBefore = handler.slots.topologyGeneration();
+        ControllerHandler.UsbDeviceContext[] usbContexts = physical
+                ? handler.usbDeviceContexts.valuesSnapshot() : EMPTY_USB_CONTEXTS;
+        if (!canAdmitSharedUsbArrivals(originalContext, controllerNumber, usbContexts)) {
+            return;
         }
 
+        if (!slotHasEstablishedInput(controllerNumber)) {
+            sendControllerInputFirstAdmission(originalContext, physical);
+            return;
+        }
+
+        if (!fuseAndSendControllerInput(originalContext, controllerNumber, physical, usbContexts,
+                false, topologyBefore)) {
+            sendControllerInputFirstAdmission(originalContext, physical);
+        }
+    }
+
+    private static boolean isContextDestroyed(ControllerHandler.GenericControllerContext context) {
+        if (context instanceof ControllerHandler.UsbDeviceContext) {
+            return ((ControllerHandler.UsbDeviceContext) context).destroyed;
+        }
+        if (context instanceof ControllerHandler.InputDeviceContext) {
+            return ((ControllerHandler.InputDeviceContext) context).destroyed;
+        }
+        return false;
+    }
+
+    private void sendControllerInputFirstAdmission(ControllerHandler.GenericControllerContext originalContext,
+                                                   boolean physical) {
+        // Serialize first-input admission for a previously unused slot against topology assignment
+        // and USB arrival so a shared-slot report cannot observe an unassigned USB context, miss
+        // its concurrent assignment + failed arrival, and transmit with the updated active mask.
+        synchronized (handler) {
+            if (handler.stopped || !originalContext.assignedControllerNumber
+                    || isContextDestroyed(originalContext)) {
+                return;
+            }
+            short controllerNumber = originalContext.controllerNumber;
+            ControllerHandler.UsbDeviceContext[] usbContexts = physical
+                    ? handler.usbDeviceContexts.valuesSnapshot() : EMPTY_USB_CONTEXTS;
+            if (!canAdmitSharedUsbArrivals(originalContext, controllerNumber, usbContexts)) {
+                return;
+            }
+            fuseAndSendControllerInput(originalContext, controllerNumber, physical, usbContexts,
+                    true, 0L);
+        }
+    }
+
+    private boolean fuseAndSendControllerInput(ControllerHandler.GenericControllerContext originalContext,
+                                               short controllerNumber,
+                                               boolean physical,
+                                               ControllerHandler.UsbDeviceContext[] usbContexts,
+                                               boolean holdingHandlerLock,
+                                               long topologyBefore) {
         // Take the context's controller number and fuse all inputs with the same number
-        short controllerNumber = originalContext.controllerNumber;
         int inputMap;
         byte leftTrigger;
         byte rightTrigger;
@@ -221,7 +315,9 @@ final class ControllerGamepadRouter {
 
         synchronized (handler.fuseLock) {
             int count = 0;
-            for (ControllerHandler.GenericControllerContext context : physical ? handler.inputDeviceContexts.values() : Collections.<ControllerHandler.GenericControllerContext>emptyList()) {
+            ControllerHandler.InputDeviceContext[] inputContexts = physical
+                    ? handler.inputDeviceContexts.valuesSnapshot() : EMPTY_INPUT_CONTEXTS;
+            for (ControllerHandler.GenericControllerContext context : inputContexts) {
                 if (context.assignedControllerNumber &&
                         context.controllerNumber == controllerNumber &&
                         context.mouseEmulationActive == originalContext.mouseEmulationActive) {
@@ -232,7 +328,7 @@ final class ControllerGamepadRouter {
                             mapped.lx, mapped.ly, mapped.rx, mapped.ry);
                 }
             }
-            for (ControllerHandler.UsbDeviceContext context : physical ? handler.usbDeviceContexts.values() : Collections.<ControllerHandler.UsbDeviceContext>emptyList()) {
+            for (ControllerHandler.UsbDeviceContext context : usbContexts) {
                 if (context.assignedControllerNumber && !context.arrivalPending &&
                         context.controllerNumber == controllerNumber &&
                         context.mouseEmulationActive == originalContext.mouseEmulationActive) {
@@ -266,6 +362,11 @@ final class ControllerGamepadRouter {
         }
 
         short activeControllerMask = handler.getActiveControllerMask();
+        if (!holdingHandlerLock
+                && handler.slots.topologyGeneration() != topologyBefore
+                && !slotHasEstablishedInput(controllerNumber)) {
+            return false;
+        }
         if (originalContext.mouseEmulationActive) {
             int flags;
             int mouseStep;
@@ -305,17 +406,21 @@ final class ControllerGamepadRouter {
                     leftStickX, leftStickY,
                     rightStickX, rightStickY);
         }
-        if ((activeControllerMask & (1 << controllerNumber)) != 0) {
+        if (holdingHandlerLock && (activeControllerMask & (1 << controllerNumber)) != 0
+                && handler.conn.canSendControllerInput()) {
+            // Establish slotHasInput / controllerSlotsWithInput strictly under validated locked
+            // first-input admission so an unlocked fast-path sender racing a concurrent slot
+            // removal cannot re-establish the cleared slot or bypass a replacement pad's arrival.
             if (controllerNumber >= 0 && controllerNumber < ControllerHandler.MAX_GAMEPADS) {
-                if (handler.controllerSlotsWithInput.get(controllerNumber) == 0
-                        && handler.conn.canSendControllerInput()
-                        && handler.controllerSlotsWithInput.compareAndSet(controllerNumber, 0, 1)) {
+                if (handler.controllerSlotsWithInput.get(controllerNumber) == 0) {
                     NightjarInputJni.markSlotHasInput(handler.slotStateHandle, controllerNumber);
+                    handler.controllerSlotsWithInput.set(controllerNumber, 1);
                 }
-            } else if (handler.conn.canSendControllerInput()) {
+            } else {
                 NightjarInputJni.markSlotHasInput(handler.slotStateHandle, controllerNumber);
             }
         }
+        return true;
     }
 
     private void handleAxisSet(ControllerHandler.InputDeviceContext context, float lsX, float lsY, float rsX,
@@ -415,7 +520,7 @@ final class ControllerGamepadRouter {
         }
 
         // Only get a context if one already exists. We want to ensure we don't report non-gamepads.
-        ControllerHandler.InputDeviceContext context = handler.inputDeviceContexts.get(event.getDeviceId());
+        ControllerHandler.InputDeviceContext context = handler.inputDeviceContexts.getInt(event.getDeviceId());
         if (context == null) {
             return false;
         }
@@ -575,7 +680,8 @@ final class ControllerGamepadRouter {
         }
 
         if (hatX != 0 || hatY != 0) {
-            // A D-pad chord with a waiting Guide (Guide+D-pad) sends Guide first
+            // A D-pad chord with a waiting Start or Guide (Start+D-pad / Guide+D-pad) sends it first
+            handler.buttons.sendHeldStart(context);
             handler.buttons.sendHeldGuide(context);
         }
 
@@ -595,7 +701,14 @@ final class ControllerGamepadRouter {
     }
 
     boolean isMouseEmulationActive() {
-        for (ControllerHandler.GenericControllerContext context : mouseContexts()) {
+        if (handler.defaultContext.mouseEmulationActive) return true;
+        if (handler.handheldContext != handler.defaultContext && handler.handheldContext.mouseEmulationActive) {
+            return true;
+        }
+        for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.valuesSnapshot()) {
+            if (context.mouseEmulationActive) return true;
+        }
+        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
             if (context.mouseEmulationActive) return true;
         }
         return false;
@@ -715,7 +828,7 @@ final class ControllerGamepadRouter {
                 dy = (short) context.mouseMoveAccumY.scale(context.mouseTickFloatOut[1], dtScale);
             }
             if (dx != 0 || dy != 0) {
-                handler.conn.sendMouseMove(dx, dy);
+                sendMouseMove(dx, dy);
             }
         }
         if ((flags & 2) != 0) {
@@ -726,7 +839,7 @@ final class ControllerGamepadRouter {
                 dy = (short) context.mouseMoveAccumY.scale(context.mouseTickFloatOut[3], dtScale);
             }
             if (dx != 0 || dy != 0) {
-                handler.conn.sendMouseMove(dx, dy);
+                sendMouseMove(dx, dy);
             }
         }
         if ((flags & 4) != 0) {
@@ -748,6 +861,11 @@ final class ControllerGamepadRouter {
         handler.mainThreadHandler.postDelayed(self, context.mouseEmulationReportPeriod);
     }
 
+    private void sendMouseMove(short dx, short dy) {
+        handler.conn.sendMouseMove(dx, dy);
+        if (handler.gestures != null) handler.gestures.onControllerMouseMove();
+    }
+
     void toggleMouseEmulation(ControllerHandler.GenericControllerContext context) {
         // Mouse mode does not turn on for a pad whose mouse is silenced; turning it off always works.
         if (!context.mouseEmulationActive && mouseSilenced(context)) {
@@ -763,8 +881,7 @@ final class ControllerGamepadRouter {
                     R.string.stream_mouse_mode_off);
             StreamMessages messages = StreamMessages.activeFor(handler.activityContext);
             if (messages != null) {
-                if (handler.prefConfig.disableWarnings) messages.note(text);
-                else messages.alert(text, Toast.LENGTH_SHORT);
+                messages.alert(text, Toast.LENGTH_SHORT);
             } else {
                 Toast.makeText(handler.activityContext, text, Toast.LENGTH_SHORT).show();
             }

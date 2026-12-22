@@ -18,11 +18,17 @@ public interface NvConnectionListener {
     void displayMessage(String message);
     void displayTransientMessage(String message);
 
+    /** The player requested a specific Dolby format and the connected stream is using Opus. */
+    default void audioPassthroughFallback(String message) { displayTransientMessage(message); }
+
     /**
      * A resume found that the stream moved to {@code device}; empty when this device may not know its name. Comes
      * before the failed stage, on the connection's thread.
      */
     default void streamMoved(String device) {}
+
+    /** The PC waits for the person playing to let this device in. On a thread of its own, before the next stage. */
+    default void joinWaiting() {}
 
     /** The stream's network went away. On ConnectivityManager's thread. */
     default void streamNetworkLost() {}
@@ -94,6 +100,16 @@ public interface NvConnectionListener {
      * host before TextInputVersion 2). On the receive thread.
      */
     default void textInput(int kind, int inputType, int flags, int element) {}
+
+    /**
+     * The host's text field notice (0x553B) with optional normalized bounding rectangle on the
+     * streamed monitor ({@code 0..=65535}, or {@code -1} when absent on lowers, older hosts, or
+     * non-monitor captures). Defaults to {@link #textInput(int, int, int, int)}.
+     */
+    default void textInput(int kind, int inputType, int flags, int element,
+                           int left, int top, int right, int bottom) {
+        textInput(kind, inputType, flags, element);
+    }
 
     /**
      * Clipboard sync (0x5508): text the host copied, for this device's clipboard. On the receive

@@ -1,6 +1,7 @@
 //! Keyboard, mouse, touch and controller events while streaming.
 
 use super::*;
+use nightjar_core::input::queue::{InputKind, LATE_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyInput {
@@ -9,9 +10,35 @@ pub(super) struct KeyInput {
     pub(super) flags: u8,
 }
 
+/// What a player did with an event, and its age, when it waited long enough to be felt: for the
+/// log a problem report carries. An event without a time of its own has none.
+pub(super) fn late_event(
+    kind: SDL_EventType,
+    at_ns: u64,
+    now_ns: u64,
+) -> Option<(InputKind, Duration)> {
+    let kind = match kind {
+        SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => InputKind::Key,
+        SDL_EVENT_TEXT_INPUT => InputKind::Text,
+        SDL_EVENT_MOUSE_MOTION => InputKind::MouseMove,
+        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => InputKind::MouseButton,
+        SDL_EVENT_MOUSE_WHEEL => InputKind::Wheel,
+        SDL_EVENT_GAMEPAD_AXIS_MOTION
+        | SDL_EVENT_GAMEPAD_BUTTON_DOWN
+        | SDL_EVENT_GAMEPAD_BUTTON_UP => InputKind::Controller,
+        SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_MOTION => InputKind::Touch,
+        _ => return None,
+    };
+    let age = Duration::from_nanos(now_ns.saturating_sub(at_ns));
+    (at_ns != 0 && age >= LATE_INPUT).then_some((kind, age))
+}
+
 /// Swaps macOS Command (`LGUI`/`RGUI`) and Option (`LALT`/`RALT`) scancodes and held modifier
 /// bits so physical Command acts as Windows Alt and physical Option acts as the Windows key.
-pub(crate) fn swap_macos_modifier_key(scancode: SDL_Scancode, held: SDL_Keymod) -> (SDL_Scancode, SDL_Keymod) {
+pub(crate) fn swap_macos_modifier_key(
+    scancode: SDL_Scancode,
+    held: SDL_Keymod,
+) -> (SDL_Scancode, SDL_Keymod) {
     let swapped_scancode = match scancode {
         SDL_SCANCODE_LGUI => SDL_SCANCODE_LALT,
         SDL_SCANCODE_RGUI => SDL_SCANCODE_RALT,
@@ -56,8 +83,15 @@ pub(super) fn key_input(
     };
     let right_alt_as_meta = right_alt_as_meta && !swap_macos_modifiers;
     let has = |flag: SDL_Keymod| held.0 & flag.0 != 0;
-    let mapped = if right_alt_as_meta && scancode == SDL_SCANCODE_RALT { SDL_SCANCODE_RGUI } else { scancode };
-    let (code, flags) = keymap::virtual_key(mapped, system_keys || (right_alt_as_meta && scancode == SDL_SCANCODE_RALT))?;
+    let mapped = if right_alt_as_meta && scancode == SDL_SCANCODE_RALT {
+        SDL_SCANCODE_RGUI
+    } else {
+        scancode
+    };
+    let (code, flags) = keymap::virtual_key(
+        mapped,
+        system_keys || (right_alt_as_meta && scancode == SDL_SCANCODE_RALT),
+    )?;
     let mut modifiers = 0u8;
     if has(SDL_KMOD_CTRL) {
         modifiers |= modifier::CTRL;
@@ -71,7 +105,11 @@ pub(super) fn key_input(
     if (has(SDL_KMOD_GUI) && system_keys) || (right_alt_as_meta && has(SDL_KMOD_RALT)) {
         modifiers |= modifier::META;
     }
-    Some(KeyInput { code, modifiers, flags })
+    Some(KeyInput {
+        code,
+        modifiers,
+        flags,
+    })
 }
 
 /// The PC's button for an SDL mouse button, or None for one it doesn't get.
@@ -114,7 +152,10 @@ pub(super) fn mic_only_handles(kind: SDL_EventType) -> bool {
 /// input, the picture or the clipboard, which it does not have.
 pub(super) fn mic_only_chord(action: Option<crate::shortcuts::Action>) -> bool {
     use crate::shortcuts::Action;
-    matches!(action, Some(Action::Disconnect | Action::Fullscreen | Action::Minimize))
+    matches!(
+        action,
+        Some(Action::Disconnect | Action::Fullscreen | Action::Minimize)
+    )
 }
 
 pub(super) fn pointer_goes_out(captured: bool, focused: bool) -> bool {
@@ -123,8 +164,17 @@ pub(super) fn pointer_goes_out(captured: bool, focused: bool) -> bool {
 
 /// Whether a mouse button event goes to the PC: presses require capture and focus, while
 /// releases also pass if the button is currently held in `mouse_down` so none stays stuck.
-pub(super) fn mouse_button_goes_out(captured: bool, focused: bool, down: bool, was_down: bool) -> bool {
-    if down { pointer_goes_out(captured, focused) } else { pointer_goes_out(captured, focused) || was_down }
+pub(super) fn mouse_button_goes_out(
+    captured: bool,
+    focused: bool,
+    down: bool,
+    was_down: bool,
+) -> bool {
+    if down {
+        pointer_goes_out(captured, focused)
+    } else {
+        pointer_goes_out(captured, focused) || was_down
+    }
 }
 
 /// Reconciles a key or mouse button event that `DirectMotion` already sent to the host.
@@ -150,7 +200,11 @@ pub(super) fn reconcile_sent_press<T: Eq + std::hash::Hash>(
 /// Whether a key event goes to the PC: presses require capture and focus, while releases also
 /// pass if the key is currently held in `keys_down` so none stays stuck.
 pub(super) fn key_goes_out(captured: bool, focused: bool, down: bool, was_down: bool) -> bool {
-    if down { captured && focused } else { (captured && focused) || was_down }
+    if down {
+        captured && focused
+    } else {
+        (captured && focused) || was_down
+    }
 }
 
 /// A wheel turn as the PC's high-resolution scroll. SDL gives a trackpad's turn in fractions of a
@@ -175,19 +229,67 @@ impl Streaming {
     pub(super) fn direct_rules(&self, window: *mut SDL_Window) -> direct_motion::Rules {
         // SAFETY: a live window.
         let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        let pads_focused = crate::handheld::overlay::controllers_here(focused);
         // A microphone-only session sends the PC no input at all.
-        let ours = self.captured && self.focused && !self.menu_visible && !self.plan.mic_only;
+        let ours = self.captured
+            && self.focused
+            && !self.menu_visible
+            && !self.plan.mic_only
+            && !self.agent_approval_holds_cursor;
         direct_motion::Rules {
             keys: ours.then_some(direct_motion::KeyRules {
                 system_keys: self.system_keys(),
                 right_alt_as_meta: self.settings.right_alt_as_meta,
                 swap_macos_modifiers: self.swap_macos_modifiers(),
             }),
-            clicks: (ours && !self.absolute).then_some(direct_motion::ClickRules { nav_buttons: self.settings.mouse_nav_buttons }),
+            clicks: if !ours || self.agent_banner_pointer_active {
+                None
+            } else if self.absolute {
+                self.direct_pointer(window)
+                    .map(|map| direct_motion::ClickRules {
+                        nav_buttons: self.settings.mouse_nav_buttons,
+                        pointer: Some(map),
+                    })
+            } else {
+                Some(direct_motion::ClickRules {
+                    nav_buttons: self.settings.mouse_nav_buttons,
+                    pointer: None,
+                })
+            },
             // The launch curtain's A and B are the main loop's (`curtain_press`).
-            pads: !self.menu_visible && !self.curtain_down() && self.facts.role != AppRole::RemoteMonitor && self.settings.controllers && !self.plan.mic_only
-                && (focused || self.settings.background_controllers),
+            pads: !self.menu_visible
+                && !self.curtain_down()
+                && self.facts.role != AppRole::RemoteMonitor
+                && self.settings.controllers
+                && !self.plan.mic_only
+                && (pads_focused || self.settings.background_controllers),
+            pads_local_actions: local_controller_action_allowed(pads_focused),
         }
+    }
+
+    /// Desktop pointer mode: the map the input filter sends the pointer's positions with during a
+    /// present, for a captured, focused stream. None while the main loop would do more with a move
+    /// or a click than send it: something of ours can be under the pointer, a warp's own motion is
+    /// still to come, or the next motion switches automatic mouse mode to relative input.
+    fn direct_pointer(&self, window: *mut SDL_Window) -> Option<mouse_mode::PointerMap> {
+        let ours_under_it = self.curtain_down()
+            || self.interactive_hud_visible()
+            || self.radial_wheel_visible
+            || self.floating_button_enabled();
+        let auto_acts = self.mouse_auto.as_ref().is_some_and(|auto| {
+            auto.warp_echo.is_some() || auto.policy.awaiting_relative(recovery::now_ms())
+        });
+        // iOS reads clicks for its text fields as well.
+        if cfg!(target_os = "ios")
+            || ours_under_it
+            || auto_acts
+            || !self.direct_motion.sc26_pending_warps().is_empty()
+        {
+            return None;
+        }
+        // SAFETY: a live window.
+        let renderer = unsafe { SDL_GetRenderer(window) };
+        (!renderer.is_null()).then(|| self.pointer_map(window, renderer))
     }
 
     /// Syncs direct Steam Deck HID emission with stream input rules and Quick Suspend state,
@@ -207,7 +309,11 @@ impl Streaming {
     /// locked (regardless of `mute_on_focus_loss` or window focus) or while unfocused with
     /// `mute_on_focus_loss` enabled. Audio keeps playing as silence so it stays in step.
     pub fn audio_follows_focus(&self, focused: bool) {
-        let muted = audio_should_mute(self.session_locked, self.settings.mute_on_focus_loss, focused);
+        let muted = audio_should_mute(
+            self.session_locked,
+            self.settings.mute_on_focus_loss,
+            focused,
+        );
         self.shared.background_muted.store(muted, Ordering::Relaxed);
     }
 
@@ -226,9 +332,26 @@ impl Streaming {
         renderer: *mut SDL_Renderer,
         pads: &mut Gamepads,
     ) {
+        // SAFETY: every event starts with its type and timestamp, on SDL's clock.
+        let (kind, at, now) = unsafe {
+            (
+                SDL_EventType(event.r#type),
+                event.common.timestamp,
+                SDL_GetTicksNS(),
+            )
+        };
+        if let Some((kind, age)) = late_event(kind, at, now) {
+            self.session.input(|q| q.note_arrival(kind, age));
+        }
         self.handle_event(event, window, renderer, pads);
         // Automatic mouse mode: motion queued behind this click as relative input started.
         self.motion_after_click(event);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn follows_pointer(&self) -> bool {
+        // Legacy Duo also needs a tap to confirm a notice without geometry.
+        self.facts.text_input && self.settings.keyboard_follows_text_fields
     }
 
     fn handle_event(
@@ -247,7 +370,9 @@ impl Streaming {
             // macOS: hiding or minimizing gives the Mac's shortcuts back even when Microphone
             // only drops the event below.
             #[cfg(target_os = "macos")]
-            if self.plan.mic_only && matches!(kind, SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN) {
+            if self.plan.mic_only
+                && matches!(kind, SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN)
+            {
                 self.direct_motion.set_mac_system_keys(window, false);
             }
             if self.plan.mic_only && !mic_only_handles(kind) {
@@ -276,13 +401,25 @@ impl Streaming {
                     self.note_render_device_lost(reason.into());
                 }
                 SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
+                    #[cfg(target_os = "ios")]
+                    {
+                        // Rotation can swap the edges without changing the physical panel.
+                        self.mobile.last_video_rect = None;
+                        self.text_field.cancel_tap();
+                        self.needs_redraw = true;
+                    }
                     #[cfg(any(windows, target_os = "linux"))]
                     {
                         self.last_output_size = (0, 0);
                     }
                     self.sync_confinement(window);
                 }
-                SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => self.key(&event.key, direct_motion::sent(event), window, pads),
+                SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
+                    if !direct_motion::sent(event) && !event.key.repeat {
+                        self.direct_motion.note_human_input();
+                    }
+                    self.key(&event.key, direct_motion::sent(event), window, pads);
+                }
                 SDL_EVENT_TEXT_INPUT if !event.text.text.is_null() => {
                     let text = std::ffi::CStr::from_ptr(event.text.text).to_string_lossy();
                     self.text(&text);
@@ -290,7 +427,11 @@ impl Streaming {
                 SDL_EVENT_KEYMAP_CHANGED => self.report_keyboard_layout(),
                 // What this app put there came from the PC or its own controls.
                 SDL_EVENT_CLIPBOARD_UPDATE if !event.clipboard.owner => {
-                    if let Some(step) = self.clipboard_sync.as_mut().map(|sync| sync.changed(Instant::now())) {
+                    if let Some(step) = self
+                        .clipboard_sync
+                        .as_mut()
+                        .map(|sync| sync.changed(Instant::now()))
+                    {
                         self.clipboard_sync_step(step);
                     }
                 }
@@ -302,10 +443,7 @@ impl Streaming {
                     self.focused = false;
                     self.audio_follows_focus(false);
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
-                    if !self.settings.background_controllers {
-                        pads.stop_rumble();
-                        self.session.input(|q| pads.release(q));
-                    }
+                    self.controllers_lost(pads);
                     if self.captured {
                         self.set_capture(window, false);
                         self.captured = true; // recapture on focus
@@ -318,17 +456,27 @@ impl Streaming {
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;
                     self.audio_follows_focus(true);
-                    if self.captured && !self.menu_visible {
+                    if self.captured
+                        && !self.overlay_capture.any_open()
+                        && !self.agent_approval_holds_cursor
+                    {
                         self.set_capture(window, true);
                     }
                 }
                 SDL_EVENT_MOUSE_MOTION => {
                     let m = event.motion;
-                    if (self.facts.touch || cfg!(target_os = "ios")) && self.captured && matches!(m.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) { return; }
+                    if (self.facts.touch || cfg!(target_os = "ios"))
+                        && self.captured
+                        && matches!(m.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID)
+                    {
+                        return;
+                    }
                     if !self.captured && !crate::handheld::gamescope() && !SDL_CursorVisible() {
                         SDL_ShowCursor();
                     }
-                    if !pointer_goes_out(self.captured, self.focused) {
+                    // The filter sent a marked one (`direct_motion`): its position is out already.
+                    if !pointer_goes_out(self.captured, self.focused) || direct_motion::sent(event)
+                    {
                         return;
                     }
                     if self.absolute {
@@ -336,6 +484,7 @@ impl Streaming {
                         if self.drop_warp_echo(m.x, m.y) {
                             return;
                         }
+                        self.direct_motion.note_human_motion();
                         // The PC hid, locked or keeps re-centring its cursor: relative input
                         // starts before this motion goes, and it goes as relative motion, with
                         // what SDL had queued (relative mode flushes that).
@@ -343,15 +492,37 @@ impl Streaming {
                             self.switch_on_motion(window, (m.xrel, m.yrel));
                             return;
                         }
-                        self.absolute_position(m.x, m.y, window, renderer);
+                        let map = self.pointer_map(window, renderer);
+                        #[cfg(target_os = "ios")]
+                        if self.follows_pointer() {
+                            self.text_field.mouse(kind, m.which, m.x, m.y, &map);
+                        }
+                        self.send_absolute_position(map.reference(m.x, m.y));
                     } else {
-                        self.direct_motion.send(m.xrel, m.yrel, self.settings.mouse_speed);
+                        self.direct_motion.note_human_motion();
+                        self.direct_motion
+                            .send(m.xrel, m.yrel, self.settings.mouse_speed);
                     }
                 }
                 SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                     let b = event.button;
                     if direct_motion::sent(event) {
-                        if let Some(button) = mouse_button_code(b.button, self.settings.mouse_nav_buttons) {
+                        if let Some(button) =
+                            mouse_button_code(b.button, self.settings.mouse_nav_buttons)
+                        {
+                            #[cfg(target_os = "ios")]
+                            if button == mouse_button::LEFT
+                                && self.captured
+                                && self.focused
+                                && self.follows_pointer()
+                            {
+                                // The filter already sent this captured click to the PC.
+                                self.text_field.relative_mouse(
+                                    kind,
+                                    b.which,
+                                    direct_motion::click_motion(event, self.direct_motion.counts()),
+                                );
+                            }
                             reconcile_sent_press(
                                 &mut self.mouse_down,
                                 button,
@@ -362,9 +533,22 @@ impl Streaming {
                         }
                         return;
                     }
-                    if (self.facts.touch || cfg!(target_os = "ios")) && self.captured && matches!(b.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) { return; }
+                    if (self.facts.touch || cfg!(target_os = "ios"))
+                        && self.captured
+                        && matches!(b.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID)
+                    {
+                        return;
+                    }
                     if !self.captured {
-                        if b.down && !self.curtain_down() {
+                        if self.agent_approval_holds_cursor {
+                            return;
+                        }
+                        self.direct_motion.note_human_input();
+                        if b.down
+                            && !self.curtain_down()
+                            && !self.virtual_keyboard_visible
+                            && !self.radial_wheel_visible
+                        {
                             if self.facts.role == AppRole::RemoteMonitor {
                                 self.show_toast(tr(
                                     "Remote Monitor is view-only. Use Desktop for mouse and keyboard.",
@@ -373,6 +557,7 @@ impl Streaming {
                             }
                             // The first click only takes the pointer; the launch curtain's buttons
                             // have it while the curtain is down.
+                            self.overlay_capture.note_explicit_capture(true);
                             self.set_capture(window, true);
                             if self.absolute {
                                 self.absolute_position(b.x, b.y, window, renderer);
@@ -380,9 +565,38 @@ impl Streaming {
                         }
                         return;
                     }
-                    let Some(button) = mouse_button_code(b.button, self.settings.mouse_nav_buttons) else { return };
-                    if !mouse_button_goes_out(self.captured, self.focused, b.down, self.mouse_down.contains(&button)) {
+                    self.direct_motion.note_human_input();
+                    let Some(button) = mouse_button_code(b.button, self.settings.mouse_nav_buttons)
+                    else {
                         return;
+                    };
+                    if !mouse_button_goes_out(
+                        self.captured,
+                        self.focused,
+                        b.down,
+                        self.mouse_down.contains(&button),
+                    ) {
+                        return;
+                    }
+                    #[cfg(target_os = "ios")]
+                    if button == mouse_button::LEFT && self.follows_pointer() {
+                        if self.absolute {
+                            let map = self.pointer_map(window, renderer);
+                            self.text_field.mouse(kind, b.which, b.x, b.y, &map);
+                            if b.down
+                                && text_field::request(true, &self.plan.info.capabilities)
+                                    .field_rect
+                            {
+                                // The picture can pan under a stationary pointer.
+                                self.send_absolute_position(map.reference(b.x, b.y));
+                            }
+                        } else {
+                            self.text_field.relative_mouse(
+                                kind,
+                                b.which,
+                                direct_motion::click_motion(event, self.direct_motion.counts()),
+                            );
+                        }
                     }
                     if b.down {
                         self.mouse_down.insert(button);
@@ -397,14 +611,29 @@ impl Streaming {
                     self.mouse_buttons_changed(window);
                 }
                 SDL_EVENT_MOUSE_WHEEL => {
-                    if !pointer_goes_out(self.captured, self.focused) || direct_motion::sent(event) {
+                    if !pointer_goes_out(self.captured, self.focused) || direct_motion::sent(event)
+                    {
                         return;
                     }
+                    self.direct_motion.note_human_input();
                     self.session.input(|q| send_wheel(&event.wheel, q));
                 }
-                SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
-                    if !self.captured || !self.focused || self.plan.mic_only { return; }
+                SDL_EVENT_FINGER_DOWN
+                | SDL_EVENT_FINGER_MOTION
+                | SDL_EVENT_FINGER_UP
+                | SDL_EVENT_FINGER_CANCELED => {
+                    if !self.captured || !self.focused || self.plan.mic_only {
+                        return;
+                    }
                     let f = event.tfinger;
+                    #[cfg(target_os = "ios")]
+                    // The native mouse and supported pens have their own input
+                    // paths. SDL's synthetic copies would generate a second click.
+                    if f.touchID == SDL_MOUSE_TOUCHID
+                        || (f.touchID == SDL_PEN_TOUCHID && self.facts.touch)
+                    {
+                        return;
+                    }
                     let mut fallback = None;
                     let mut flipped_touch = None;
                     // Ignore indirect touch devices (e.g. macOS Force Touch trackpads); only direct
@@ -420,7 +649,11 @@ impl Streaming {
                         let display_scale = SDL_GetWindowDisplayScale(window);
                         let density_raw = SDL_GetWindowPixelDensity(window);
                         let density_val = if density_raw > 0.0 { density_raw } else { 1.0 };
-                        let ppp = if display_scale > 0.0 { display_scale } else { density_val };
+                        let ppp = if display_scale > 0.0 {
+                            display_scale
+                        } else {
+                            density_val
+                        };
                         let zoom = self.mobile.ui_zoom_factor.max(0.1);
                         let pt_scale = (density_val / ppp) / zoom;
                         let logical_w = (win_w * pt_scale).max(1.0);
@@ -438,7 +671,8 @@ impl Streaming {
                             // The pane below iPhone Duo's fold is wider than tall: the landscape layout's.
                             let pane = self.mobile.controls_pane;
                             let portrait = portrait && pane.is_none();
-                            let safe_pt = pane.unwrap_or_else(|| self.mobile.safe_insets_for(window));
+                            let safe_pt =
+                                pane.unwrap_or_else(|| self.mobile.safe_insets_for(window));
                             let safe = super::mobile_runtime::SafeInsets {
                                 top: safe_pt.top / zoom,
                                 bottom: safe_pt.bottom / zoom,
@@ -458,39 +692,18 @@ impl Streaming {
                             let (pad_runtime, layout) = self.mobile.pad_parts_mut(portrait);
                             let (consumed, haptic) = match kind {
                                 SDL_EVENT_FINGER_DOWN => pad_runtime.touch_down(
-                                    fid,
-                                    px,
-                                    py,
-                                    bounds,
-                                    layout,
-                                    scale,
-                                    only_l3_r3,
-                                    stick_mode,
-                                    deadzone,
-                                    swap_face,
+                                    fid, px, py, bounds, layout, scale, only_l3_r3, stick_mode,
+                                    deadzone, swap_face,
                                 ),
                                 SDL_EVENT_FINGER_MOTION => (
                                     pad_runtime.touch_move(
-                                        fid,
-                                        px,
-                                        py,
-                                        bounds,
-                                        layout,
-                                        scale,
-                                        deadzone,
-                                        swap_face,
+                                        fid, px, py, bounds, layout, scale, deadzone, swap_face,
                                     ),
                                     false,
                                 ),
                                 _ => (
-                                    pad_runtime.touch_up(
-                                        fid,
-                                        bounds,
-                                        layout,
-                                        scale,
-                                        deadzone,
-                                        swap_face,
-                                    ),
+                                    pad_runtime
+                                        .touch_up(fid, bounds, layout, scale, deadzone, swap_face),
                                     false,
                                 ),
                             };
@@ -513,11 +726,6 @@ impl Streaming {
                             }
                         }
 
-                        // A tap on the virtual controller never asks for the PC's keyboard.
-                        if crate::ios_bridge::known_foldable() {
-                            self.text_field.finger(kind, f.fingerID.0, f.x, f.y);
-                        }
-
                         // 2. Mobile 6-mode touch engine (Trackpad, Touchpad, Direct, LocalCursor, MultiTouch, Off).
                         let touch_cfg = super::mobile_runtime::MobileRuntime::touch_config(
                             &self.settings,
@@ -527,8 +735,11 @@ impl Streaming {
                             let mut area = (0, 0);
                             SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
                             let rect = self.mobile.video_rect(
-                                self.picture_size(area), area, density_val.clamp(1.0, 4.0),
-                                self.mobile.safe_insets_for(window), &self.settings,
+                                self.picture_size(area),
+                                area,
+                                density_val.clamp(1.0, 4.0),
+                                self.mobile.safe_insets_for(window),
+                                &self.settings,
                             );
                             fallback = Some((rect, area));
                         }
@@ -537,25 +748,64 @@ impl Streaming {
                             flipped_touch = Some(self.mobile.flipped_touch(vp, f.x, f.y));
                         }
                         let (fx, fy) = flipped_touch.unwrap_or((f.x, f.y));
+                        #[cfg(target_os = "ios")]
+                        if kind == SDL_EVENT_FINGER_DOWN
+                            && self.facts.text_input
+                            && self.settings.keyboard_follows_text_fields
+                        {
+                            self.text_field.finger_down((fx, fy), vp, touch_cfg.mode);
+                        }
                         let now_ms = self.started.elapsed().as_millis() as u64;
                         let mut actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
                         actions.clear();
                         match kind {
                             SDL_EVENT_FINGER_DOWN => self.mobile.touch_sm.finger_down(
-                                f.fingerID.0, fx, fy, now_ms, &touch_cfg, vp, &mut actions,
+                                f.fingerID.0,
+                                fx,
+                                fy,
+                                now_ms,
+                                &touch_cfg,
+                                vp,
+                                &mut actions,
                             ),
                             SDL_EVENT_FINGER_MOTION => self.mobile.touch_sm.finger_move(
-                                f.fingerID.0, fx, fy, now_ms, &touch_cfg, vp, &mut actions,
+                                f.fingerID.0,
+                                fx,
+                                fy,
+                                now_ms,
+                                &touch_cfg,
+                                vp,
+                                &mut actions,
                             ),
-                            _ => self.mobile.touch_sm.finger_up(
-                                f.fingerID.0, fx, fy, now_ms, kind == SDL_EVENT_FINGER_CANCELED, &touch_cfg, &mut actions,
-                            ),
+                            _ => {
+                                let _single_tap = self.mobile.touch_sm.finger_up(
+                                    f.fingerID.0,
+                                    fx,
+                                    fy,
+                                    now_ms,
+                                    kind == SDL_EVENT_FINGER_CANCELED,
+                                    &touch_cfg,
+                                    &mut actions,
+                                );
+                                #[cfg(target_os = "ios")]
+                                self.text_field.finger_up(_single_tap);
+                            }
                         }
                         if !actions.is_empty() {
+                            #[cfg(target_os = "ios")]
+                            {
+                                self.mobile.map_direct_touch(
+                                    &touch_cfg,
+                                    vp,
+                                    (fx, fy),
+                                    &mut actions,
+                                );
+                            }
                             let ref_w = (self.facts.width.clamp(1, i32::from(i16::MAX))) as i16;
                             let ref_h = (self.facts.height.clamp(1, i32::from(i16::MAX))) as i16;
                             let mobile = &mut self.mobile;
-                            self.session.input(|q| mobile.apply_touch_actions(&actions, (ref_w, ref_h), q));
+                            self.session
+                                .input(|q| mobile.apply_touch_actions(&actions, (ref_w, ref_h), q));
                             self.needs_redraw = true;
                         }
                         actions.clear();
@@ -564,15 +814,26 @@ impl Streaming {
                             return;
                         }
                     }
-                    if !self.facts.touch { return; }
+                    if !self.facts.touch {
+                        return;
+                    }
+                    if kind == SDL_EVENT_FINGER_DOWN {
+                        self.direct_motion.note_human_input();
+                    }
                     let density = SDL_GetWindowPixelDensity(window).max(0.01);
-                    let (rect, area) = self.mobile.last_video_rect.or(fallback).unwrap_or_else(|| {
-                        let mut area = (0, 0);
-                        SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
-                        let picture = self.picture_size(area);
-                        let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
-                        (rect, area)
-                    });
+                    let (rect, area) =
+                        self.mobile.last_video_rect.or(fallback).unwrap_or_else(|| {
+                            let mut area = (0, 0);
+                            SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
+                            let picture = self.picture_size(area);
+                            let rect = viewport(
+                                picture,
+                                area,
+                                self.settings.video_scaling,
+                                self.settings.align_video_top,
+                            );
+                            (rect, area)
+                        });
                     // iPhone Duo: Windows gets the finger's real size (elsewhere none is known).
                     let contact = crate::ios_bridge::known_foldable()
                         .then(|| crate::ios_bridge::finger_radius(f.fingerID.0))
@@ -582,27 +843,60 @@ impl Streaming {
                         let mut flipped = *event;
                         flipped.tfinger.x = x;
                         flipped.tfinger.y = y;
-                        self.session.input(|q| self.touch.handle(&flipped, rect, area, density, q));
+                        self.session
+                            .input(|q| self.touch.handle(&flipped, rect, area, density, q));
                     } else {
-                        self.session.input(|q| self.touch.handle(event, rect, area, density, q));
+                        self.session
+                            .input(|q| self.touch.handle(event, rect, area, density, q));
                     }
                 }
-                SDL_EVENT_PEN_MOTION | SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP | SDL_EVENT_PEN_AXIS
-                | SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP | SDL_EVENT_PEN_PROXIMITY_OUT => {
-                    if !self.facts.touch || !self.captured || !self.focused { return; }
+                SDL_EVENT_PEN_MOTION
+                | SDL_EVENT_PEN_DOWN
+                | SDL_EVENT_PEN_UP
+                | SDL_EVENT_PEN_AXIS
+                | SDL_EVENT_PEN_BUTTON_DOWN
+                | SDL_EVENT_PEN_BUTTON_UP
+                | SDL_EVENT_PEN_PROXIMITY_OUT => {
+                    if !self.facts.touch || !self.captured || !self.focused {
+                        return;
+                    }
+                    if kind == SDL_EVENT_PEN_DOWN {
+                        self.direct_motion.note_human_input();
+                    }
                     let density = SDL_GetWindowPixelDensity(window).max(0.01);
                     let (rect, area) = self.mobile.last_video_rect.unwrap_or_else(|| {
                         let mut area = (0, 0);
                         SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
                         let picture = self.picture_size(area);
-                        let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
+                        #[cfg(target_os = "ios")]
+                        let rect = self.mobile.video_rect(
+                            picture,
+                            area,
+                            density.clamp(1.0, 4.0),
+                            self.mobile.safe_insets_for(window),
+                            &self.settings,
+                        );
+                        #[cfg(not(target_os = "ios"))]
+                        let rect = viewport(
+                            picture,
+                            area,
+                            self.settings.video_scaling,
+                            self.settings.align_video_top,
+                        );
                         (rect, area)
                     });
-                    if self.settings.flip_screen && cfg!(target_os = "ios") && kind != SDL_EVENT_PEN_PROXIMITY_OUT {
+                    let mut flipped;
+                    let event = if self.settings.flip_screen
+                        && cfg!(target_os = "ios")
+                        && kind != SDL_EVENT_PEN_PROXIMITY_OUT
+                    {
                         let (mut win_w, mut win_h) = (0, 0);
                         SDL_GetWindowSize(window, &mut win_w, &mut win_h);
-                        let (wf, hf) = (win_w.max(1) as f32, win_h.max(1) as f32);
-                        let mut flipped = *event;
+                        let wf =
+                            (2.0 * rect.x + rect.w) * win_w.max(1) as f32 / area.0.max(1) as f32;
+                        let hf =
+                            (2.0 * rect.y + rect.h) * win_h.max(1) as f32 / area.1.max(1) as f32;
+                        flipped = *event;
                         match kind {
                             SDL_EVENT_PEN_MOTION => {
                                 flipped.pmotion.x = wf - flipped.pmotion.x;
@@ -622,16 +916,39 @@ impl Streaming {
                             }
                             _ => {}
                         }
-                        self.session.input(|q| self.touch.handle(&flipped, rect, area, density, q));
+                        &flipped
                     } else {
-                        self.session.input(|q| self.touch.handle(event, rect, area, density, q));
+                        event
+                    };
+                    #[cfg(target_os = "ios")]
+                    if self.follows_pointer() {
+                        let pen = match kind {
+                            SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => {
+                                let p = event.ptouch;
+                                Some((p.which, p.x, p.y))
+                            }
+                            SDL_EVENT_PEN_MOTION => {
+                                let p = event.pmotion;
+                                Some((p.which, p.x, p.y))
+                            }
+                            SDL_EVENT_PEN_PROXIMITY_OUT => Some((event.pproximity.which, 0.0, 0.0)),
+                            _ => None,
+                        };
+                        if let Some((id, x, y)) = pen {
+                            self.text_field
+                                .pen(kind, id, (x * density, y * density), rect, area);
+                        }
                     }
+                    self.session
+                        .input(|q| self.touch.handle(event, rect, area, density, q));
                 }
                 SDL_EVENT_GAMEPAD_ADDED => {
                     if let Err(why) = pads.added(event.gdevice.which) {
                         self.show_toast(why.message());
                     }
-                    if self.controller_audio_available() { pads.auto_audio(); }
+                    if self.controller_audio_available() {
+                        pads.auto_audio();
+                    }
                     if self.sends_controllers() {
                         self.session.input(|q| pads.announce_new(q));
                         if let Some(refused) = pads.refused_notice() {
@@ -644,17 +961,19 @@ impl Streaming {
                 SDL_EVENT_GAMEPAD_REMOVED => {
                     // Release simulated mouse/touchpad state under the input lock, then close the
                     // gamepad outside it so joining the Deck IMU worker cannot deadlock on `input`.
-                    self.session.input(|q| pads.release_mouse(event.gdevice.which, q));
+                    self.session
+                        .input(|q| pads.release_mouse(event.gdevice.which, q));
                     let removed = pads.removed(event.gdevice.which);
                     if let Some(index) = removed
-                        && self.sends_controllers() {
-                            // A controller the host had refused may have taken the freed slot:
-                            // its neutral state and arrival follow the removed one's.
-                            self.session.input(|q| {
-                                pads.send_removed(index, q);
-                                pads.announce_new(q);
-                            });
-                        }
+                        && self.sends_controllers()
+                    {
+                        // A controller the host had refused may have taken the freed slot:
+                        // its neutral state and arrival follow the removed one's.
+                        self.session.input(|q| {
+                            pads.send_removed(index, q);
+                            pads.announce_new(q);
+                        });
+                    }
                 }
                 SDL_EVENT_AUDIO_DEVICE_ADDED => {
                     self.shared
@@ -693,14 +1012,19 @@ impl Streaming {
                     // A controller event the input filter applied while the loop waited in the
                     // present: only its action is left.
                     let acted = direct_motion::acted(event);
-                    let focused = SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0;
-                    let allowed = self.facts.role != AppRole::RemoteMonitor
-                        && self.settings.controllers
-                        && (focused || self.settings.background_controllers);
-                    if acted.is_none() && !allowed {
+                    let ControllerGate { stream, focused } = controller_gate(
+                        SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0,
+                        self.sends_controllers(),
+                        self.settings.background_controllers,
+                    );
+                    if acted.is_none() && !stream {
                         return;
                     }
-                    if launch_curtain::pad_input(kind) && self.curtain_down() && !self.menu_visible {
+                    if launch_curtain::pad_input(kind) && self.curtain_down() && !self.menu_visible
+                    {
+                        if !local_controller_action_allowed(focused) {
+                            return;
+                        }
                         if kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN
                             && pads.curtain_button_clean(event.gbutton.which)
                             && self.curtain_press(
@@ -713,7 +1037,7 @@ impl Streaming {
                         {
                             return;
                         }
-                        match pads.handle_curtain(event) {
+                        match local_controller_action(pads.handle_curtain(event), focused) {
                             Some(Action::Quit) => self.exit = Some(Exit::User),
                             Some(Action::Menu) => self.toggle_menu(window, pads),
                             _ => {}
@@ -721,13 +1045,19 @@ impl Streaming {
                         return;
                     }
                     let mut action = acted;
+                    let allow_local = local_controller_action_allowed(focused);
                     if acted.is_none() {
-                        self.session.input(|q| action = pads.handle(event, q));
+                        self.direct_motion.note_pad_human_input(event);
+                        self.session.input(|q| {
+                            action = pads.handle_with_local_actions(event, allow_local, q)
+                        });
                     }
-                    match action {
+                    match local_controller_action(action, focused) {
                         Some(Action::Quit) => self.exit = Some(Exit::User),
                         Some(Action::Menu) => self.toggle_menu(window, pads),
-                        Some(Action::Mouse(active)) => self.show_toast(menu_extras::mouse_toast(pads, active, true)),
+                        Some(Action::Mouse(active)) => {
+                            self.show_toast(menu_extras::mouse_toast(pads, active, true))
+                        }
                         None => {}
                     }
                 }
@@ -743,7 +1073,10 @@ impl Streaming {
         window: *mut SDL_Window,
         pads: &mut Gamepads,
     ) -> bool {
-        if !self.curtain_down() || self.menu_visible {
+        if !self.curtain_down()
+            || self.menu_visible
+            || !local_controller_action_allowed(self.focused)
+        {
             return false;
         }
         // SAFETY: union members read by event type.
@@ -785,9 +1118,22 @@ impl Streaming {
     /// The window point `(x, y)` as the PC's absolute position: in the picture's displayed
     /// rectangle, clamped into it (`mouse_mode::PointerMap::reference`). Automatic mouse mode
     /// keeps it, normalized as the PC reports its cursor, to know its echo.
-    pub(super) fn absolute_position(&mut self, x: f32, y: f32, window: *mut SDL_Window, renderer: *mut SDL_Renderer) {
-        let sent @ (rx, ry, sw, sh) = self.pointer_map(window, renderer).reference(x, y);
-        let queued = self.session.input(|q| q.send_mouse_position(rx, ry, sw, sh).is_ok());
+    pub(super) fn absolute_position(
+        &mut self,
+        x: f32,
+        y: f32,
+        window: *mut SDL_Window,
+        renderer: *mut SDL_Renderer,
+    ) {
+        self.send_absolute_position(self.pointer_map(window, renderer).reference(x, y));
+    }
+
+    fn send_absolute_position(&mut self, sent: (i16, i16, i16, i16)) {
+        self.note_filter_positions();
+        let (rx, ry, sw, sh) = sent;
+        let queued = self
+            .session
+            .input(|q| q.send_mouse_position(rx, ry, sw, sh).is_ok());
         if let Some(auto) = self.mouse_auto.as_mut().filter(|_| queued) {
             let (x_norm, y_norm) = mouse_mode::sent_norm(sent);
             auto.policy.note_sent(x_norm, y_norm);
@@ -795,7 +1141,13 @@ impl Streaming {
     }
 
     /// `sent`: the input filter sent it while the loop waited in the present.
-    pub(super) fn key(&mut self, k: &SDL_KeyboardEvent, sent: bool, window: *mut SDL_Window, pads: &mut Gamepads) {
+    pub(super) fn key(
+        &mut self,
+        k: &SDL_KeyboardEvent,
+        sent: bool,
+        window: *mut SDL_Window,
+        pads: &mut Gamepads,
+    ) {
         // SDL reports Siri Remote buttons as global keyboard events. Keep them local even
         // while input is captured. A paired keyboard still sends Pause and arrows to the PC.
         if remote_key(cfg!(target_os = "tvos"), k.which) {
@@ -807,18 +1159,38 @@ impl Streaming {
         let swap_macos = self.swap_macos_modifiers();
         if k.repeat {
             // The PC repeats a held key itself; SDL's repeated text is that key's too.
-            let held = key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta, swap_macos)
-                .is_some_and(|key| self.keys_down.contains(&key.code));
+            let held = key_input(
+                k.scancode,
+                k.r#mod,
+                self.system_keys(),
+                self.settings.right_alt_as_meta,
+                swap_macos,
+            )
+            .is_some_and(|key| self.keys_down.contains(&key.code));
             if k.down && held {
                 self.text_field.key_down(text_field::types(k.key, k.r#mod));
             }
             return;
         }
+        // Global panic kill-switch: intercept Ctrl+Alt+Esc BEFORE shortcuts or host forwarding.
+        if direct_motion::is_panic_kill_chord(k.scancode, k.r#mod, k.down) {
+            self.raise_all_keys_with_pad_mask(pads.active_mask());
+            self.direct_motion.trigger_panic_kill();
+            return;
+        }
         if sent {
-            if let Some(KeyInput { code, .. }) =
-                key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta, swap_macos)
-                && reconcile_sent_press(&mut self.keys_down, code, k.down, self.direct_motion.is_sent_key_down(code))
-                && self.captured
+            if let Some(KeyInput { code, .. }) = key_input(
+                k.scancode,
+                k.r#mod,
+                self.system_keys(),
+                self.settings.right_alt_as_meta,
+                swap_macos,
+            ) && reconcile_sent_press(
+                &mut self.keys_down,
+                code,
+                k.down,
+                self.direct_motion.is_sent_key_down(code),
+            ) && self.captured
                 && self.focused
             {
                 self.text_field.key_down(text_field::types(k.key, k.r#mod));
@@ -826,7 +1198,12 @@ impl Streaming {
             return;
         }
         if self.plan.mic_only
-            && !(k.down && mic_only_chord(crate::shortcuts_runtime::key_action(crate::shortcuts::Scope::Stream, k.scancode, k.r#mod)))
+            && !(k.down
+                && mic_only_chord(crate::shortcuts_runtime::key_action(
+                    crate::shortcuts::Scope::Stream,
+                    k.scancode,
+                    k.r#mod,
+                )))
         {
             return;
         }
@@ -859,14 +1236,18 @@ impl Streaming {
                     return;
                 }
                 Some(Action::Capture) => {
-                    let on = !self.captured;
+                    let on = !self.captured && !self.agent_approval_holds_cursor;
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
+                    self.overlay_capture.note_explicit_capture(on);
                     self.set_capture(window, on);
-                    let release = crate::shortcuts::chord_for(Scope::Stream, Action::Capture).map(crate::shortcuts::Chord::text);
+                    let release = crate::shortcuts::chord_for(Scope::Stream, Action::Capture)
+                        .map(crate::shortcuts::Chord::text);
                     self.show_toast(match (on, release) {
-                        (true, Some(keys)) => trf("Input captured. {} releases it.", &[&keys]),
-                        (true, None) => tr("Input captured.").to_owned(),
-                        (false, _) => tr("Input released. Click the stream to capture it.").to_owned(),
+                        (true, Some(keys)) => trf("Your mouse and keyboard control the PC. {} frees them.", &[&keys]),
+                        (true, None) => tr("Your mouse and keyboard control the PC.").to_owned(),
+                        (false, _) => {
+                            tr("Your mouse and keyboard are free. Click the stream to control the PC again.").to_owned()
+                        }
                     });
                     return;
                 }
@@ -908,7 +1289,9 @@ impl Streaming {
                     self.release_win_keys();
                     if let Some(decision) = self.toggle_mouse_lock(window) {
                         self.show_toast(match (decision.source, decision.mode) {
-                            (Source::Locked, Mode::Absolute) => tr("Mouse: desktop pointer, locked"),
+                            (Source::Locked, Mode::Absolute) => {
+                                tr("Mouse: desktop pointer, locked")
+                            }
                             (Source::Locked, _) => tr("Mouse: captured, locked"),
                             _ => tr("Mouse: automatic"),
                         });
@@ -940,7 +1323,11 @@ impl Streaming {
                                         }
                                         SDL_free(modes.cast());
                                     }
-                                    if top > 0.0 { top } else { self.facts.fps as f32 }
+                                    if top > 0.0 {
+                                        top
+                                    } else {
+                                        self.facts.fps as f32
+                                    }
                                 } else {
                                     self.facts.fps as f32
                                 };
@@ -973,12 +1360,26 @@ impl Streaming {
                 return;
             }
         }
-        let Some(KeyInput { code, modifiers, flags }) =
-            key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta, swap_macos)
+        let Some(KeyInput {
+            code,
+            modifiers,
+            flags,
+        }) = key_input(
+            k.scancode,
+            k.r#mod,
+            self.system_keys(),
+            self.settings.right_alt_as_meta,
+            swap_macos,
+        )
         else {
             return;
         };
-        if !key_goes_out(self.captured, self.focused, k.down, self.keys_down.contains(&code)) {
+        if !key_goes_out(
+            self.captured,
+            self.focused,
+            k.down,
+            self.keys_down.contains(&code),
+        ) {
             return;
         }
         if k.down {
@@ -995,7 +1396,9 @@ impl Streaming {
 
     /// Text from SDL text input: only what a touch keyboard typed goes to the PC, as UTF-8.
     pub(super) fn text(&mut self, text: &str) {
-        let Some(text) = self.text_field.text(text) else { return; };
+        let Some(text) = self.text_field.text(text) else {
+            return;
+        };
         if !self.captured || !self.focused {
             return;
         }
@@ -1030,7 +1433,13 @@ mod mic_only_tests {
         for kept in [Action::Disconnect, Action::Fullscreen, Action::Minimize] {
             assert!(mic_only_chord(Some(kept)), "{kept:?}");
         }
-        for dropped in [Action::Capture, Action::MouseMode, Action::MouseModeLock, Action::SendClipboard, Action::StreamControls] {
+        for dropped in [
+            Action::Capture,
+            Action::MouseMode,
+            Action::MouseModeLock,
+            Action::SendClipboard,
+            Action::StreamControls,
+        ] {
             assert!(!mic_only_chord(Some(dropped)), "{dropped:?}");
         }
         assert!(!mic_only_chord(None), "an ordinary key never goes");
@@ -1040,28 +1449,64 @@ mod mic_only_tests {
     #[test]
     fn unfocused_stream_drops_presses_but_still_releases_held_keys_and_buttons() {
         assert!(key_goes_out(true, true, true, false));
-        assert!(!key_goes_out(true, false, true, false), "unfocused press must not reach host");
-        assert!(!key_goes_out(false, true, true, false), "uncaptured press must not reach host");
-        assert!(key_goes_out(true, false, false, true), "held key release still goes out");
-        assert!(!key_goes_out(true, false, false, false), "unheld key release while unfocused is dropped");
+        assert!(
+            !key_goes_out(true, false, true, false),
+            "unfocused press must not reach host"
+        );
+        assert!(
+            !key_goes_out(false, true, true, false),
+            "uncaptured press must not reach host"
+        );
+        assert!(
+            key_goes_out(true, false, false, true),
+            "held key release still goes out"
+        );
+        assert!(
+            !key_goes_out(true, false, false, false),
+            "unheld key release while unfocused is dropped"
+        );
 
         assert!(mouse_button_goes_out(true, true, true, false));
-        assert!(!mouse_button_goes_out(true, false, true, false), "unfocused click must not reach host");
-        assert!(mouse_button_goes_out(true, false, false, true), "held mouse button release still goes out");
-        assert!(!mouse_button_goes_out(true, false, false, false), "unheld mouse button release while unfocused is dropped");
+        assert!(
+            !mouse_button_goes_out(true, false, true, false),
+            "unfocused click must not reach host"
+        );
+        assert!(
+            mouse_button_goes_out(true, false, false, true),
+            "held mouse button release still goes out"
+        );
+        assert!(
+            !mouse_button_goes_out(true, false, false, false),
+            "unheld mouse button release while unfocused is dropped"
+        );
     }
 
     #[test]
     fn direct_motion_sent_presses_reconcile_before_early_returns_and_after_raise_all_keys() {
         let mut held = HashSet::new();
         // Press sent by DirectMotion and still down in filter: recorded even if capture later dropped.
-        assert!(reconcile_sent_press(&mut held, mouse_button::LEFT, true, true));
+        assert!(reconcile_sent_press(
+            &mut held,
+            mouse_button::LEFT,
+            true,
+            true
+        ));
         assert!(held.contains(&mouse_button::LEFT));
         // Matching release removes it.
-        assert!(!reconcile_sent_press(&mut held, mouse_button::LEFT, false, false));
+        assert!(!reconcile_sent_press(
+            &mut held,
+            mouse_button::LEFT,
+            false,
+            false
+        ));
         assert!(held.is_empty());
         // Press already released by raise_all_keys() before SDL_PollEvent drained it: not re-added.
-        assert!(!reconcile_sent_press(&mut held, mouse_button::LEFT, true, false));
+        assert!(!reconcile_sent_press(
+            &mut held,
+            mouse_button::LEFT,
+            true,
+            false
+        ));
         assert!(held.is_empty());
     }
 
@@ -1069,10 +1514,30 @@ mod mic_only_tests {
     fn swap_macos_modifier_key_swaps_scancodes_and_modifier_bits_symmetrically() {
         let base_other = SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_LSHIFT.0 | SDL_KMOD_CAPS.0);
         for (src_scan, dst_scan, src_mod, dst_mod) in [
-            (SDL_SCANCODE_LGUI, SDL_SCANCODE_LALT, SDL_KMOD_LGUI, SDL_KMOD_LALT),
-            (SDL_SCANCODE_LALT, SDL_SCANCODE_LGUI, SDL_KMOD_LALT, SDL_KMOD_LGUI),
-            (SDL_SCANCODE_RGUI, SDL_SCANCODE_RALT, SDL_KMOD_RGUI, SDL_KMOD_RALT),
-            (SDL_SCANCODE_RALT, SDL_SCANCODE_RGUI, SDL_KMOD_RALT, SDL_KMOD_RGUI),
+            (
+                SDL_SCANCODE_LGUI,
+                SDL_SCANCODE_LALT,
+                SDL_KMOD_LGUI,
+                SDL_KMOD_LALT,
+            ),
+            (
+                SDL_SCANCODE_LALT,
+                SDL_SCANCODE_LGUI,
+                SDL_KMOD_LALT,
+                SDL_KMOD_LGUI,
+            ),
+            (
+                SDL_SCANCODE_RGUI,
+                SDL_SCANCODE_RALT,
+                SDL_KMOD_RGUI,
+                SDL_KMOD_RALT,
+            ),
+            (
+                SDL_SCANCODE_RALT,
+                SDL_SCANCODE_RGUI,
+                SDL_KMOD_RALT,
+                SDL_KMOD_RGUI,
+            ),
         ] {
             let held = SDL_Keymod(base_other.0 | src_mod.0);
             let (out_scan, out_mod) = swap_macos_modifier_key(src_scan, held);
@@ -1093,47 +1558,95 @@ mod mic_only_tests {
         // With system_keys = true: Command -> VK_LMENU/VK_RMENU (ALT), Option -> VK_LWIN/VK_RWIN (META).
         assert_eq!(
             key_input(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, true, false, true),
-            Some(KeyInput { code: 0xA4, modifiers: modifier::ALT, flags: 0 })
+            Some(KeyInput {
+                code: 0xA4,
+                modifiers: modifier::ALT,
+                flags: 0
+            })
         );
         assert_eq!(
             key_input(SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, true, false, true),
-            Some(KeyInput { code: 0xA5, modifiers: modifier::ALT, flags: 0 })
+            Some(KeyInput {
+                code: 0xA5,
+                modifiers: modifier::ALT,
+                flags: 0
+            })
         );
         assert_eq!(
             key_input(SDL_SCANCODE_LALT, SDL_KMOD_LALT, true, false, true),
-            Some(KeyInput { code: 0x5B, modifiers: modifier::META, flags: 0 })
+            Some(KeyInput {
+                code: 0x5B,
+                modifiers: modifier::META,
+                flags: 0
+            })
         );
         assert_eq!(
             key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, true, false, true),
-            Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
+            Some(KeyInput {
+                code: 0x5C,
+                modifiers: modifier::META,
+                flags: 0
+            })
         );
         // Chords: Command+Tab -> Alt+Tab; Option+D -> Win+D.
         assert_eq!(
             key_input(SDL_SCANCODE_TAB, SDL_KMOD_LGUI, true, false, true),
-            Some(KeyInput { code: 0x09, modifiers: modifier::ALT, flags: 0 })
+            Some(KeyInput {
+                code: 0x09,
+                modifiers: modifier::ALT,
+                flags: 0
+            })
         );
         assert_eq!(
             key_input(SDL_SCANCODE_D, SDL_KMOD_LALT, true, false, true),
-            Some(KeyInput { code: 0x44, modifiers: modifier::META, flags: 0 })
+            Some(KeyInput {
+                code: 0x44,
+                modifiers: modifier::META,
+                flags: 0
+            })
         );
 
         // With system_keys = false: Command STILL sends VK_LMENU/VK_RMENU (ALT), while Option
         // drops symmetrically on both down and up (zero stuck keys) and carries no META bit.
         assert_eq!(
             key_input(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, false, false, true),
-            Some(KeyInput { code: 0xA4, modifiers: modifier::ALT, flags: 0 })
+            Some(KeyInput {
+                code: 0xA4,
+                modifiers: modifier::ALT,
+                flags: 0
+            })
         );
         assert_eq!(
             key_input(SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, false, false, true),
-            Some(KeyInput { code: 0xA5, modifiers: modifier::ALT, flags: 0 })
+            Some(KeyInput {
+                code: 0xA5,
+                modifiers: modifier::ALT,
+                flags: 0
+            })
         );
-        assert_eq!(key_input(SDL_SCANCODE_LALT, SDL_KMOD_LALT, false, false, true), None);
-        assert_eq!(key_input(SDL_SCANCODE_LALT, SDL_KMOD_NONE, false, false, true), None);
-        assert_eq!(key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, false, true), None);
-        assert_eq!(key_input(SDL_SCANCODE_RALT, SDL_KMOD_NONE, false, false, true), None);
+        assert_eq!(
+            key_input(SDL_SCANCODE_LALT, SDL_KMOD_LALT, false, false, true),
+            None
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_LALT, SDL_KMOD_NONE, false, false, true),
+            None
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, false, true),
+            None
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_RALT, SDL_KMOD_NONE, false, false, true),
+            None
+        );
         assert_eq!(
             key_input(SDL_SCANCODE_D, SDL_KMOD_LALT, false, false, true),
-            Some(KeyInput { code: 0x44, modifiers: 0, flags: 0 })
+            Some(KeyInput {
+                code: 0x44,
+                modifiers: 0,
+                flags: 0
+            })
         );
     }
 
@@ -1143,25 +1656,44 @@ mod mic_only_tests {
         for system_keys in [false, true] {
             assert_eq!(
                 key_input(SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, system_keys, true, true),
-                Some(KeyInput { code: 0xA5, modifiers: modifier::ALT, flags: 0 }),
+                Some(KeyInput {
+                    code: 0xA5,
+                    modifiers: modifier::ALT,
+                    flags: 0
+                }),
                 "system_keys={system_keys}: Right Command must not be turned back into Win"
             );
             assert_eq!(
                 key_input(SDL_SCANCODE_A, SDL_KMOD_RGUI, system_keys, true, true),
-                Some(KeyInput { code: 0x41, modifiers: modifier::ALT, flags: 0 }),
+                Some(KeyInput {
+                    code: 0x41,
+                    modifiers: modifier::ALT,
+                    flags: 0
+                }),
                 "system_keys={system_keys}: Right Command+A carries ALT, not META"
             );
         }
         // Physical Right Option (RALT -> RGUI) obeys system_keys cleanly rather than bypassing it via right_alt_as_meta.
-        assert_eq!(key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, true, true), None);
+        assert_eq!(
+            key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, true, true),
+            None
+        );
         assert_eq!(
             key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, true, true, true),
-            Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
+            Some(KeyInput {
+                code: 0x5C,
+                modifiers: modifier::META,
+                flags: 0
+            })
         );
         // With swap_macos_modifiers=false, right_alt_as_meta still works as before.
         assert_eq!(
             key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, true, false),
-            Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
+            Some(KeyInput {
+                code: 0x5C,
+                modifiers: modifier::META,
+                flags: 0
+            })
         );
     }
 

@@ -22,7 +22,6 @@ pub mod live_glass;
 pub mod menu_style;
 pub mod nav_repeat;
 pub mod network_test;
-pub mod neural_page;
 pub mod pin_ui;
 pub mod platform_hooks;
 pub mod radeon;
@@ -35,7 +34,10 @@ pub mod stream_menu;
 pub mod stream_overlay_widgets;
 pub mod theme;
 pub mod ui;
+pub mod unreachable;
 pub mod update_banner;
+mod workspace_binding;
+pub mod workspaces;
 
 pub use hosts_model as hosts;
 pub use latency_bench_state as latency_bench;

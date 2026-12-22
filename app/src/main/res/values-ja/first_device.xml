@@ -55,7 +55,6 @@
     <string name="connection_test_failed">速度未測定: テストに失敗しました</string>
     <string name="pair_connection_fix">同じネットワークを使用し、PC のストリーミングアプリを起動してください。\nファイアウォールを確認してから再試行してください。</string>
     <string name="pair_try_again">再試行</string>
-    <string name="discovery_add">PC を手動で追加</string>
     <string name="discovery_help">ペアリングのヘルプ</string>
     <string name="wol_help_title">Wake-on-LAN を設定</string>
     <string name="wol_help_text">このデバイスからスリープ中の PC をウェイクします。PC で Wake-on-LAN を有効にして有線で接続し、このデバイスが PC の起動中に一度接続している必要があります。</string>
@@ -66,4 +65,7 @@
     <string name="connection_test_step_jitter">遅延が変動し続けています。有線で接続するか、このネットワークでの他のダウンロードを一時停止してください。</string>
     <string name="connection_test_step_speed">接続速度がストリームに必要な速度を下回っています。「設定」でビットレートを下げてください。</string>
     <string name="connection_test_good">ストリーミングに適しています</string>
+    <string name="stream_device_hot">このデバイスは高温のため、動作速度を落としています。フレームレートか解像度を下げると冷えます。</string>
+    <string name="perf_overlay_battery">バッテリー: %1$s W</string>
+    <string name="perf_overlay_battery_left">バッテリー: %1$s W、残り %2$s</string>
 </resources>

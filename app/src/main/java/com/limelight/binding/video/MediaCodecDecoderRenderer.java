@@ -54,7 +54,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     volatile int announcedHdrFormat;
     // The announced Dolby Vision 8.1 stream was asked for full range.
     volatile boolean dolbyVisionFullRange;
-    volatile boolean dolbyVisionFailed, dolbyVisionActive, reconfigureRequested, packedTenBitOffered, fullRangeFallbackAttempted, rebuildForVulkan, stopping;
+    volatile boolean dolbyVisionFailed, dolbyVisionActive, reconfigureRequested, packedTenBitOffered, fullRangeFallbackAttempted, fullRangeVulkanPending, fullRangeVulkanActive, rebuildForVulkan, stopping;
     String vividSeiDropDecoder, packedTenBitIssue, glRenderer;
     volatile byte[] currentHdrMetadata, uncheckedHdrStaticInfo;
     volatile Boolean currentHdrMode;
@@ -65,6 +65,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // it is never reused — the reference is dropped in cleanup and the next configure creates a
     // fresh instance — and the flag says so until the next successful configure.
     volatile boolean decoderAbandoned;
+    /** PyroWave follows the PC's frame times above the refresh rate Android reports (FramePacingPolicy.pyroWaveMode). */
+    private volatile boolean pyroWaveOffRefresh;
     Thread rendererThread;
     boolean adaptivePlayback, refFrameInvalidationHevc, refFrameInvalidationHevc10, refFrameInvalidationAv110, refFrameInvalidationActive, coveringRefused, wantVulkan, vulkanHdr10Plus, vulkanHandedBack, restartRecreates, refreshSlotsEnabled, directHdr10Plus, directHdr10PlusProfileSupported, directHdr10PlusParamRefused, hdr10PlusProfileRefused;
     volatile boolean outputHasArrSupport, directHdr10PlusParamApplied, directHdr10PlusOutputConfirmed;
@@ -109,6 +111,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     final PyroWaveDecoderRenderer pyroWaveRenderer = new PyroWaveDecoderRenderer();
     final com.limelight.utils.LateFrames lateFrames = new com.limelight.utils.LateFrames();
     final FrameLatencyStats frameLatencyStats;
+    // Guarded by reconfigure.vulkanRateLock. A rate can arrive before start or during cleanup.
+    private boolean mediaClockConfigured;
+    private boolean mediaClockSync;
+    private float lastHostClockMaxHz;
+    private boolean lastHostClockAdaptive;
+    private boolean lastHostClockSync;
+    private boolean lastHostClockTrackContentRate;
     final HostFrameClock hostFrameClock = new HostFrameClock();
     final PresentScheduler presentScheduler = new PresentScheduler(hostFrameClock);
     final DecoderQueuePolicy.Residency residency = new DecoderQueuePolicy.Residency();
@@ -124,6 +133,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     volatile int outputBufferQueueLimit = 1;
     volatile int configuredOutputBufferQueueLimit = 1;
     final RefreshSlots refreshSlots = new RefreshSlots();
+    final NanoPacer nanoPacer = new NanoPacer();
+    final NanoPacer.LatestOutput nanoLatest = new NanoPacer.LatestOutput();
     final PyroWaveDisplayClock pyroWaveDisplayClock = new PyroWaveDisplayClock();
     Display streamDisplay;
     final Display outputDisplay;
@@ -193,6 +204,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             this.keys = keys;
             this.earlierStream = earlierStream;
         }
+
+        /** Whether Android's own low-latency flag went with them; a decoder that lost only its vendor keys keeps it. */
+        boolean withAndroidFlag() { return keys.contains(VendorKeyHangs.ANDROID_FLAG); }
+        /** What the log calls them. */
+        String kind() { return kind(keys); }
+        static String kind(List<String> keys) {
+            return keys.contains(VendorKeyHangs.ANDROID_FLAG) ? "low-latency keys" : "vendor low-latency keys";
+        }
     }
 
     public String getVulkanFailure() { return vulkanHelper.getVulkanFailure(); }
@@ -205,14 +224,20 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     static String formatLatencyOverlay(Context context, double[][] summary, float decodeAverageMs, boolean pyroWave) { return MediaCodecTelemetry.formatLatencyOverlay(context, summary, decodeAverageMs, pyroWave); }
     public boolean hasReceivedVideo() { return lastVideoFrameTimeMs != 0; }
     public boolean hasRecentVideoFrames(long nowMs) { return lastVideoFrameTimeMs != 0 && nowMs - lastVideoFrameTimeMs < 2000; }
-    public float getNetworkFrameLossPercent() { return telemetry.networkFrameLossPercent; }
-    public float getPyroWaveLossPercent() { return telemetry.getPyroWaveLossPercent(); }
+    /** The last stats window's frame loss as measured, however few frames it had. */
+    public float getMeasuredFrameLossPercent() { return telemetry.networkFrameLossPercent; }
+    /** The frame loss to judge, -1 while too few frames came ({@link LossWindow}). */
+    public float getNetworkFrameLossPercent() { return telemetry.judgedFrameLossPercent; }
+    /** As above, with the records PyroWave lost within its frames. */
+    public float getPyroWaveLossPercent() { return telemetry.judgedPyroWaveLossPercent; }
     public float getPyroWaveQueueDelayMs() { return telemetry.getPyroWaveQueueDelayMs(); }
     public float getDecodeTimeMs() { return telemetry.getDecodeTimeMs(); }
     public com.limelight.utils.StreamHealth.Sample healthSample(long nowMs, int fps, float jitterMs) { return telemetry.healthSample(nowMs, fps, jitterMs); }
     public void skipHealthSample() { telemetry.skipHealthSample(); }
     public LatencyProbe getLatencyProbe() { return frameLatencyStats.latencyProbe; }
     public int getThermalLevel() { return thermalLevel; }
+    /** True once after heat began to slow this device down. */
+    public boolean takeHeatNotice() { return telemetry.powerMonitor != null && telemetry.powerMonitor.takeHeatNotice(); }
     public void setHeatEffects(boolean holdsBitrate, boolean easesLoad) { heatHoldsBitrate = holdsBitrate; heatEasesLoad = easesLoad; }
     public void onOutputDisplayChanged(Display display) { colorLut.onOutputDisplayChanged(display); }
     public boolean canToggleColorLut() { return colorLut.canToggleInStream(); }
@@ -273,6 +298,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public String takeCompositorWatchEvent() { return compositorWatch.takeEvent(); }
     public boolean isCompositorKeepaliveLockedOn() { return compositorWatch.isLockedOn(); }
     public boolean isCallbackRecoveryLocked() { return compositorWatch.isCallbackRecoveryLocked(); }
+    /** Concise actionable decoder/color/callback anomalies for Stream Doctor technical output, or empty. */
+    public String diagnosticSummary() { return MediaCodecOverlayReport.diagnosticSummary(this); }
     public boolean startRememberedCompositorProbe() {
         return compositorWatch.startRememberedProbe(System.nanoTime());
     }
@@ -319,8 +346,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         synchronized (vsyncMonitor) {
             adaptive = adaptiveInUse();
         }
-        int pyroWavePacing = FramePacingPolicy.pyroWaveMode(prefs.framePacing, prefs.vrr, prefs.vrr, adaptive);
-        float topRefreshRate = pyroWavePacing == FramePacingPolicy.PYROWAVE_HOST_TIMES ? maxDisplayRefreshRate() : 0;
+        boolean unlocked = unlockedAboveRefresh(fps * 1000, width, height);
+        pyroWaveOffRefresh = FramePacingPolicy.pacesOffReportedRefresh(prefs.framePacing, prefs.vrr, unlocked);
+        int pyroWavePacing = FramePacingPolicy.pyroWaveMode(prefs.framePacing, prefs.vrr, prefs.vrr, adaptive, unlocked);
+        // Above the reported rate frames may come as close as the stream's.
+        float topRefreshRate = pyroWavePacing != FramePacingPolicy.PYROWAVE_HOST_TIMES ? 0 :
+                pyroWaveOffRefresh ? Math.max(maxDisplayRefreshRate(), fps) : maxDisplayRefreshRate();
         codecSelector.pyroWaveHdrFailure = 0;
         int choice = firstPyroWaveFormat(formats, candidate -> {
             if (stopping) return false;
@@ -420,7 +451,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             LimeLog.info("Decoder configuration try: " + tryNumber);
             MediaFormat mediaFormat = createBaseMediaFormat(mimeType);
             boolean hdr10PlusProfileApplied = MediaCodecSession.isHdr10PlusProfile(mediaFormat);
-            boolean newFormat = lowLatencyOptions(mediaFormat, selectedDecoderInfo, tryNumber, prefs, vendorLowLatency);
+            boolean newFormat = MediaCodecSession.lowLatencyOptions(mediaFormat, selectedDecoderInfo, tryNumber, prefs,
+                    session.wantsAndroidLowLatency, vendorLowLatency);
             firstTryKeys = session.recordTryKeys(mediaFormat, selectedDecoderInfo, mimeType, tryNumber, vendorLowLatency, firstTryKeys);
             if (tryConfigureDecoder(selectedDecoderInfo, mediaFormat,
                     !newFormat && upscaler == null && throwOnCodecError && !dolbyVision && !coveringApplied &&
@@ -605,18 +637,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return;
         }
         session.prepareMediaCodecStart();
-        hostFrameTimes = prefs.vrr;
-        boolean trackContentRate = prefs.contentRateFrameRate && hostAnnouncesClockSync();
-        session.trackContentRate = trackContentRate;
+        boolean clockSync = hostAnnouncesClockSync();
+        boolean trackContentRate = prefs.contentRateFrameRate && clockSync;
         hostPhaseLock = prefs.phaseLock
                 && MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_PHASE_LOCK);
         refreshSlotsEnabled = MediaCodecHelper.debugSwitch("refresh_slots", true);
-        boolean adaptive;
-        synchronized (vsyncMonitor) {
-            adaptive = adaptiveInUse();
-        }
-        hostFrameClock.start(hostFrameTimes ? maxDisplayRefreshRate() : 0, hostFrameTimes,
-                hostAnnouncesClockSync(), trackContentRate || hostFrameTimes, hostFrameTimes && adaptive);
+        startHostFrameClock(trackContentRate, clockSync);
         if (asyncMode.isActive()) {
             asyncMode.commitMode();
             asyncMode.startPerformanceHints();
@@ -626,11 +652,113 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         if (vulkanRenderer == null) vsyncPacer.startChoreographerThread();
     }
 
+    void startHostFrameClock(boolean trackContentRate, boolean clockSync) {
+        synchronized (reconfigure.vulkanRateLock) {
+            if (stopping) return;
+            session.trackContentRate = trackContentRate;
+            mediaClockSync = clockSync;
+            configureHostFrameClockLocked(trackContentRate, clockSync);
+            mediaClockConfigured = true;
+        }
+    }
+
+    void refreshHostFrameClockLocked() {
+        if (mediaClockConfigured && !stopping) {
+            configureHostFrameClockLocked(session.trackContentRate, mediaClockSync);
+        }
+    }
+
+    /**
+     * Re-evaluates HostFrameClock only when Follow PC frame timing is selected, so Standard mode
+     * (including VRR or unlocked FPS above refresh) never restarts an existing clock during
+     * mid-stream Vulkan or upscaler handovers.
+     */
+    void refreshHostFrameClockForRendererChangeLocked() {
+        if (prefs == null || prefs.lowLatencyReleaseMode != PreferenceConfiguration.LOW_LATENCY_RELEASE_HOST_TIMING) {
+            return;
+        }
+        refreshHostFrameClockLocked();
+    }
+
+    private void configureHostFrameClockLocked(boolean trackContentRate, boolean clockSync) {
+        float reportedDisplayMaxHz = reportedDisplayMaxRefreshRate();
+        int targetFpsMilliHz = streamFrameRateMilliHz > 0
+                ? streamFrameRateMilliHz
+                : (refreshRate > 0 ? refreshRate : prefs.fps) * 1000;
+        boolean unlockedAboveRefresh = DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(
+                prefs.unlockFps, targetFpsMilliHz, reportedDisplayMaxHz);
+        boolean followPcFrameTiming = prefs.lowLatencyReleaseMode == PreferenceConfiguration.LOW_LATENCY_RELEASE_HOST_TIMING
+                && prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY
+                && !prefs.vrr && upscaler == null && vulkanRenderer == null;
+        boolean hostFrameTimes = DisplayFrameRatePolicy.usesHostFrameTimes(
+                prefs.vrr, prefs.unlockFps, targetFpsMilliHz, reportedDisplayMaxHz, followPcFrameTiming);
+        // Preserve the probe and content-rate history across ordinary fixed-refresh changes.
+        if (mediaClockConfigured && !this.hostFrameTimes && !hostFrameTimes) return;
+        boolean adaptive;
+        synchronized (vsyncMonitor) {
+            adaptive = adaptiveInUse();
+        }
+        boolean hostClockAdaptive = DisplayFrameRatePolicy.hostClockAdaptive(
+                adaptive, prefs.unlockFps, targetFpsMilliHz, reportedDisplayMaxHz);
+        float clockMaxHz = hostFrameTimes ? Math.max(maxDisplayRefreshRate(), targetFpsMilliHz / 1000f) : 0;
+        boolean wantTrack = trackContentRate || hostFrameTimes;
+        boolean wantAdaptive = hostFrameTimes && hostClockAdaptive;
+        if (mediaClockConfigured
+                && this.hostFrameTimes == hostFrameTimes
+                && Float.compare(lastHostClockMaxHz, clockMaxHz) == 0
+                && lastHostClockAdaptive == wantAdaptive
+                && lastHostClockSync == clockSync
+                && lastHostClockTrackContentRate == wantTrack) {
+            return;
+        }
+        if (unlockedAboveRefresh && !prefs.vrr) {
+            LimeLog.info(String.format(java.util.Locale.US,
+                    "Unlock FPS (%.2f fps) exceeds reported display refresh (%.2f Hz); using PC frame times (adaptive jitter)",
+                    targetFpsMilliHz / 1000.0, reportedDisplayMaxHz));
+        } else if (followPcFrameTiming) {
+            LimeLog.info("Lowest latency release method: following PC frame timing");
+        }
+        // Stop owns and joins the old probe. Never wait for it under the vsync monitor.
+        this.hostFrameTimes = false;
+        if (mediaClockConfigured) hostFrameClock.stop();
+        hostFrameClock.start(clockMaxHz, hostFrameTimes,
+                clockSync, trackContentRate || hostFrameTimes, hostFrameTimes && hostClockAdaptive);
+        lastHostClockMaxHz = clockMaxHz;
+        lastHostClockAdaptive = wantAdaptive;
+        lastHostClockSync = clockSync;
+        lastHostClockTrackContentRate = wantTrack;
+        this.hostFrameTimes = hostFrameTimes;
+    }
+
+    private float reportedDisplayMaxRefreshRate() { return reportedDisplayMaxRefreshRate(initialWidth, initialHeight); }
+
+    private float reportedDisplayMaxRefreshRate(int width, int height) {
+        Display display = outputDisplay;
+        if (display == null) return 0f;
+        float maxHz = DisplayFrameRatePolicy.maxRefreshRate(display, width, height);
+        return Math.max(maxHz, display.getRefreshRate());
+    }
+
+    /** Whether the player unlocked a frame rate above any this screen reports for the size (nightjar#231). */
+    boolean unlockedAboveRefresh(int fpsMilliHz, int width, int height) {
+        return DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(
+                prefs.unlockFps, fpsMilliHz, reportedDisplayMaxRefreshRate(width, height));
+    }
+
+    /** Whether PyroWave paces on this screen's vsync callbacks. */
+    boolean usesPyroWaveDisplayClock() {
+        return FramePacingPolicy.usesPyroWaveDisplayClock(
+                prefs.framePacing, prefs.vrr || pyroWaveOffRefresh, outputVsyncAvailable);
+    }
+
     private static boolean hostAnnouncesClockSync() { return MediaCodecSession.hostAnnouncesClockSync(); }
     private float maxDisplayRefreshRate() { return session.maxDisplayRefreshRate(); }
     public void prepareForStop() { session.prepareForStop(); }
     @Override public void stop() { session.stop(); }
     @Override public void cleanup() {
+        synchronized (reconfigure.vulkanRateLock) {
+            mediaClockConfigured = false;
+        }
         colorLut.shutdown();
         session.cleanup();
     }
@@ -841,7 +969,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 enqueueTimeNs, receiveTimeNs, presentationTimeUs);
         if (ptsUs < 0) return MoonBridge.DR_OK;
         PyroWaveDisplayClock.Snapshot displayClock =
-                FramePacingPolicy.usesPyroWaveDisplayClock(prefs.framePacing, prefs.vrr, outputVsyncAvailable) ?
+                usesPyroWaveDisplayClock() ?
                         pyroWaveDisplayClock.snapshot() : PyroWaveDisplayClock.Snapshot.UNAVAILABLE;
         long submissionResult = decodeLoop.rawInputPtr != 0 ?
                 pyroWaveRenderer.submitRawFrame(decodeLoop.rawInputPtr, decodeUnitLength, ptsUs, frameNumber,

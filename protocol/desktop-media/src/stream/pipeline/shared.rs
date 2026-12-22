@@ -6,11 +6,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nightjar_core::control::ControlEvent;
-use nightjar_core::session::{Listener, Stage, VideoSetup};
+use super::{GuardedList, lock};
 use crate::hosts::Waker;
 use crate::media::Picture;
-use super::{lock, GuardedList};
+use nightjar_core::control::ControlEvent;
+use nightjar_core::route::WaitingFor;
+use nightjar_core::session::{Listener, Stage, VideoSetup};
 
 /// A decoded picture waiting to be shown.
 pub struct Decoded {
@@ -45,11 +46,18 @@ pub struct Decoded {
 /// Something the UI should know about.
 pub enum Notice {
     Reconnecting(usize),
+    /// The next attempt waits for this first.
+    WaitingFor(WaitingFor),
     Stage(Stage),
+    /// The PC waits for the person playing to let this device in.
+    JoinWaits,
     Started,
     Terminated(i32),
     Control(ControlEvent),
+    /// The stream is decoded in software from here on: a toast, and a badge while it stays so.
     DecoderFallback(String),
+    /// Hardware still decodes the stream, but another decoder or on a longer way: a toast only.
+    DecoderChanged(String),
     /// The GPU PyroWave decoder broke, or a decoder kept failing with no picture; the stream
     /// ends with this message (nothing falls back).
     DecoderFailed(String),
@@ -82,7 +90,10 @@ pub enum Notice {
     PartyAudio(super::super::party_audio::PartyAudioAnswer),
     /// The guests of this device's game, read or changed.
     Guests(super::super::guests::GuestsAnswer),
-    Bitrate { requested: u32, result: Result<u32, String> },
+    Bitrate {
+        requested: u32,
+        result: Result<u32, String>,
+    },
     AdaptiveBitrate(Result<(u32, u32), String>),
     /// A Foundation PC turned its own bitrate controller on; None when it has none.
     HostAbr(Result<Option<nightjar_core::http::foundation::AbrConfigured>, String>),
@@ -98,7 +109,10 @@ pub enum Notice {
     /// The network watcher lost the route toward the PC.
     NetworkLost,
     /// The host's hardware readings for the overlay, answering poll `generation`.
-    HardwareMetrics { generation: u32, result: Result<nightjar_core::http::HardwareMetrics, nightjar_core::http::HostApiError> },
+    HardwareMetrics {
+        generation: u32,
+        result: Result<nightjar_core::http::HardwareMetrics, nightjar_core::http::HostApiError>,
+    },
 }
 
 #[derive(Default)]
@@ -130,6 +144,8 @@ pub struct Counters {
     pub audio_underruns: AtomicU64,
     /// Packets' time filled with Opus concealment: lost, or late for the device.
     pub audio_concealed: AtomicU64,
+    /// The stream's sound has no output here: none could be opened, or the one it had is gone.
+    pub audio_no_output: std::sync::atomic::AtomicBool,
     /// Output channels, 0 without an audio device.
     pub audio_channels: AtomicU64,
     /// Active audio codec (`rubylight_protocol::audio_ext::CODEC_*`, 0 while unknown).
@@ -160,7 +176,8 @@ impl Counters {
     /// Counts one received frame's header processing time; frames without one are not counted.
     pub fn count_host_latency(&self, units: u16) {
         if units != 0 {
-            self.host_latency_total.fetch_add(u64::from(units), Ordering::Relaxed);
+            self.host_latency_total
+                .fetch_add(u64::from(units), Ordering::Relaxed);
             self.host_latency_frames.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -177,6 +194,8 @@ pub struct Shared {
     /// Why the last failed attempt of an automatic recovery failed, for the message when the
     /// recovery gives up (`connect::recovery_gave_up`).
     pub last_failure: Mutex<Option<String>>,
+    /// The game another device plays, which this start would close: named in the question.
+    pub replaces: Mutex<Option<nightjar_core::http::PlayingOn>>,
     /// The connect attempt whose listener may still end the stream; changed only with
     /// `notices` locked, so a late termination of an earlier attempt is dropped, not queued.
     attempt: AtomicU32,
@@ -222,6 +241,10 @@ pub struct Shared {
     /// "Mute in background": the window is not focused, and the audio plays silence
     /// (`Streaming::audio_follows_focus`, `Playout::set_muted`).
     pub background_muted: std::sync::atomic::AtomicBool,
+    /// Local stream playback gain stored as `f32::to_bits()` in `0.0..=1.0` (default `1.0`).
+    pub stream_gain: Arc<AtomicU32>,
+    /// Local stream quick-mute toggle (independent of background/host mute).
+    pub stream_muted: Arc<std::sync::atomic::AtomicBool>,
     /// Enable lock-free PCM tap into `audio_haptics_ring` for Audio-to-Haptics synthesis.
     pub audio_haptics_enabled: std::sync::atomic::AtomicBool,
     /// Lock-free SPSC stereo PCM ring feeding `nightjar_policy::audio_haptics::AudioHapticsDsp`.
@@ -250,6 +273,7 @@ impl Shared {
             pacer_backlog: Default::default(),
             notices: Mutex::new(Vec::new()),
             last_failure: Mutex::new(None),
+            replaces: Mutex::new(None),
             attempt: AtomicU32::new(0),
             decoder_name: Mutex::new(String::new()),
             packed_from_memory: Mutex::new(None),
@@ -268,6 +292,8 @@ impl Shared {
             audio_devices_changed: AtomicU64::new(0),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
             background_muted: std::sync::atomic::AtomicBool::new(false),
+            stream_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            stream_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_haptics_enabled: std::sync::atomic::AtomicBool::new(false),
             audio_haptics_ring: Arc::new(nightjar_policy::audio_haptics::SpscPcmRing::new()),
             waker,
@@ -285,19 +311,34 @@ impl Shared {
     /// frame being decoded is not queued yet, so it is never the one dropped. True if a picture
     /// was dropped.
     pub fn evict_oldest(&self) -> bool {
-        let dropped = lock(&self.pacer_backlog).pop_front().is_some() || lock(&self.frames).pop_front().is_some();
-        if dropped { self.counters.replaced.fetch_add(1, Ordering::Relaxed); }
-        dropped
+        let pending = lock(&self.pacer_backlog).pop_front();
+        let dropped = pending
+            .map(|p| p.decoded)
+            .or_else(|| lock(&self.frames).pop_front());
+        if dropped.is_some() {
+            self.counters.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        dropped.is_some()
     }
 
     /// Counts how the frame's blocks were decoded (see `Decoded::early`); returns the `early` code.
     pub(super) fn count_source(&self, source: super::super::pyrowave::Source) -> u8 {
         match source {
             super::super::pyrowave::Source::Frame => 0,
-            super::super::pyrowave::Source::Early => { self.counters.early_frames.fetch_add(1, Ordering::Relaxed); 1 }
+            super::super::pyrowave::Source::Early => {
+                self.counters.early_frames.fetch_add(1, Ordering::Relaxed);
+                1
+            }
             super::super::pyrowave::Source::Fallback => {
-                if self.counters.early_fallbacks.fetch_add(1, Ordering::Relaxed) == 0 {
-                    eprintln!("nightjar: PyroWave: early chunks did not match the frame, decoding it whole (counted, not repeated)");
+                if self
+                    .counters
+                    .early_fallbacks
+                    .fetch_add(1, Ordering::Relaxed)
+                    == 0
+                {
+                    eprintln!(
+                        "nightjar: PyroWave: early chunks did not match the frame, decoding it whole (counted, not repeated)"
+                    );
                 }
                 2
             }
@@ -346,26 +387,7 @@ impl Shared {
     /// instead of the decoder failing the next frame. With every pacer picture due already, the
     /// pacer's oldest goes; with none in the pacer, the oldest queued one.
     pub(super) fn queue_pooled(&self, decoded: Decoded, limit: usize) {
-        {
-            // Both locks, so a picture moving from one queue to the other is counted once.
-            let mut frames = lock(&self.frames);
-            let mut pacer = lock(&self.pacer_backlog);
-            if frames.len() + pacer.len() >= limit {
-                if pacer.is_empty() {
-                    frames.pop_front();
-                    self.counters.replaced.fetch_add(1, Ordering::Relaxed);
-                } else if let Some(held) = pacer.iter_mut().find(|p| p.present_us > p.decoded.ready_us) {
-                    held.present_us = held.decoded.ready_us;
-                    held.hold_us = 0;
-                } else {
-                    // Every pacer picture is due already and the presenter has not caught up:
-                    // making one due frees nothing, so the oldest goes.
-                    pacer.pop_front();
-                    self.counters.replaced.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        self.queue(decoded);
+        self.enqueue(decoded, Some(limit));
     }
 
     /// The pictures waiting for the presenter, in its queue and in the pacer.
@@ -382,14 +404,48 @@ impl Shared {
     /// picture is in it, so it takes this one too. A wake that comes after the presenter already
     /// took the picture only finds a queue to pump that is empty.
     pub(super) fn queue(&self, decoded: Decoded) {
+        self.enqueue(decoded, None);
+    }
+
+    fn enqueue(&self, decoded: Decoded, pool_limit: Option<usize>) {
+        // Count and insert under one frames lock. Release pictures outside both
+        // locks, since freeing a hardware surface can call into the driver.
         let mut frames = lock(&self.frames);
+        let from_pool = pool_limit.and_then(|limit| {
+            let mut pacer = lock(&self.pacer_backlog);
+            if frames.len() + pacer.len() < limit {
+                return None;
+            }
+            if pacer.is_empty() {
+                return frames.pop_front();
+            }
+            if let Some(held) = pacer.iter_mut().find(|p| p.present_us > p.decoded.ready_us) {
+                held.present_us = held.decoded.ready_us;
+                held.hold_us = 0;
+                return None;
+            }
+            // With every pacer picture due, making one due frees nothing.
+            pacer.pop_front().map(|p| p.decoded)
+        });
         let was_empty = frames.is_empty();
+        // This is the only producer. The presenter swaps in an empty queue, so
+        // adding one picture can only exceed the fixed limit by one.
+        debug_assert!(frames.len() <= self.queue_limit);
         frames.push_back(decoded);
-        while frames.len() > self.queue_limit {
-            frames.pop_front();
-            self.counters.replaced.fetch_add(1, Ordering::Relaxed);
-        }
+        let from_queue = if frames.len() > self.queue_limit {
+            frames.pop_front()
+        } else {
+            None
+        };
         drop(frames);
+        let replaced = u64::from(from_pool.is_some()) + u64::from(from_queue.is_some());
+        if replaced != 0 {
+            self.counters
+                .replaced
+                .fetch_add(replaced, Ordering::Relaxed);
+            drop(from_pool);
+            drop(from_queue);
+        }
         if was_empty {
             self.wake();
         }
@@ -430,7 +486,10 @@ impl Listener for Events {
     }
 
     fn connection_terminated(&self, error: i32) {
-        if !self.shared.notify_from(self.attempt, Notice::Terminated(error)) {
+        if !self
+            .shared
+            .notify_from(self.attempt, Notice::Terminated(error))
+        {
             eprintln!("nightjar: dropped the end ({error}) of an earlier connection attempt");
         }
     }

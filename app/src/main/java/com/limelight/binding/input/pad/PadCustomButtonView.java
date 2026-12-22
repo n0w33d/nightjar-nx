@@ -9,6 +9,7 @@ import android.view.View;
 import android.view.animation.AnimationUtils;
 
 import com.limelight.binding.input.LayoutGamepad;
+import com.limelight.binding.input.TouchGyroSensor;
 import com.limelight.ui.Haptics;
 
 /**
@@ -37,6 +38,7 @@ final class PadCustomButtonView extends View {
     private final RectF shapeRect = new RectF();
 
     private ModernController.PointerSink pointerSink;
+    TouchGyroSensor gyro;
     private LayoutGamepad gamepad;
     private int gamepadSlot = -1;
     private int secondaryGamepadSlot = -1;
@@ -159,14 +161,6 @@ final class PadCustomButtonView extends View {
         }
     }
 
-    boolean isLatched() {
-        return latched;
-    }
-
-    boolean isPressedState() {
-        return pressed;
-    }
-
     @Override
     public boolean hasOverlappingRendering() {
         return false;
@@ -193,7 +187,10 @@ final class PadCustomButtonView extends View {
             case MotionEvent.ACTION_MOVE: {
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false;
                 int index = event.findPointerIndex(activePointerId);
-                if (index < 0) return true;
+                if (index < 0) {
+                    if (gyro != null) gyro.contact(this, false);
+                    return true;
+                }
                 if (button.dragAim && dragAim.isAiming()) {
                     int history = event.getHistorySize();
                     for (int h = 0; h < history; h++) {
@@ -240,6 +237,7 @@ final class PadCustomButtonView extends View {
             }
         }
         activePointerId = event.getPointerId(index);
+        if (gyro != null) gyro.contact(this, true);
         downEventTimeMs = event.getEventTime();
         removeCallbacks(easeTick);
         if (button.hasSwitchLayout()) {
@@ -275,6 +273,7 @@ final class PadCustomButtonView extends View {
     }
 
     private void handleUp(long eventTimeMs) {
+        if (gyro != null) gyro.contact(this, false);
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         dragAim.end();
         if (pendingSwitch) {
@@ -438,6 +437,7 @@ final class PadCustomButtonView extends View {
     }
 
     void releaseInput() {
+        if (gyro != null) gyro.contact(this, false);
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         removeCallbacks(easeTick);
         removeCallbacks(pendingSwitchCommit);

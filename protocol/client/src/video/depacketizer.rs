@@ -433,6 +433,25 @@ impl Depacketizer {
         let mut frame_header_size = 0;
         // The first packet's prefix SEI after the AUD, which the decoder gets (HDR10+ among it).
         let mut sei = cur.offset..cur.offset;
+        if first_packet && self.codec == Codec::Opaque {
+            // Always clear stale previous-frame length before checking the incoming header.
+            self.last_packet_payload_length = 0;
+            let base_header = if cur.length > 0 {
+                (self.header_size)(data[0])
+            } else {
+                0
+            };
+            let needed = if self.capture_timing && cur.length > 0 && data[0] == 0x01 {
+                base_header + rubylight_protocol::capture_latency::CAPTURE_TIMING_BYTES as u32
+            } else {
+                base_header
+            }
+            .max(6) as usize;
+            if cur.length < needed {
+                self.abandon_frame(frame_index, io);
+                return;
+            }
+        }
         if first_packet && cur.length > 0 {
             if cur.length >= 4 {
                 match data[cur.offset + 3] {
@@ -612,26 +631,6 @@ impl Depacketizer {
         } else if !already_reported {
             self.detected_frame_loss(io, frame_number);
         }
-    }
-
-    /// Processes a whole frame reassembled from GF(2^16) FEC blocks.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn process_gf16_frame<S: VideoSink>(
-        &mut self,
-        gf: &mut crate::fec_gf16::Gf16Frame,
-        extra_flags: u8,
-        receive_time_us: u64,
-        rtp_timestamp: u32,
-        io: &mut Io<S>,
-    ) {
-        self.process_gf16_frame_with_envelope(
-            gf,
-            extra_flags,
-            receive_time_us,
-            rtp_timestamp,
-            false,
-            io,
-        );
     }
 
     /// Processes a whole frame reassembled from GF(2^16) FEC blocks, swapping `gf.data` directly
@@ -995,7 +994,7 @@ mod tests {
                 stats: &mut stats,
                 now_us: recv_us,
             };
-            depacketizer.process_gf16_frame(&mut gf, 0, recv_us, rtp, &mut io);
+            depacketizer.process_gf16_frame_with_envelope(&mut gf, 0, recv_us, rtp, false, &mut io);
             let frames = emitted_frames(&events);
             assert_eq!(frames.len(), idx + 1);
         }
@@ -1040,7 +1039,7 @@ mod tests {
                 stats: &mut stats,
                 now_us: recv_us,
             };
-            depacketizer.process_gf16_frame(&mut gf, 0, recv_us, 0, &mut io);
+            depacketizer.process_gf16_frame_with_envelope(&mut gf, 0, recv_us, 0, false, &mut io);
         }
 
         let frames = emitted_frames(&events);
@@ -1078,7 +1077,14 @@ mod tests {
             stats: &mut stats,
             now_us: 10_000,
         };
-        depacketizer.process_gf16_frame(&mut oversized, 0, 10_000, 900, &mut io);
+        depacketizer.process_gf16_frame_with_envelope(
+            &mut oversized,
+            0,
+            10_000,
+            900,
+            false,
+            &mut io,
+        );
         assert!(!depacketizer.decoding_frame);
         assert!(emitted_frames(&events).is_empty());
 

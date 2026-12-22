@@ -45,7 +45,7 @@ report includes it in the text you copy.
 ## Network connections
 
 Stream content, input and clipboard transfers are between your device and the
-PC you connect to. When you turn on **Send microphone to the PC**, Nightjar asks
+PC you connect to. When you turn on **Microphone forwarding**, Nightjar asks
 for microphone access and, during a stream, sends your microphone, encrypted, to
 that PC only. It is not recorded or stored on your device, and it stops when you
 mute it in the Control Center or the stream ends. Pairing exchanges identity
@@ -76,7 +76,7 @@ PC's host has an update. GitHub receives your public IP address. Nothing is
 installed without your choice. The Google Play build never asks GitHub; it shows
 a host update only when the Rubylight PC reports one itself.
 
-If you enable **Send hardware metrics to client** on a host that supports it
+If **Hardware metrics** is on (Rubylight's default) on a host that supports it
 (Rubylight 3.0), Nightjar can request host CPU usage and available AMD GPU
 readings, including GPU names, utilization, clocks, temperatures, power, fans and VRAM use. This
 uses the paired streaming HTTPS connection during this device's active video
@@ -203,7 +203,11 @@ is never sent.
 
 Stream content, input, clipboard text, files, shared-folder transfers, USB
 traffic and the microphone go only between this computer and the PC you
-stream from, as on Android. Apart from your PCs, the desktop client contacts:
+stream from, as on Android. The one opt-in exception is **MCP Computer Use**
+(disabled by default): when you explicitly enable the local MCP bridge and
+connect a local MCP client, that MCP client receives screen captures and
+clipboard contents from your session and may forward them to the external AI
+provider you configure. Apart from your PCs, the desktop client contacts:
 
 - `api.github.com` on Windows, on a Mac and in the AppImage, once per launch, to check
   for a newer Nightjar release when **Check for updates automatically** is on,

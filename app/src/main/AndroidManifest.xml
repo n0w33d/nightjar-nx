@@ -141,6 +141,7 @@
 
         <activity android:name=".RemoteSetupActivity" android:exported="false" android:resizeableActivity="true" />
         <activity android:name=".FolderBrowserActivity" android:exported="false" android:resizeableActivity="true" />
+        <activity android:name=".DvrClipsActivity" android:exported="false" android:resizeableActivity="true" />
         <!-- Declares the USB devices Nightjar drives, so the permission dialog offers "Always allow" (UsbAttachedActivity). -->
         <activity
             android:name=".binding.usb.UsbAttachedActivity"
@@ -374,7 +375,7 @@
         <activity
             android:name=".Game"
             android:windowSoftInputMode="stateHidden|adjustNothing"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density|colorMode|fontWeightAdjustment|grammaticalGender"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:enableOnBackInvokedCallback="false"
@@ -403,7 +404,7 @@
             android:process=":screen2"
             android:taskAffinity="com.butterpollo.client.screen2"
             android:windowSoftInputMode="stateHidden|adjustNothing"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density|colorMode|fontWeightAdjustment|grammaticalGender"
             android:supportsPictureInPicture="false"
             android:resizeableActivity="true"
             android:enableOnBackInvokedCallback="false"

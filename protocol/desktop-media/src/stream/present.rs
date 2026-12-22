@@ -5,8 +5,9 @@
 //!   ([`PresentClock`]), so the display refreshes at the game's cadence instead of the
 //!   network's. Presents are immediate (tearing allowed) at the scheduled time.
 //! - immediate: shown as soon as decoded (lowest latency; tears without VRR).
-//! - vsync: the newest picture at each refresh, or with the FPS limit and smoothest frame pacings
-//!   (`config::FramePacing`) each picture in turn.
+//! - vsync: the newest picture at each refresh. At the display's own rate the Balanced frame pacing
+//!   (`config::FramePacing`) gives each picture a refresh by the PC's frame time instead, and the FPS
+//!   limit and smoothest ones show each picture in turn.
 //! - beam race: immediate, and a picture still being received is shown slice by slice just ahead
 //!   of the display's beam (`stream::race`); chosen once the display is known to allow it.
 //!
@@ -37,7 +38,9 @@ pub use color::hdr_negotiated;
 pub(in crate::stream) use color::{
     SDL_COLORSPACE_BT2020_SDR_FULL, SDL_COLORSPACE_BT2020_SDR_LIMITED,
 };
-pub(super) use color::{hdr_white_level, interleaved_flags, planar_hlg, planar_parameters, vulkan_flags};
+pub(super) use color::{
+    hdr_white_level, interleaved_flags, planar_hlg, planar_parameters, vulkan_flags,
+};
 // Both Linux and macOS route HLG hardware surfaces through the plane shader (tested everywhere).
 #[cfg(any(unix, test))]
 pub(super) use color::hlg_through_planes;
@@ -284,6 +287,12 @@ pub struct VideoTexture {
     converted_view: Option<windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView>,
     #[cfg(windows)]
     converted_current: bool,
+    /// Cached render-target view for the external 3D LUT intermediate texture (`raw_target` ptr).
+    #[cfg(windows)]
+    lut_target_view: Option<(
+        usize,
+        windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView,
+    )>,
     #[cfg(windows)]
     d3d12_cache: upload::D3d12LeaseCache,
     /// Frame Warp's shift for the next draw of the picture into the window (identity without it);
@@ -410,6 +419,8 @@ impl Default for VideoTexture {
             #[cfg(windows)]
             converted_current: false,
             #[cfg(windows)]
+            lut_target_view: None,
+            #[cfg(windows)]
             d3d12_cache: Default::default(),
             warp: super::frame_warp::WarpDraw::default(),
             warp_mesh: super::frame_warp::Mesh::default(),
@@ -474,6 +485,14 @@ impl VideoTexture {
 
     pub fn destroy_epoch(&self) -> u64 {
         self.destroy_epoch
+    }
+
+    #[cfg(all(test, windows))]
+    pub(in crate::stream) fn simulate_stalled_pyrowave_decode(&mut self) {
+        self.planes
+            .as_mut()
+            .expect("a current plane pass")
+            .age_decode_watchdog(PLANES_DECODE_DEADLINE);
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -632,8 +651,8 @@ impl VideoTexture {
     #[cfg(not(windows))]
     pub fn set_direct_packed(&mut self, _direct_packed: bool) {}
 
-    /// The picture can only be shown on an HDR output. An HLG picture can be shown on an SDR one
-    /// too: the draw pass and the plane shader draw it for HLG's reference display, tone mapped.
+    /// The picture is made for an HDR output: on an SDR one SDL tone maps it. An HLG picture is
+    /// not: the draw pass and the plane shader draw it for the output there is.
     #[cfg(test)]
     pub fn needs_hdr_output(&self) -> bool {
         self.is_hdr() && !self.hlg_frame
@@ -984,6 +1003,10 @@ impl VideoTexture {
         if !self.texture.is_null() {
             // SAFETY: a texture we created.
             unsafe { SDL_DestroyTexture(self.texture) };
+        }
+        #[cfg(windows)]
+        {
+            self.lut_target_view = None;
         }
         #[cfg(windows)]
         if !self.converted.is_null() {

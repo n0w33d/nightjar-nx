@@ -120,6 +120,41 @@ public class PcViewFirstRunTest {
 
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
+    public void delayedDiscoveryOffersHelpAndRestartsWithoutStaleInstructions() {
+        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        try {
+            Library screen = controller.get();
+            TextView title = screen.findViewById(R.id.discovery_message);
+            TextView hint = screen.findViewById(R.id.discovery_hint);
+            assertEquals(screen.getString(R.string.searching_pc), title.getText().toString());
+            assertEquals(screen.getString(R.string.discovery_start), hint.getText().toString());
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(9));
+            assertEquals(screen.getString(R.string.discovery_still_looking), hint.getText().toString());
+            assertTrue(screen.findViewById(R.id.discovery_help).performClick());
+            settle();
+            android.app.Dialog guide = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertTrue(guide.isShowing());
+            TextView directions = guide.findViewById(android.R.id.message);
+            assertTrue(directions.getText().toString().contains(screen.getString(R.string.pc_list_not_seen_hint)));
+            guide.dismiss();
+            controller.pause().resume();
+            assertEquals(screen.getString(R.string.discovery_start), hint.getText().toString());
+            support.report(unpaired("p", "Laptop"));
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(9));
+            assertFalse(hint.isShown());
+            assertEquals(screen.getString(R.string.discovery_start), hint.getText().toString());
+            screen.dropRemovedComputers();
+            assertTrue(hint.isShown());
+            assertEquals(screen.getString(R.string.searching_pc), title.getText().toString());
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(9));
+            assertEquals(screen.getString(R.string.discovery_still_looking), hint.getText().toString());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = PHONE + "-night-xhdpi")
     public void thePulseRestsWhileDiscoveryIsStopped() {
         ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
         try {
@@ -163,6 +198,11 @@ public class PcViewFirstRunTest {
             View column = screen.findViewById(R.id.first_run);
             View window = screen.findViewById(R.id.no_pc_found_layout);
             assertTrue("nothing to scroll for", column.getHeight() <= window.getHeight());
+            // The words for a search that found nothing are the longer ones.
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(9));
+            ScreenShots.fit(screen, 1280, 720);
+            ScreenShots.fit(screen, 1280, 720);
+            assertTrue("nor once no PC was found", column.getHeight() <= window.getHeight());
             if (pulse.getVisibility() == View.VISIBLE) {
                 assertTrue("never a mark too small to read", pulse.getWidth() >= 192);
                 assertEquals(pulse.getWidth(), pulse.getHeight());
@@ -211,8 +251,14 @@ public class PcViewFirstRunTest {
         ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
+            ScreenShots.fit(screen, 1920, 1080);
+            View frame = screen.findViewById(R.id.pc_list_frame);
+            int scanTop = frame.getTop();
+            assertTrue(screen.findViewById(R.id.first_run_pulse).isShown());
+            assertTrue(screen.findViewById(R.id.first_run).getHeight() <= frame.getHeight());
             support.report(unpaired("p", "Laptop"));
             ScreenShots.fit(screen, 1920, 1080);
+            assertTrue("the selected PC's title now has room", frame.getTop() > scanTop);
             View only = card(screen, 0);
             assertEquals(View.GONE, amber(only).getVisibility());
             assertEquals(View.GONE, quiet(only).getVisibility());
@@ -259,6 +305,16 @@ public class PcViewFirstRunTest {
     @Test @Config(qualifiers = PHONE + "-xhdpi")
     public void scanPhoneDay() throws Exception {
         picture("scan-phone-day", 824, 1830);
+    }
+
+    @Test @Config(qualifiers = "de-w393dp-h851dp-port-night-xhdpi")
+    public void scanPhoneGermanLargeText() throws Exception {
+        RuntimeEnvironment.setFontScale(2f);
+        try {
+            picture("scan-phone-de-large-text", 786, 1702);
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+        }
     }
 
     @Test @Config(qualifiers = PHONE + "-night-xhdpi")

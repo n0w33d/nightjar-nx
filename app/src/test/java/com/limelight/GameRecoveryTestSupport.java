@@ -41,15 +41,29 @@ final class GameRecoveryTestSupport {
     @Implements(value = MoonBridge.class, isInAndroidSdk = false)
     public static class RecoveryBridge {
         static int connectivityTests;
+        /** The PC's HTTP port that the ports named last were counted from. */
+        static int portsNamedFrom;
         @Implementation protected static void __staticInitializer__() {}
         @Implementation public static int testClientConnectivity(String server, int port, int portFlags) {
             connectivityTests++;
             return 0;
         }
-        @Implementation public static String stringifyPortFlags(int portFlags, String separator) {
+        @Implementation public static String stringifyPortFlags(int portFlags, String separator, int httpPort) {
+            portsNamedFrom = httpPort;
             return Integer.toString(portFlags);
         }
         @Implementation public static int getPortFlagsFromTerminationErrorCode(int errorCode) { return 0; }
+    }
+
+    /** A network whose test finds the streaming ports blocked. */
+    @Implements(value = MoonBridge.class, isInAndroidSdk = false)
+    public static class BlockedPortsBridge {
+        @Implementation protected static void __staticInitializer__() {}
+        @Implementation public static int testClientConnectivity(String server, int port, int portFlags) { return 1; }
+        @Implementation public static String stringifyPortFlags(int portFlags, String separator, int httpPort) {
+            return Integer.toString(portFlags);
+        }
+        @Implementation public static int getPortFlagsFromTerminationErrorCode(int errorCode) { return 1; }
     }
 
     static class MuteConnection extends NvConnection {
@@ -395,6 +409,13 @@ final class GameRecoveryTestSupport {
 
     static void cleanupRecovery(Game game) {
         ReflectionHelpers.callInstanceMethod(game.streamRecovery, "cancelAutomaticRecovery");
+        // The replacement activity is intercepted in these tests. Detach the
+        // connecting screen here so its pending artwork cannot animate in the
+        // next test's looper while Robolectric rebuilds the application.
+        if (game.spinner != null) {
+            game.spinner.dismiss();
+            game.spinner = null;
+        }
         android.app.Dialog dialog = ReflectionHelpers.getField(game, "streamMenu");
         if (dialog != null) dialog.dismiss();
         com.limelight.utils.SpinnerDialog.closeDialogs(game);

@@ -12,6 +12,7 @@ import android.widget.Toast;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.StreamMessages;
 
@@ -72,6 +73,7 @@ final class MediaCodecVulkanHelper {
     // The Vulkan notice (why it is unused, or that it replaces the upscaler) is shown once per stream
     private boolean vulkanNoticeShown;
     private boolean frontBufferNoticeShown;
+    private boolean frontBufferCompressionNoticeShown;
     // Frame Warp (docs/frame-warp.md): this stream's renderer, Vulkan or the GLES presenter, draws the shift.
     // False with the setting off, and then none of the Frame Warp code below runs.
     volatile boolean frameWarp;
@@ -96,6 +98,9 @@ final class MediaCodecVulkanHelper {
         if (fatal != null) failVulkan(fatal);
         if (fatal == null && wantsFrontBuffer(r.prefs, false) && vulkan.isFrontBufferUnavailable()) {
             notifyFrontBufferUnavailable();
+        }
+        if (fatal == null && wantsFrontBuffer(r.prefs, false) && vulkan.isFrontBufferCompressionUnconfirmed()) {
+            notifyFrontBufferCompressionUnconfirmed();
         }
         logVulkanDiagnostics(vulkan);
         r.colorLut.pollVulkanDomainAndStatus(vulkan);
@@ -125,7 +130,16 @@ final class MediaCodecVulkanHelper {
         if (nowNs - lastScanoutLogNs < 5_000_000_000L) return;
         lastScanoutLogNs = nowNs;
         String line = r.frameLatencyStats.takeScanoutLatency();
-        if (line != null) LimeLog.info(line);
+        if (line != null) LimeLog.info(line + scanoutNote(r.vulkanRenderer == null ? r.activeDecoderName : null));
+    }
+
+    /**
+     * Android times a frame of an OMX decoder by the release fence of its buffer. On a hardware overlay
+     * that signals once the next frame has replaced it, a refresh later or more.
+     */
+    static String scanoutNote(String directDecoder) {
+        return directDecoder != null && directDecoder.startsWith("OMX.") ?
+                " (OMX decoders can report a frame when it leaves the screen, a refresh or more late)" : "";
     }
 
     // Every 10 s, so a log started after the stream still has the output and swapchain the Vulkan
@@ -191,9 +205,11 @@ final class MediaCodecVulkanHelper {
         }
         vulkanHandoverPending = false;
         r.wantVulkan = false;
+        r.fullRangeVulkanPending = false;
+        r.fullRangeVulkanActive = false;
         vulkanForFrameWarp = false;
         if (frameWarp) declineFrameWarp(R.string.frame_warp_reason_renderer);
-        r.vulkanRenderer = null;
+        r.reconfigure.publishVulkanRenderer(null);
         if (vulkan != null) handedBackVulkan = vulkan;
         r.colorLut.onPresenterHandedBackToDirect();
         // Frame Warp chooses Vulkan unasked; only a user who asked for it hears it is unused.
@@ -243,7 +259,7 @@ final class MediaCodecVulkanHelper {
         frameWarp = false;
         // Only with the setting on: MoonBridge's statics load the native engine.
         boolean warpOffered = false;
-        if (r.prefs.frameWarp) {
+        if (r.prefs.frameWarp || r.prefs.motionCover) {
             warpOffered = MoonBridge.isFrameWarpStream();
         }
         boolean pyroWave = (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
@@ -283,7 +299,8 @@ final class MediaCodecVulkanHelper {
             // Drawn without upscaling: the GLES presenter shifts the picture instead.
             frameWarp = true;
             if (choice.upscalingOverridden) {
-                notifyFrameWarp(r.context.getString(R.string.frame_warp_replaces_upscaling));
+                notifyFrameWarp(r.context.getString(r.prefs.frameWarp ? R.string.frame_warp_replaces_upscaling :
+                        R.string.motion_cover_replaces_upscaling));
             }
             GlesUpscaler candidate = new GlesUpscaler(r.context, r.renderTarget, UpscalingPolicy.Mode.BILINEAR, r.initialWidth,
                     r.initialHeight, r.prefs.stretchVideo, 0, r.upscalingPolicy, null, false, null, true);
@@ -441,11 +458,12 @@ final class MediaCodecVulkanHelper {
         showNotice(message);
     }
 
-    /** The stream offers Frame Warp but this renderer cannot draw it: the host stops its work, and the user is told. */
+    /** The stream offers Frame Warp or motion cover but this renderer cannot draw it: the host stops its work, and the user is told. */
     void declineFrameWarp(int reason) {
         frameWarp = false;
         MoonBridge.frameWarpDecline();
-        notifyFrameWarp(r.context.getString(R.string.frame_warp_unavailable, r.context.getString(reason)));
+        notifyFrameWarp(r.context.getString(r.prefs.frameWarp ? R.string.frame_warp_unavailable :
+                R.string.motion_cover_unavailable, r.context.getString(reason)));
     }
 
     void notifyFrontBufferUnavailable() {
@@ -453,6 +471,33 @@ final class MediaCodecVulkanHelper {
             frontBufferNoticeShown = true;
             showNotice(r.context.getString(R.string.vulkan_front_buffer_unavailable));
         }
+    }
+
+    /**
+     * Shown once per stream when the user opted into Vulkan front buffer and the GPU driver did
+     * not confirm disabling framebuffer compression (nightjar#399). Not muted by quiet connection
+     * warnings because it guides the user on a hardware-dependent setting they explicitly enabled.
+     */
+    void notifyFrontBufferCompressionUnconfirmed() {
+        if (!frontBufferCompressionNoticeShown) {
+            frontBufferCompressionNoticeShown = true;
+            String message = r.context.getString(R.string.vulkan_front_buffer_compression_unconfirmed);
+            LimeLog.warning(message);
+            showActionableNotice(message);
+        }
+    }
+
+    private void showActionableNotice(String message) {
+        r.activity.runOnUiThread(() -> {
+            if (r.stopping) return;
+            StreamMessages messages = StreamMessages.activeFor(r.activity);
+            if (messages != null) {
+                messages.note(message);
+                messages.alert(message, Toast.LENGTH_LONG);
+            } else {
+                Toast.makeText(r.context, message, Toast.LENGTH_LONG).show();
+            }
+        });
     }
 
     // Evaluate the final stream settings. A renderer chosen automatically for full
@@ -463,11 +508,26 @@ final class MediaCodecVulkanHelper {
                 prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
     }
 
+    void configureVulkanHdr10Plus() {
+        // Hosts without dynamic metadata control can still send HDR10+ in HDR10-only mode.
+        boolean supported = HdrFormatPolicy.passesHdr10Plus(HdrPolicy.displayHdrTypes(r.outputDisplay),
+                r.getStreamTransfer());
+        r.vulkanHdr10Plus = supported && r.prefs.hdrFormat != HdrFormatChoice.HDR10;
+        r.vulkanHdr10PlusNoted = null;
+    }
+
     VulkanRendererBridge createVulkanRenderer() {
         VulkanRendererBridge.setAppContext(r.context);
+        int fpsMilliHz = r.streamFrameRateMilliHz > 0 ? r.streamFrameRateMilliHz : r.refreshRate * 1000;
+        int pacing = FramePacingPolicy.vulkanMode(r.prefs.framePacing,
+                r.unlockedAboveRefresh(fpsMilliHz, r.initialWidth, r.initialHeight));
+        if (pacing != r.prefs.framePacing) {
+            LimeLog.info("Vulkan renderer: the stream is faster than the refresh rate this screen reports; " +
+                    "pictures are shown as they arrive");
+        }
         VulkanRendererBridge renderer = VulkanRendererBridge.create(r.renderTarget,
-                r.initialWidth, r.initialHeight, r.refreshRate, r.prefs.framePacing,
-                jitterBufferForFramePacing(r.prefs.framePacing), 0, r.getPreferredColorSpace(),
+                r.initialWidth, r.initialHeight, r.refreshRate, pacing,
+                jitterBufferForFramePacing(pacing), 0, r.getPreferredColorSpace(),
                 r.getPreferredColorRange() == MoonBridge.COLOR_RANGE_FULL,
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0,
                 r.getStreamTransfer() == MediaFormat.COLOR_TRANSFER_HLG,
@@ -478,9 +538,7 @@ final class MediaCodecVulkanHelper {
             declineFrameWarp(R.string.frame_warp_reason_renderer);
         }
         if (renderer != null) {
-            r.vulkanHdr10Plus = HdrFormatPolicy.passesHdr10Plus(HdrPolicy.displayHdrTypes(r.outputDisplay),
-                    r.getStreamTransfer());
-            r.vulkanHdr10PlusNoted = null;
+            configureVulkanHdr10Plus();
             vulkanPresentReports = renderer.reportsPresentTimes();
             LimeLog.info("Using Vulkan renderer, presentation timing " +
                     (vulkanPresentReports ? "supported for queued frames" : "unavailable"));
@@ -513,7 +571,10 @@ final class MediaCodecVulkanHelper {
         if (r.upscaler != null) {
             boolean warp = r.upscaler.drawsFrameWarp();
             r.upscaler.close();
-            r.upscaler = null;
+            synchronized (r.reconfigure.vulkanRateLock) {
+                r.upscaler = null;
+                r.refreshHostFrameClockForRendererChangeLocked();
+            }
             if (handoverToVulkan || r.stopping) {
                 return;
             }
@@ -584,7 +645,8 @@ final class MediaCodecVulkanHelper {
         }
         GlesUpscaler presenter = r.upscaler;
         boolean active = presenter != null;
-        String mode = active ? (presenter.drawsFrameWarp() ? r.context.getString(R.string.title_frame_warp) :
+        String mode = active ? (presenter.drawsFrameWarp() ? r.context.getString(r.prefs.frameWarp ?
+                R.string.title_frame_warp : R.string.title_motion_cover) :
                 r.context.getResources().getStringArray(R.array.upscaling_names)[r.prefs.upscalingMode.ordinal()]) :
                 r.context.getString(R.string.upscaling_direct);
         float addedMs = r.upscalingPolicy == null ? -1 : r.upscalingPolicy.getAddedMs();

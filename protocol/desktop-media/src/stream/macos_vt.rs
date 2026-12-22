@@ -417,6 +417,12 @@ pub const fn vt_actual_format_matches(requested: VtPixelFormat, actual_fourcc: u
 const VT_TRC_PQ: i32 = 16;
 const VT_TRC_HLG: i32 = 18;
 
+/// Whether an AV1 session is told the stream's `color` (CICP primaries, transfer, matrix): an HDR
+/// one everywhere, an SDR one on iPhone Duo (`foldable`) alone, where it was tried.
+pub const fn tells_av1_color(color: [u8; 3], foldable: bool) -> bool {
+    foldable || matches!(color[1] as i32, VT_TRC_PQ | VT_TRC_HLG)
+}
+
 /// How the presenter shows one direct VideoToolbox picture, decided from the buffer's own
 /// stored format ([`VtFrameMeta::pixel_format`]), transfer and renderer kind: the SDL
 /// texture wrap every 4:2:0 picture takes, the Metal biplanar presenter an SDR native
@@ -526,6 +532,13 @@ pub fn vt444_kernel_parameters(meta: &VtFrameMeta) -> [f32; 8] {
         -2.0 * kr * (1.0 - kr) / kg,
         2.0 * (1.0 - kb),
     ]
+}
+
+/// Whether `color_space` (`AVCOL_SPC_*` in [`VtFrameMeta::color_space`]) carries BT.2020
+/// primaries (`AVCOL_SPC_BT2020_NCL = 9` or `AVCOL_SPC_BT2020_CL = 10`) so the Metal
+/// biplanar 4:4:4 presenter inverts the BT.2020 10-bit OETF and converts primaries to sRGB.
+pub const fn vt444_is_bt2020(color_space: i32) -> bool {
+    matches!(color_space, 9 | 10)
 }
 
 /// One NAL unit slice extracted from an Annex-B bitstream (start code stripped).
@@ -1039,7 +1052,11 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<ParsedSeqHeader> {
         chroma_subsampling_x,
         chroma_subsampling_y,
         chroma_sample_position,
-        color: [color_primaries, transfer_characteristics, matrix_coefficients],
+        color: [
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+        ],
     })
 }
 
@@ -1191,7 +1208,7 @@ pub mod native {
     use super::{
         VtCodec, VtColorInfo, VtDynamicMetadata, VtPixelFormat, ZeroReorderQueue,
         extract_av1c_config, extract_h264_parameter_sets, extract_hevc_parameter_sets,
-        is_vt_session_invalidated, prepare_sample,
+        is_vt_session_invalidated, prepare_sample, tells_av1_color,
     };
 
     /// Failure submitting an access unit to `VTDecompressionSessionDecodeFrame`.
@@ -1302,6 +1319,7 @@ pub mod native {
             shared_queue: *mut c_void,
             pixel_buffer: *mut c_void,
             parameters: *const f32,
+            bt2020: bool,
             out_slot_buffer: *mut *mut c_void,
         ) -> i32;
         // Read-only plane access for the `"gpu"` renderer's plane-shader presenter
@@ -1373,11 +1391,20 @@ pub mod native {
         shared_queue: *mut c_void,
         buffer: *mut c_void,
         parameters: &[f32; 8],
+        bt2020: bool,
     ) -> Option<*mut c_void> {
         let mut slot = std::ptr::null_mut();
         // SAFETY: the caller guarantees the layer, queue, buffer and parameters above.
-        let drawn =
-            unsafe { nj_vt444_draw(layer, shared_queue, buffer, parameters.as_ptr(), &mut slot) };
+        let drawn = unsafe {
+            nj_vt444_draw(
+                layer,
+                shared_queue,
+                buffer,
+                parameters.as_ptr(),
+                bt2020,
+                &mut slot,
+            )
+        };
         (drawn == 0 && !slot.is_null()).then_some(slot)
     }
 
@@ -1627,8 +1654,9 @@ pub mod native {
                         .unwrap_or(height);
                     // VideoToolbox does not read the colour from an AV1 stream: without a colour in
                     // the format description it marks every picture as SDR (BT.601 or BT.709), so an
-                    // HDR stream was drawn gray. Told on iPhone Duo only so far; null leaves it out.
-                    let color = if crate::ios_bridge::known_foldable() {
+                    // HDR stream was drawn gray. Null leaves the colour out.
+                    let color = if tells_av1_color(av1c.color, crate::ios_bridge::known_foldable())
+                    {
                         av1c.color.as_ptr()
                     } else {
                         std::ptr::null()
@@ -1714,6 +1742,20 @@ pub mod native {
                 unsafe { nj_vt_destroy(self.raw) };
                 self.raw = std::ptr::null_mut();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bt2020_tests {
+    use super::vt444_is_bt2020;
+
+    #[test]
+    fn vt444_bt2020_flag_matches_only_bt2020_color_spaces() {
+        assert!(vt444_is_bt2020(9), "AVCOL_SPC_BT2020_NCL");
+        assert!(vt444_is_bt2020(10), "AVCOL_SPC_BT2020_CL");
+        for other in [0, 1, 2, 5, 6, 7, 8, 11] {
+            assert!(!vt444_is_bt2020(other), "space {other} is not BT.2020");
         }
     }
 }

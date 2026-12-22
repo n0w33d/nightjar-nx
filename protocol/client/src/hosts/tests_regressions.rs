@@ -7,8 +7,8 @@ use super::pairing::{PairSecret, execute_pair_checked};
 use super::poll::PollCancel;
 use super::tests::{read_http_head, reply_http_xml};
 use super::*;
+use crate::http::HostClient;
 use crate::http::identity::tests::fixture;
-use crate::http::{ClientIdentity, HostClient};
 use nightjar_policy::hosts::HostReachState;
 use std::net::TcpListener;
 use std::sync::{Arc, mpsc};
@@ -222,7 +222,7 @@ fn execute_pair_checked_does_not_trust_unauthenticated_http_pair_status() {
 
     // Start an HTTPS server presenting a DIFFERENT certificate than the one pinned on `client`,
     // forcing `server_info_with_cert_check` to fall back to HTTP with `InfoPath::CertificateMismatch`.
-    let other_host = ClientIdentity::generate().unwrap();
+    let other_host = crate::http::identity::tests::fixture_other();
     let tls_cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -540,7 +540,7 @@ fn pinned_add_refuses_unpinned_impostor_when_https_verification_fails() {
     mgr.upsert_tuple(known);
 
     let srv = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (mut sock, _) = listener.accept().unwrap();
             reply_http_xml(
                 &mut sock,
@@ -558,6 +558,13 @@ fn pinned_add_refuses_unpinned_impostor_when_https_verification_fails() {
     assert!(mgr.add_computer_blocking(cand.clone()).is_none());
 
     let cert_sha = crate::http::certificate_sha256_der(fixture().certificate_der());
+    let wrong = crate::http::certificate_sha256_der(
+        crate::http::identity::tests::fixture_other().certificate_der(),
+    );
+    assert_eq!(
+        mgr.add_computer_for_link(cand.clone(), wrong),
+        (super::manager::LinkAddOutcome::CertificateMismatch, None)
+    );
     let (outcome, snap) = mgr.add_computer_for_link(cand, cert_sha);
     assert_eq!(outcome, super::manager::LinkAddOutcome::Unreachable);
     assert!(snap.is_none());

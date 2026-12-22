@@ -5,7 +5,7 @@ mod batch;
 
 use super::batch::arrival_us;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::batch::{cmsg_timestamp_ns, SOL_SOCKET, SO_TIMESTAMPNS};
+use super::batch::{SO_TIMESTAMPNS, SOL_SOCKET, gro_and_stamp};
 use super::*;
 
 #[test]
@@ -167,6 +167,70 @@ fn ping_now_sends_immediately_without_waiting_out_the_interval() {
     assert_eq!(from, client.local_addr().unwrap());
     assert_eq!(&buffer[..n], ping_datagram(payload, 2));
     pinger.stop();
+}
+
+#[test]
+fn uplink_keepawake_emits_rlka_between_pings_and_stops_cleanly() {
+    use rubylight_protocol::wifi_keepawake::{UPLINK_DATAGRAM, UPLINK_INTERVAL_MS};
+
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let payload = Some(*b"0123456789abcdef");
+    let interval = Duration::from_millis(u64::from(UPLINK_INTERVAL_MS));
+    let mut pinger = Pinger::start_with_keepawake(
+        "TestKeepAwake",
+        &client,
+        host.local_addr().unwrap(),
+        payload,
+        Some(interval),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut sequence = 0;
+    let mut receive = || {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ping or Wi-Fi return"
+        );
+        let mut buffer = [0u8; 128];
+        let (n, from) = host.recv_from(&mut buffer).unwrap();
+        let keepawake = buffer[..n] == UPLINK_DATAGRAM;
+        if !keepawake {
+            sequence += 1;
+            assert_eq!(buffer[..n], ping_datagram(payload, sequence));
+        }
+        (from, keepawake)
+    };
+    let original = client.local_addr().unwrap();
+    assert_eq!(receive(), (original, false));
+    let mut packet = receive();
+    while packet == (original, false) {
+        packet = receive();
+    }
+    assert_eq!(packet, (original, true));
+    // A new port distinguishes packets sent after disabling keep-awake from any
+    // already queued. Ordinary pings must continue with the same sequence.
+    let handle = pinger.handle();
+    handle.set_keepawake(None);
+    let rebound = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let current = rebound.local_addr().unwrap();
+    handle.rebind(rebound);
+    packet = receive();
+    while packet.0 == original {
+        packet = receive();
+    }
+    assert_eq!(packet, (current, false));
+    assert_eq!(receive(), (current, false));
+    handle.set_keepawake(Some(interval));
+    packet = receive();
+    while packet == (current, false) {
+        packet = receive();
+    }
+    assert_eq!(packet, (current, true));
+    let stopping = Instant::now();
+    pinger.stop();
+    assert!(stopping.elapsed() < PING_INTERVAL);
 }
 
 #[test]
@@ -567,15 +631,21 @@ fn a_timestamp_control_message_is_read_among_others() {
     for value in [12i64, 345_678_901] {
         timespec.extend_from_slice(&value.to_ne_bytes()[..word]);
     }
-    let mut control = control_message(SOL_UDP_FOR_TEST, 104, &1400i32.to_ne_bytes());
-    control.extend(control_message(SOL_SOCKET, SO_TIMESTAMPNS, &timespec));
-    assert_eq!(cmsg_timestamp_ns(&control), Some(12_345_678_901));
+    let gro = control_message(SOL_UDP_FOR_TEST, 104, &1400i32.to_ne_bytes());
+    let stamp = control_message(SOL_SOCKET, SO_TIMESTAMPNS, &timespec);
+    let expected = (Some(1400), Some(12_345_678_901));
+    assert_eq!(gro_and_stamp(&[&gro[..], &stamp].concat()), expected);
+    assert_eq!(gro_and_stamp(&[&stamp[..], &gro].concat()), expected);
+    assert_eq!(gro_and_stamp(&gro), (Some(1400), None));
+    assert_eq!(gro_and_stamp(&stamp), (None, expected.1));
+    assert_eq!(gro_and_stamp(&[]), (None, None));
+    let cut = &stamp[..stamp.len() - 1];
+    assert_eq!(gro_and_stamp(&[&gro[..], cut].concat()), (Some(1400), None));
+    let invalid = control_message(SOL_SOCKET, SO_TIMESTAMPNS, &[0xff; 4]);
     assert_eq!(
-        cmsg_timestamp_ns(&control[..24]),
-        None,
-        "no timestamp message"
+        gro_and_stamp(&[&invalid[..], &stamp, &gro].concat()),
+        (Some(1400), None)
     );
-    assert_eq!(cmsg_timestamp_ns(&[]), None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

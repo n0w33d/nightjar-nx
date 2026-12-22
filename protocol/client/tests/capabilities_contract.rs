@@ -88,6 +88,7 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::CursorShape => "cursor_shape",
         Feature::AutomaticMouse => "automatic_mouse",
         Feature::FrameWarp => "frame_warp",
+        Feature::MotionCover => "motion_cover",
         Feature::NativeApi => "native_api",
         Feature::Sleep => "sleep",
         Feature::FileUpload => "file_upload",
@@ -108,7 +109,6 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::ImageClipboard => "image_clipboard",
         Feature::SharedFolders => "shared_folders",
         Feature::Coop => "coop",
-        Feature::NeuralFrameGeneration => "neural_frame_generation",
         Feature::MicOnly => "mic_only",
         Feature::ContinueHere => "continue_here",
         Feature::InternetPlay => "internet_play",
@@ -133,7 +133,14 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::AckedLtr => "acked_ltr",
         Feature::HdrCalibration => "hdr_calibration",
         Feature::GamepadOverride => "gamepad_override",
+        Feature::WorkstationWorkspaces => "workstation_workspaces",
+        Feature::WorkstationControl => "workstation_control",
+        Feature::PairingGuide => "pairing_guide",
         Feature::WifiKeepAwake => "wifi_keep_awake",
+        Feature::PrivacyCurtain => "privacy_curtain",
+        Feature::MonitorSwitch => "monitor_switch",
+        Feature::DvrDownload => "dvr_download",
+        Feature::WorkstationAgent => "workstation_agent",
     }
 }
 

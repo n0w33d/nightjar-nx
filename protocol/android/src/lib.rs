@@ -47,6 +47,7 @@ mod platform;
 pub mod policy;
 pub mod policy_connect;
 pub mod policy_input;
+pub mod policy_power;
 pub mod policy_quality;
 pub mod policy_recovery;
 pub mod policy_roaming;
@@ -67,6 +68,8 @@ pub mod uri;
 mod usb;
 pub mod wake_relay;
 pub mod wol;
+pub mod work_session;
+pub mod workspaces;
 
 use std::time::Duration;
 
@@ -215,13 +218,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
         decode_queue_bound: usize::try_from(decode_queue_bound).unwrap_or(0),
         roaming: extras::roaming_config(roaming == JNI_TRUE, roaming_metered == JNI_TRUE),
         // Shifts pictures, so not for a stream without them or one that sends no input.
-        frame_warp: (frame_warp_requested == JNI_TRUE && !input_only && remote_monitor != JNI_TRUE)
-            .then(|| {
-                nightjar_core::frame_warp::FrameWarp::new(
-                    Some(frame_warp::CONTROLLER),
-                    frame_warp::MASK_MAX_WIDTH,
-                )
-            }),
+        frame_warp: frame_warp::for_stream(
+            frame_warp_requested == JNI_TRUE,
+            extras::motion_cover(host_features),
+        )
+        .filter(|_| !input_only && remote_monitor != JNI_TRUE),
         // HostCapabilities.NATIVE_CURSOR_SHAPE_LARGE: CursorShapeVersion 2.
         cursor_shape_large: extras::cursor_shape_large(host_features),
         // HostCapabilities.NATIVE_CURSOR_STATE: CursorShapeVersion 3.
@@ -354,7 +355,20 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_wifiKeepAwake
     _: JNIEnv,
     _: JClass,
 ) -> jboolean {
-    jbool(engine::with_session(false, |s| s.outcome().wifi_keepawake_ms > 0))
+    jbool(engine::with_session(false, |s| {
+        s.outcome().wifi_keepawake_ms > 0
+    }))
+}
+
+/// Toggles client-to-host uplink `RLKA` Wi-Fi keep-awake datagrams live when Stream Doctor
+/// applies or undoes the `wifi_keep_awake` remedy.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_setWifiKeepAwakeUplink(
+    _: JNIEnv,
+    _: JClass,
+    enabled: jboolean,
+) {
+    engine::with_session((), |s| s.set_wifi_keepawake_uplink(enabled == JNI_TRUE));
 }
 
 /// The address of the C table the native renderers call (`frame_warp_api.h`).
@@ -433,8 +447,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpMask
     size: JIntArray,
     cells: JByteArray,
 ) -> jint {
-    let warp = frame_warp::current();
-    let mask = match frame_warp::mask_update(warp.as_deref(), known) {
+    thread_local! {
+        static MASK_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mask = match frame_warp::with_current(|warp| frame_warp::mask_update(warp, known)) {
         frame_warp::MaskUpdate::Unchanged => return frame_warp::MASK_UNCHANGED,
         frame_warp::MaskUpdate::Cleared => return frame_warp::MASK_CLEARED,
         frame_warp::MaskUpdate::New(mask) => mask,
@@ -450,8 +466,19 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpMask
     if !bridge::array_len(&env, &cells).is_some_and(|len| len >= count) {
         return frame_warp::MASK_TOO_SMALL;
     }
-    let mut bytes = vec![0u8; count];
-    if !frame_warp::pack_r8(&mask, &mut bytes) || !bridge::write_bytes(&env, &cells, &bytes) {
+    let written = MASK_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let mut fallback = vec![0u8; count];
+            return frame_warp::pack_r8(&mask, &mut fallback)
+                && bridge::write_bytes_unchecked(&env, &cells, &fallback);
+        };
+        if scratch.len() < count {
+            scratch.resize(count, 0);
+        }
+        let buf = &mut scratch[..count];
+        frame_warp::pack_r8(&mask, buf) && bridge::write_bytes_unchecked(&env, &cells, buf)
+    });
+    if !written {
         return frame_warp::MASK_TOO_SMALL;
     }
     i32::from(mask.generation)

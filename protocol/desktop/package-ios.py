@@ -237,6 +237,10 @@ def build_info_plist(
         "NSCameraUsageDescription": (
             "Scan QR pairing and guest invite codes from your Rubylight host."
         ),
+        # The share sheet's Save Video and Save Image end the app without it.
+        "NSPhotoLibraryAddUsageDescription": (
+            "Save clips you share from Nightjar to your photo library."
+        ),
         "UIFileSharingEnabled": True,
         "LSSupportsOpeningDocumentsInPlace": True,
         "CFBundleURLTypes": [
@@ -588,6 +592,9 @@ def main():
     ]
     if not args.debug:
         command.append("--release")
+    elif args.simulator and os.environ.get("GITHUB_ACTIONS") == "true":
+        # The simulator smoke test only needs to launch the app. It has no CPU rendering suite.
+        command += ["--config", "profile.dev.package.nightjar-desktop-ui.opt-level=0"]
 
     build = subprocess.run(command, env=env, cwd=WORKSPACE, check=True, stdout=subprocess.PIPE, text=True)
     messages = (json.loads(line) for line in build.stdout.splitlines() if line.startswith("{"))

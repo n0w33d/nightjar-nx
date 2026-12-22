@@ -212,6 +212,7 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
     settings.sdr_10bit = true;
     settings.upscaling = config::Upscaling::Fsr1;
     settings.frame_warp = true;
+    settings.motion_cover = true;
     super::small_stream(&mut settings);
     assert!(
         !settings.prefer_yuv444 && !settings.sdr_10bit,
@@ -222,7 +223,10 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
         config::Upscaling::Bilinear,
         "nor upscaling"
     );
-    assert!(!settings.frame_warp, "nor Frame Warp");
+    assert!(
+        !settings.frame_warp && !settings.motion_cover,
+        "nor Frame Warp or Smooth over lost frames"
+    );
     assert_eq!(
         (
             settings.width,
@@ -250,12 +254,16 @@ fn a_session_nobody_sees_needs_no_gpu_renderer() {
         upscaling: config::Upscaling::Fsr1,
         codec: config::CodecPreference::PyroWave,
         frame_warp: true,
+        motion_cover: true,
         ..Default::default()
     };
     assert!(settings.needs_gpu());
     super::input_only_settings(&mut settings);
     assert_eq!(settings.gpu_need(), None);
-    assert!(!settings.frame_warp, "no picture to shift");
+    assert!(
+        !settings.frame_warp && !settings.motion_cover,
+        "no picture to shift"
+    );
     assert_eq!(
         (
             settings.codec,
@@ -570,7 +578,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     };
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z releases input")
+        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z frees the mouse")
     );
     // It names the key the layout has there: the key labelled Y on QWERTZ.
     crate::shortcuts_runtime::use_layout(&[(
@@ -579,7 +587,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     )]);
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y releases input")
+        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y frees the mouse")
     );
     crate::shortcuts_runtime::use_layout(&[]);
     // The hint follows the hotkeys as bound.
@@ -605,6 +613,32 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     assert_eq!(
         start_toast(Some("Wi-Fi name unavailable."), None, None, true),
         "Wi-Fi name unavailable."
+    );
+    // Default Settings::hide_connection_warnings == true suppresses every unsolicited
+    // stream-start hint, notice, and host-update toast while opt-in restores them.
+    let defaults = crate::config::Settings::default();
+    assert!(defaults.hide_connection_warnings);
+    assert_eq!(
+        stream_start_toast(
+            defaults.hide_connection_warnings,
+            Some("Wi-Fi name unavailable."),
+            Some("Streaming in YUV 4:4:4."),
+            Some("Start+Back opens the Control Center".into()),
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true).as_deref(),
+        Some("Streaming in YUV 4:4:4.")
+    );
+    assert_eq!(
+        host_update_start_toast(defaults.hide_connection_warnings, Some("8.0.1")),
+        None
+    );
+    assert!(
+        host_update_start_toast(false, Some("8.0.1"))
+            .is_some_and(|text| text.contains("Rubylight 8.0.1"))
     );
 }
 
@@ -708,6 +742,12 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
         e
     };
     let axis = |value: i16| event(SDL_EVENT_GAMEPAD_AXIS_MOTION, &|e| e.gaxis.value = value);
+    let trigger = |axis_id: SDL_GamepadAxis, value: i16| {
+        event(SDL_EVENT_GAMEPAD_AXIS_MOTION, &|e| {
+            e.gaxis.axis = axis_id.0 as u8;
+            e.gaxis.value = value;
+        })
+    };
     let motion = |which: SDL_MouseID| event(SDL_EVENT_MOUSE_MOTION, &|e| e.motion.which = which);
     let button =
         |which: SDL_MouseID| event(SDL_EVENT_MOUSE_BUTTON_DOWN, &|e| e.button.which = which);
@@ -717,6 +757,15 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
     );
     assert_eq!(pointer_input(&axis(20000)), handheld::Input::Controller);
     assert_eq!(pointer_input(&axis(-20000)), handheld::Input::Controller);
+    assert_eq!(
+        pointer_input(&trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767)),
+        handheld::Input::Other,
+        "triggers do not hide the cursor or drop pointer mode"
+    );
+    assert_eq!(
+        pointer_input(&trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767)),
+        handheld::Input::Other
+    );
     assert_eq!(
         pointer_input(&axis(1500)),
         handheld::Input::Other,
@@ -801,6 +850,55 @@ fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
         1 << SDL_GAMEPAD_BUTTON_START.0 | 1 << SDL_GAMEPAD_BUTTON_BACK.0,
         "the hint's chord is the one the stream opens its menu with"
     );
+}
+
+#[test]
+fn an_hdr_stream_straight_to_the_display_says_what_keeps_it_in_sdr() {
+    assert_eq!(
+        kms_no_hdr(Some("PyroWave"), false),
+        "PyroWave needs the GPU renderer, which has no HDR output here."
+    );
+    assert_eq!(
+        kms_no_hdr(None, true),
+        "HDR10 is not available on this display."
+    );
+    assert_eq!(
+        kms_no_hdr(None, false),
+        "The GPU renderer has no HDR output here. Set Renderer to Automatic for HDR."
+    );
+}
+
+#[test]
+fn hdr_is_auto_only_while_nobody_turned_it_on_by_hand() {
+    use nightjar_policy::simple_profile::Hdr;
+    let auto = config::Settings {
+        hdr: true,
+        ..Default::default()
+    };
+    let by_hand = config::Settings {
+        simple_hdr: Hdr::Off,
+        ..auto.clone()
+    };
+    let own = layer(&auto, &["hdr"]);
+    let unrelated = layer(&auto, &["fps", "simple_hdr"]);
+    assert!(hdr_is_auto(&auto, [None, None, None], false));
+    assert!(hdr_is_auto(
+        &auto,
+        [Some(&unrelated), None, Some(&unrelated)],
+        false
+    ));
+    assert!(
+        !hdr_is_auto(&by_hand, [None, None, None], false),
+        "the switch under Video"
+    );
+    for layers in [
+        [Some(&own), None, None],
+        [None, Some(&own), None],
+        [None, None, Some(&own)],
+    ] {
+        assert!(!hdr_is_auto(&auto, layers, false), "a layer's own switch");
+    }
+    assert!(!hdr_is_auto(&auto, [None, None, None], true), "--hdr");
 }
 
 #[test]
@@ -1408,6 +1506,20 @@ fn macos_fullscreen_leaves_spaces_for_the_notch() {
 }
 
 #[test]
+fn copies_of_picked_files_go_at_the_next_start_and_nothing_else_does() {
+    let temp = std::env::temp_dir().join(format!("nightjar-picked-{}", std::process::id()));
+    let inbox = temp.join("io.github.ramazankara.nightjar.ios-Inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("clip.mp4"), b"video").unwrap();
+    std::fs::write(temp.join("notes.txt"), b"kept").unwrap();
+    startup::clear_picked_copies(&temp);
+    assert!(!inbox.exists());
+    assert!(temp.join("notes.txt").is_file());
+    std::fs::remove_dir_all(&temp).unwrap();
+    startup::clear_picked_copies(&temp);
+}
+
+#[test]
 fn macos_relaunch_detects_app_bundle_and_bounds_wait() {
     use std::path::Path;
     assert_eq!(
@@ -1665,7 +1777,9 @@ fn overlay_diagnostics_has_single_report_a_problem_control() {
 #[test]
 fn launcher_fullscreen_and_screenshot_ignore_key_repeat() {
     use nightjar_desktop_config::shortcuts::Action;
-    use sdl3_sys::everything::{SDL_KeyboardEvent, SDL_KMOD_NONE, SDL_SCANCODE_F11, SDL_SCANCODE_F12};
+    use sdl3_sys::everything::{
+        SDL_KMOD_NONE, SDL_KeyboardEvent, SDL_SCANCODE_F11, SDL_SCANCODE_F12,
+    };
 
     let make = |scancode, repeat| SDL_KeyboardEvent {
         scancode,
@@ -1674,8 +1788,20 @@ fn launcher_fullscreen_and_screenshot_ignore_key_repeat() {
         ..Default::default()
     };
 
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, false)), Some(Action::Fullscreen));
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, true)), None);
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, false)), Some(Action::Screenshot));
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, true)), None);
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, false)),
+        Some(Action::Fullscreen)
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, true)),
+        None
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, false)),
+        Some(Action::Screenshot)
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, true)),
+        None
+    );
 }

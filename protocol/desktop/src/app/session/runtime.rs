@@ -45,14 +45,43 @@ pub(crate) struct PendingEnd {
     pub(crate) seq: u64,
     pub(super) ended: Option<String>,
     pub(crate) health: Option<String>,
+    pub(super) again: Option<StreamAgain>,
     pub(crate) until: Instant,
+}
+
+/// The start that goes back to a stream that ended with an error, as its card offers it.
+pub(crate) struct StreamAgain {
+    launch: (u64, i32, bool, LaunchKind),
+    app: String,
+    kept: StreamKept,
+}
+
+impl StreamAgain {
+    /// None for the second screen, whose stream the first one starts, and where nothing runs to
+    /// go back to.
+    pub(super) fn of(streaming: &Streaming) -> Option<Self> {
+        if second_screen::this_process() {
+            return None;
+        }
+        let plan = streaming.reconnect_plan(false, false)?;
+        let kind = LaunchKind::of_plan(plan.joined, plan.small_stream_input_only, plan.mic_only);
+        Some(Self {
+            launch: (plan.host_id, plan.app.id, plan.resume, kind),
+            app: streaming.facts.app_name.clone(),
+            kept: StreamKept::of(&plan),
+        })
+    }
 }
 
 impl App {
     /// The `linux:` line, the present mode for the `video path:` line, and the toasts naming what
     /// hardware decoding is missing (`linux_diagnosis`).
     #[cfg(target_os = "linux")]
-    pub(super) fn linux_stream_start(&self, settings: &config::Settings, vsync: bool) -> Vec<String> {
+    pub(super) fn linux_stream_start(
+        &self,
+        settings: &config::Settings,
+        vsync: bool,
+    ) -> Vec<String> {
         let renderer = sdl::renderer_name(self.renderer);
         let device = sdl::renderer_pointer(self.renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
         let present = if renderer == "gpu" && !device.is_null() {
@@ -64,19 +93,36 @@ impl App {
             };
             let mode = actual.unwrap_or_else(|| {
                 // SAFETY: The renderer's live GPU device and its window, on the main thread.
-                let supports = |mode| unsafe { SDL_WindowSupportsGPUPresentMode(device.cast(), self.window, mode) };
-                linux_diagnosis::gpu_present_mode(vsync, supports(SDL_GPU_PRESENTMODE_MAILBOX), supports(SDL_GPU_PRESENTMODE_IMMEDIATE))
+                let supports = |mode| unsafe {
+                    SDL_WindowSupportsGPUPresentMode(device.cast(), self.window, mode)
+                };
+                linux_diagnosis::gpu_present_mode(
+                    vsync,
+                    supports(SDL_GPU_PRESENTMODE_MAILBOX),
+                    supports(SDL_GPU_PRESENTMODE_IMMEDIATE),
+                )
             });
             format!("present {mode}")
         } else {
-            format!("{renderer} renderer, V-Sync {}", if vsync { "on" } else { "off" })
+            format!(
+                "{renderer} renderer, V-Sync {}",
+                if vsync { "on" } else { "off" }
+            )
         };
         linux_diagnosis::stream_start(self.hardware(settings), &present)
     }
 
-    /// Notes the game of a stream that just started, for Home's "Recently played".
+    /// Notes the game of a stream that just started, for Home's "Recently played". The card after
+    /// the first pairing says how to start one, so the first stream ends it.
     pub(super) fn remember_recent(&mut self, connecting: &Connecting) {
-        let Some(entry) = connecting.recent_game() else { return };
+        if self.launcher.settings.setup_card_host.take().is_some()
+            && let Err(e) = self.store.save_settings(&self.launcher.settings)
+        {
+            eprintln!("nightjar: saving settings failed: {e}");
+        }
+        let Some(entry) = connecting.recent_game() else {
+            return;
+        };
         config::remember(&mut self.launcher.recents, entry);
         if let Err(e) = self.store.save_recents(&self.launcher.recents) {
             eprintln!("nightjar: could not save recent games: {e}");
@@ -86,15 +132,58 @@ impl App {
     /// Shows the message of a stream the PC failed once the poll after it answered, with the
     /// PC's reason, or after `REASON_WAIT` without it.
     pub(crate) fn show_pending_end(&mut self) {
-        let Some(pending) = &self.pending_end else { return };
-        let answered = self.hosts.failure_after(pending.host, pending.seq);
+        let Some(pending) = &self.pending_end else {
+            return;
+        };
+        let host = self.hosts.canonical_id(pending.host);
+        let answered = self.hosts.failure_after(host, pending.seq);
         if answered.is_none() && Instant::now() < pending.until {
             return;
         }
-        let Some(pending) = self.pending_end.take() else { return };
-        if let Some((title, body)) = stream::doctor::after_stream(pending.ended, pending.health) {
+        let Some(pending) = self.pending_end.take() else {
+            return;
+        };
+        self.show_stream_end(
+            pending.ended,
+            pending.health,
+            answered.flatten().as_deref(),
+            pending.again,
+        );
+    }
+
+    /// The report of a stream that is over. One that ended with an error gets the card of a failed
+    /// start, whose buttons reconnect, open the stream's settings and test the network.
+    pub(super) fn show_stream_end(
+        &mut self,
+        ended: Option<String>,
+        health: Option<String>,
+        reason: Option<&str>,
+        again: Option<StreamAgain>,
+    ) {
+        let failed = ended.is_some();
+        let Some((title, body)) = stream::doctor::after_stream(ended, health) else {
+            return;
+        };
+        let body = stream::doctor::with_host_reason(body, reason);
+        // The card's button starts what `failed_launch` holds: never beside another start or
+        // under another prompt, whose answer may start something else.
+        let alone = matches!(self.launcher.dialog, Dialog::None) && !self.start_waits();
+        match again.filter(|_| failed && alone) {
+            Some(again) => {
+                self.kept = again.kept;
+                self.show_failure(
+                    again.launch,
+                    Some(again.app),
+                    None,
+                    body,
+                    ui::Failure::Stream,
+                );
+            }
             // "Now playing on" may have come first; this stream's report waits for it.
-            self.launcher.ask_after(Dialog::Message { title: title.into(), body: stream::doctor::with_host_reason(body, answered.flatten().as_deref()) });
+            None => self.launcher.ask_after(Dialog::Message {
+                title: title.into(),
+                body,
+            }),
         }
     }
 
@@ -109,18 +198,29 @@ impl App {
         repeat: bool,
     ) -> bool {
         use nightjar_policy::controller::menu_combo::{Gate, Step};
-        let button = matches!(kind, SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP);
-        let allowed = button && self.stream_controllers_allowed();
+        let button = matches!(
+            kind,
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP
+        );
+        let allowed = button && self.stream_local_controllers_allowed();
         // The gate's held buttons go stale once their releases can go unseen: the window lost focus,
         // a controller left, or its buttons stopped reaching the stream. It starts over.
-        if matches!(kind, SDL_EVENT_WINDOW_FOCUS_LOST | SDL_EVENT_GAMEPAD_REMOVED) || (button && !allowed) {
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_FOCUS_LOST | SDL_EVENT_GAMEPAD_REMOVED
+        ) || (button && !allowed)
+        {
             self.overlay.menu_gate = Gate::default();
         }
         if allowed {
             // SAFETY: union member read by event type.
             let b = unsafe { event.gbutton };
             if b.button < 32 {
-                match self.overlay.menu_gate.step(1 << b.button, b.down, self.pads.menu_gate_mask()) {
+                match self
+                    .overlay
+                    .menu_gate
+                    .step(1 << b.button, b.down, self.pads.menu_gate_mask())
+                {
                     Step::Pass => {}
                     Step::Swallow => return true,
                     Step::Close => {
@@ -136,7 +236,12 @@ impl App {
                         let mut press = *event;
                         press.gbutton.r#type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
                         press.gbutton.down = true;
-                        self.dispatch_stream_menu_inner(&press, SDL_EVENT_GAMEPAD_BUTTON_DOWN, None, false);
+                        self.dispatch_stream_menu_inner(
+                            &press,
+                            SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                            None,
+                            false,
+                        );
                     }
                 }
             }
@@ -151,7 +256,7 @@ impl App {
         key_action: Option<Action>,
         repeat: bool,
     ) -> bool {
-        let pad_allowed = self.stream_controllers_allowed();
+        let pad_allowed = self.stream_local_controllers_allowed();
         if !pad_allowed
             && matches!(
                 kind,
@@ -165,170 +270,178 @@ impl App {
         {
             return true;
         }
-        let Some((streaming, _)) = self.streaming.as_mut() else { return false };
-            // What is in the hand names the Control Center's hints.
-            if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id))
-                && source != self.overlay.input
-            {
-                self.overlay.input = source;
-                streaming.needs_redraw = true;
-            }
-            let back_button = if self.pads.swap_face_buttons { SDL_GAMEPAD_BUTTON_SOUTH } else { SDL_GAMEPAD_BUTTON_EAST };
-            // SAFETY: union members read by event type.
-            let key_back = kind == SDL_EVENT_KEY_DOWN && unsafe { event.key.scancode } == SDL_SCANCODE_ESCAPE;
-            let pad_back = kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN && unsafe {
-                event.gbutton.button == back_button.0 as u8 || event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK.0 as u8
-            };
-            let back = key_back || pad_back;
-            let popup_open = egui::Popup::is_any_open(&self.gui.ctx);
-            if popup_open && back {
-                if pad_back {
-                    for e in gui::tap(egui::Key::Escape) {
-                        self.gui.push(e);
-                    }
-                    streaming.needs_redraw = true;
-                    return true;
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return false;
+        };
+        // What is in the hand names the Control Center's hints.
+        if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id))
+            && source != self.overlay.input
+        {
+            self.overlay.input = source;
+            streaming.needs_redraw = true;
+        }
+        let back = overlay::menu_back(event, self.pads.swap_face_buttons);
+        let popup_open = egui::Popup::is_any_open(&self.gui.ctx);
+        if popup_open && back {
+            if kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN {
+                for e in gui::tap(egui::Key::Escape) {
+                    self.gui.push(e);
                 }
-                // Let keyboard Escape fall through to egui so the open ComboBox/popup closes first.
-                self.gui.handle(event, Scale::of(self.window));
                 streaming.needs_redraw = true;
                 return true;
             }
-            let page = self.overlay.menu_page != stream_menu::Page::Grid;
-            match menu_step(key_action, back, repeat, streaming.shortcut_sheet.is_some(), self.overlay.session_page.is_some(), page) {
-                MenuStep::Pass => {}
-                MenuStep::Swallow => return true,
-                MenuStep::ToggleSheet => {
-                    streaming.toggle_shortcut_sheet(self.window, &mut self.pads);
-                    if std::mem::take(&mut streaming.close_session_page_requested) {
-                        self.overlay.close_session_page(streaming);
-                    }
-                    self.overlay.sync_to_stream(streaming);
-                    return true;
-                }
-                MenuStep::CloseSessionPage => {
-                    if self
-                        .overlay
-                        .session_page
-                        .as_mut()
-                        .is_some_and(|p| p.confirming.take().is_some())
-                    {
-                        streaming.needs_redraw = true;
-                        return true;
-                    }
+            // Let keyboard Escape fall through to egui so the open ComboBox/popup closes first.
+            self.gui.handle(event, Scale::of(self.window));
+            streaming.needs_redraw = true;
+            return true;
+        }
+        let page = self.overlay.menu.page != stream_menu::Page::Grid;
+        match menu_step(
+            key_action,
+            back,
+            repeat,
+            streaming.shortcut_sheet.is_some(),
+            self.overlay.session_page.is_some(),
+            page,
+        ) {
+            MenuStep::Pass => {}
+            MenuStep::Swallow => return true,
+            MenuStep::ToggleSheet => {
+                streaming.toggle_shortcut_sheet(self.window, &mut self.pads);
+                if std::mem::take(&mut streaming.close_session_page_requested) {
                     self.overlay.close_session_page(streaming);
-                    return true;
                 }
-                MenuStep::CloseSheet => { streaming.close_shortcut_sheet(self.window, &mut self.pads); return true; }
-                MenuStep::ClosePage => {
-                    if self.overlay.menu_page == stream_menu::Page::Commands
-                        && streaming.pending_command.take().is_some()
-                    {
-                        streaming.needs_redraw = true;
-                        return true;
-                    }
-                    streaming.pending_command = None;
-                    if matches!(self.overlay.menu_page, stream_menu::Page::Editor(_)) {
-                        self.overlay.menu_page = stream_menu::Page::Shortcuts;
-                    } else {
-                        self.overlay.menu_page = stream_menu::Page::Grid;
-                        // Back on the module's page, the focus returns to the card that opened the page left.
-                        self.overlay.center.restore_focus(&self.gui.ctx);
-                    }
-                    streaming.needs_redraw = true;
-                    return true;
-                }
-                MenuStep::CloseMenu => {
-                    streaming.pending_command = None;
-                    streaming.toggle_menu(self.window, &mut self.pads);
-                    self.overlay.sync_to_stream(streaming);
-                    return true;
-                }
+                self.overlay.sync_to_stream(streaming);
+                return true;
             }
-            // Y, X, LB and RB run their assigned tiles (LT and RT step the 4-pill tab bar).
-            if kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !page && self.overlay.session_page.is_none() && streaming.shortcut_sheet.is_none() {
-                // SAFETY: union member read by event type.
-                let button = SDL_GamepadButton(i32::from(unsafe { event.gbutton.button }));
-                if let Some(key) = stream_menu::offered_hotkey(hotkey_sdl::menu_nav_button(button), &self.overlay.menu_hotkeys) {
-                    self.overlay.menu_hotkey = Some(key);
-                    streaming.needs_redraw = true;
-                    return true;
-                }
-            }
-            // LT and RT step along the Control Center's rail, one module for each pull; on a page a
-            // card opened, on the Session page and on the sheet they do nothing.
-            if kind == SDL_EVENT_GAMEPAD_AXIS_MOTION {
-                // SAFETY: union member read by event type.
-                let axis = unsafe { event.gaxis };
-                let right = match SDL_GamepadAxis(i32::from(axis.axis)) {
-                    SDL_GAMEPAD_AXIS_LEFT_TRIGGER => Some(false),
-                    SDL_GAMEPAD_AXIS_RIGHT_TRIGGER => Some(true),
-                    _ => None,
-                };
-                if let Some(right) = right {
-                    if let Some(forward) = self.overlay.triggers.pull(right, axis.value)
-                        && !page
-                        && self.overlay.session_page.is_none()
-                        && streaming.shortcut_sheet.is_none()
-                    {
-                        self.overlay.center.request_step(forward);
-                        streaming.needs_redraw = true;
-                    }
-                    return true;
-                }
-            }
-            if matches!(
-                kind,
-                SDL_EVENT_GAMEPAD_BUTTON_DOWN
-                    | SDL_EVENT_GAMEPAD_BUTTON_UP
-                    | SDL_EVENT_GAMEPAD_AXIS_MOTION
-            ) {
-                let changed = self.navigate(event);
-                if (kind != SDL_EVENT_GAMEPAD_AXIS_MOTION || changed)
-                    && let Some((s, _)) = self.streaming.as_mut()
+            MenuStep::CloseSessionPage => {
+                if self
+                    .overlay
+                    .session_page
+                    .as_mut()
+                    .is_some_and(|p| p.confirming.take().is_some())
                 {
-                    s.needs_redraw = true;
+                    streaming.needs_redraw = true;
+                    return true;
                 }
+                self.overlay.close_session_page(streaming);
                 return true;
             }
-            if matches!(
-                kind,
-                SDL_EVENT_GAMEPAD_SENSOR_UPDATE
-                    | SDL_EVENT_SENSOR_UPDATE
-                    | SDL_EVENT_GAMEPAD_UPDATE_COMPLETE
-                    | SDL_EVENT_GAMEPAD_REMAPPED
-                    | SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED
-                    | SDL_EVENT_JOYSTICK_AXIS_MOTION
-                    | SDL_EVENT_JOYSTICK_BALL_MOTION
-                    | SDL_EVENT_JOYSTICK_HAT_MOTION
-                    | SDL_EVENT_JOYSTICK_BUTTON_DOWN
-                    | SDL_EVENT_JOYSTICK_BUTTON_UP
-                    | SDL_EVENT_JOYSTICK_ADDED
-                    | SDL_EVENT_JOYSTICK_REMOVED
-                    | SDL_EVENT_JOYSTICK_BATTERY_UPDATED
-                    | SDL_EVENT_JOYSTICK_UPDATE_COMPLETE
-            ) {
+            MenuStep::CloseSheet => {
+                streaming.close_shortcut_sheet(self.window, &mut self.pads);
                 return true;
             }
-            if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
-                self.gui.clear_touch_state();
-            }
-            if !matches!(kind, SDL_EVENT_QUIT | SDL_EVENT_WINDOW_CLOSE_REQUESTED
-                | SDL_EVENT_WINDOW_FOCUS_LOST | SDL_EVENT_WINDOW_FOCUS_GAINED
-                | SDL_EVENT_GAMEPAD_ADDED | SDL_EVENT_GAMEPAD_REMOVED
-                | SDL_EVENT_AUDIO_DEVICE_ADDED | SDL_EVENT_AUDIO_DEVICE_REMOVED
-                | SDL_EVENT_CLIPBOARD_UPDATE | SDL_EVENT_KEYMAP_CHANGED
-                | SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST) {
-                self.gui.handle(event, Scale::of(self.window));
+            MenuStep::ClosePage => {
+                self.overlay
+                    .menu
+                    .back_from_page(&self.gui.ctx, &mut streaming.pending_command);
                 streaming.needs_redraw = true;
                 return true;
             }
+            MenuStep::CloseMenu => {
+                streaming.pending_command = None;
+                streaming.toggle_menu(self.window, &mut self.pads);
+                self.overlay.sync_to_stream(streaming);
+                return true;
+            }
+        }
+        // Y, X, LB and RB run their assigned tiles (LT and RT step the 4-pill tab bar).
+        if kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN
+            && !page
+            && self.overlay.session_page.is_none()
+            && streaming.shortcut_sheet.is_none()
+        {
+            // SAFETY: union member read by event type.
+            let button = SDL_GamepadButton(i32::from(unsafe { event.gbutton.button }));
+            if self.overlay.menu.button(button) {
+                streaming.needs_redraw = true;
+                return true;
+            }
+        }
+        // LT and RT step along the Control Center's rail, one module for each pull; on a page a
+        // card opened, on the Session page and on the sheet they do nothing.
+        if kind == SDL_EVENT_GAMEPAD_AXIS_MOTION {
+            // SAFETY: union member read by event type.
+            let axis = unsafe { event.gaxis };
+            let right = match SDL_GamepadAxis(i32::from(axis.axis)) {
+                SDL_GAMEPAD_AXIS_LEFT_TRIGGER => Some(false),
+                SDL_GAMEPAD_AXIS_RIGHT_TRIGGER => Some(true),
+                _ => None,
+            };
+            if let Some(right) = right {
+                let covered =
+                    self.overlay.session_page.is_some() || streaming.shortcut_sheet.is_some();
+                if self.overlay.menu.trigger(right, axis.value, covered) {
+                    streaming.needs_redraw = true;
+                }
+                return true;
+            }
+        }
+        if matches!(
+            kind,
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                | SDL_EVENT_GAMEPAD_BUTTON_UP
+                | SDL_EVENT_GAMEPAD_AXIS_MOTION
+        ) {
+            let changed = self.navigate(event);
+            if (kind != SDL_EVENT_GAMEPAD_AXIS_MOTION || changed)
+                && let Some((s, _)) = self.streaming.as_mut()
+            {
+                s.needs_redraw = true;
+            }
+            return true;
+        }
+        if matches!(
+            kind,
+            SDL_EVENT_GAMEPAD_SENSOR_UPDATE
+                | SDL_EVENT_SENSOR_UPDATE
+                | SDL_EVENT_GAMEPAD_UPDATE_COMPLETE
+                | SDL_EVENT_GAMEPAD_REMAPPED
+                | SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED
+                | SDL_EVENT_JOYSTICK_AXIS_MOTION
+                | SDL_EVENT_JOYSTICK_BALL_MOTION
+                | SDL_EVENT_JOYSTICK_HAT_MOTION
+                | SDL_EVENT_JOYSTICK_BUTTON_DOWN
+                | SDL_EVENT_JOYSTICK_BUTTON_UP
+                | SDL_EVENT_JOYSTICK_ADDED
+                | SDL_EVENT_JOYSTICK_REMOVED
+                | SDL_EVENT_JOYSTICK_BATTERY_UPDATED
+                | SDL_EVENT_JOYSTICK_UPDATE_COMPLETE
+        ) {
+            return true;
+        }
+        if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
+            self.gui.clear_touch_state();
+        }
+        if !matches!(
+            kind,
+            SDL_EVENT_QUIT
+                | SDL_EVENT_WINDOW_CLOSE_REQUESTED
+                | SDL_EVENT_WINDOW_FOCUS_LOST
+                | SDL_EVENT_WINDOW_FOCUS_GAINED
+                | SDL_EVENT_GAMEPAD_ADDED
+                | SDL_EVENT_GAMEPAD_REMOVED
+                | SDL_EVENT_AUDIO_DEVICE_ADDED
+                | SDL_EVENT_AUDIO_DEVICE_REMOVED
+                | SDL_EVENT_CLIPBOARD_UPDATE
+                | SDL_EVENT_KEYMAP_CHANGED
+                | SDL_EVENT_RENDER_DEVICE_RESET
+                | SDL_EVENT_RENDER_DEVICE_LOST
+        ) {
+            self.gui.handle(event, Scale::of(self.window));
+            streaming.needs_redraw = true;
+            return true;
+        }
         false
     }
 
     /// Routes synthetic SC26 gamepad transitions into Control Center navigation or Launch Curtain
     /// dismissal/chords while cleaning up stick/repeat state on SC26 unplug.
     pub(super) fn dispatch_sc26_stream_events(&mut self, events: &[SDL_Event], route_local: bool) {
+        if !route_local {
+            self.stick_nav.clear();
+            self.nav_repeat.clear();
+        }
         for event in events {
             // SAFETY: reading event type and matching union fields.
             let kind = SDL_EventType(unsafe { event.r#type });
@@ -336,6 +449,7 @@ impl App {
                 let pad_id = unsafe { event.gdevice.which.0 };
                 self.stick_nav.remove_pad(pad_id);
                 self.nav_repeat.remove_pad(pad_id);
+                self.cancel_sc26_stream_pointer_buttons();
                 continue;
             }
             if !route_local {
@@ -346,7 +460,7 @@ impl App {
             };
             if streaming.menu_visible {
                 let _ = self.dispatch_stream_menu(event, kind, None, false);
-            } else if streaming.curtain_down() && self.stream_controllers_allowed() {
+            } else if streaming.curtain_down() && self.stream_local_controllers_allowed() {
                 if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id))
                     && source != self.overlay.input
                 {
@@ -361,7 +475,7 @@ impl App {
     }
 }
 
-/// Persists overlay, bitrate-keep and automatic-USB toggles changed inside the stream menu
+/// Persists the overlay, bitrate-keep, touch, scaling and automatic-USB changes made in the stream menu
 /// without blocking the video-present thread: discrete toggles queue immediately to the async
 /// writer, while overlay opacity slider drags debounce until release (or 250 ms idle).
 pub(super) fn save_stream_settings(
@@ -369,7 +483,7 @@ pub(super) fn save_stream_settings(
     store: &Store,
     disk_io: &mut StreamDiskIo,
     streaming: &mut Streaming,
-    pointer_dragging: bool,
+    pointer_dragging: impl FnOnce() -> bool,
     osc_editor_active: bool,
     waker: &hosts::Waker,
 ) {
@@ -381,10 +495,13 @@ pub(super) fn save_stream_settings(
         settings.overlay_position = corner.unwrap_or(settings.overlay_position);
         discrete_changed = true;
     }
-    if let Some(opacity) = streaming.take_overlay_opacity_change() {
-        settings.overlay_opacity = opacity;
-        disk_io.schedule_settings(now, false, pointer_dragging);
+    discrete_changed |= streaming.keep_menu_changes(settings);
+    // Opened once, by whatever way: the connecting screen stops saying how.
+    if streaming.menu_visible && !settings.control_center_opened {
+        settings.control_center_opened = true;
+        disk_io.note_control_center_opened(store, waker);
     }
+    let opacity = streaming.take_overlay_opacity_change();
     // Keep my bitrate turned on or off in the stream menu: Lower bitrate's choice in the main
     // settings, stored as Settings stores Never or The PC decides.
     if let Some(keep) = streaming.take_keep_change() {
@@ -392,13 +509,29 @@ pub(super) fn save_stream_settings(
         discrete_changed = true;
     }
     // A device ticked or unticked for automatic USB forwarding or hidden in the stream controls.
-    if let Some(auto) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_auto_change) {
+    if let Some(auto) = streaming
+        .usb
+        .as_mut()
+        .and_then(crate::usb::Panel::take_auto_change)
+    {
         settings.usb_auto = auto;
         discrete_changed = true;
     }
-    if let Some(ignored) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_ignored_change) {
+    if let Some(ignored) = streaming
+        .usb
+        .as_mut()
+        .and_then(crate::usb::Panel::take_ignored_change)
+    {
         settings.usb_ignored = ignored;
         discrete_changed = true;
+    }
+    if !discrete_changed && opacity.is_none() && !disk_io.has_pending_saves() {
+        return;
+    }
+    let pointer_dragging = pointer_dragging();
+    if let Some(opacity) = opacity {
+        settings.overlay_opacity = opacity;
+        disk_io.schedule_settings(now, false, pointer_dragging);
     }
     if discrete_changed {
         disk_io.schedule_settings(now, true, pointer_dragging);
@@ -435,7 +568,12 @@ impl PendingSave {
         }
     }
 
-    pub(crate) fn should_flush(self, now: Instant, pointer_dragging: bool, force_flush: bool) -> bool {
+    pub(crate) fn should_flush(
+        self,
+        now: Instant,
+        pointer_dragging: bool,
+        force_flush: bool,
+    ) -> bool {
         if pointer_dragging {
             return force_flush;
         }
@@ -452,8 +590,16 @@ type OscLayouts = (
 #[derive(Default)]
 struct DiskWorkerQueue {
     settings: Option<(PathBuf, Box<config::Settings>)>,
+    /// The settings folder in which to note that the Control Center was opened.
+    opened: Option<PathBuf>,
     osc: Option<OscLayouts>,
     stop: bool,
+}
+
+impl DiskWorkerQueue {
+    fn is_empty(&self) -> bool {
+        self.settings.is_none() && self.opened.is_none() && self.osc.is_none()
+    }
 }
 
 struct DiskIoWorker {
@@ -462,7 +608,10 @@ struct DiskIoWorker {
 }
 
 impl DiskIoWorker {
-    fn spawn(error_tx: std::sync::mpsc::Sender<String>, waker: hosts::Waker) -> Result<Self, String> {
+    fn spawn(
+        error_tx: std::sync::mpsc::Sender<String>,
+        waker: hosts::Waker,
+    ) -> Result<Self, String> {
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(DiskWorkerQueue::default()),
             std::sync::Condvar::new(),
@@ -473,15 +622,15 @@ impl DiskIoWorker {
             .spawn(move || {
                 let (lock, cvar) = &*worker_shared;
                 loop {
-                    let (settings_job, osc_job) = {
+                    let (settings_job, opened_job, osc_job) = {
                         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while queue.settings.is_none() && queue.osc.is_none() && !queue.stop {
+                        while queue.is_empty() && !queue.stop {
                             queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
                         }
-                        if queue.stop && queue.settings.is_none() && queue.osc.is_none() {
+                        if queue.is_empty() {
                             return;
                         }
-                        (queue.settings.take(), queue.osc.take())
+                        (queue.settings.take(), queue.opened.take(), queue.osc.take())
                     };
                     if let Some((dir, settings)) = settings_job
                         && let Err(e) = write_stream_settings_file(&dir, &settings)
@@ -489,8 +638,17 @@ impl DiskIoWorker {
                         let _ = error_tx.send(e);
                         waker();
                     }
-                    if let Some((dir, landscape, portrait)) = osc_job {
-                        write_osc_layouts(&dir, &landscape, &portrait);
+                    if let Some(dir) = opened_job
+                        && let Err(e) =
+                            Store::at(dir).and_then(|store| store.note_control_center_opened())
+                    {
+                        eprintln!("nightjar: that the Control Center was opened is not saved: {e}");
+                    }
+                    if let Some((dir, landscape, portrait)) = osc_job
+                        && let Err(e) = write_osc_layouts(&dir, &landscape, &portrait)
+                    {
+                        let _ = error_tx.send(e.to_string());
+                        waker();
                     }
                 }
             })
@@ -505,6 +663,12 @@ impl DiskIoWorker {
         let (lock, cvar) = &*self.shared;
         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
         queue.settings = Some((dir, Box::new(settings)));
+        cvar.notify_one();
+    }
+
+    fn enqueue_opened(&self, dir: PathBuf) {
+        let (lock, cvar) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).opened = Some(dir);
         cvar.notify_one();
     }
 
@@ -555,34 +719,20 @@ fn write_stream_settings_file(dir: &Path, settings: &config::Settings) -> Result
         .map_err(|e| e.to_string())
 }
 
-fn write_osc_file(path: &Path, layout: &nightjar_policy::onscreen_pad::PadLayout) {
-    let Ok(json) = serde_json::to_vec_pretty(layout) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &json).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(path, &json);
-            }
-        }
-    } else {
-        let _ = std::fs::write(path, &json);
-    }
-}
-
+/// Saves both touch layouts. A save that fails, on a full disk for one, leaves the layout that was
+/// saved before.
 fn write_osc_layouts(
     dir: &Path,
     landscape: &nightjar_policy::onscreen_pad::PadLayout,
     portrait: &nightjar_policy::onscreen_pad::PadLayout,
-) {
-    write_osc_file(&dir.join("osc_layout_landscape.json"), landscape);
-    write_osc_file(&dir.join("osc_layout_portrait.json"), portrait);
+) -> std::io::Result<()> {
+    for (name, layout) in [
+        ("osc_layout_landscape.json", landscape),
+        ("osc_layout_portrait.json", portrait),
+    ] {
+        config::write_private(&dir.join(name), &serde_json::to_vec_pretty(layout)?)?;
+    }
+    Ok(())
 }
 
 /// Manages non-blocking background disk persistence during an active stream so problem-report
@@ -615,8 +765,7 @@ impl StreamDiskIo {
                     .map_err(|e| e.to_string());
                 let _ = tx.send(res);
                 wake();
-            })
-        {
+            }) {
             Ok(_) => self.problem_report_rx = Some(rx),
             Err(e) => {
                 self.problem_report_err = Some(e.to_string());
@@ -643,13 +792,30 @@ impl StreamDiskIo {
         }
     }
 
-    pub(crate) fn schedule_settings(&mut self, now: Instant, immediate: bool, pointer_dragging: bool) {
+    pub(crate) fn schedule_settings(
+        &mut self,
+        now: Instant,
+        immediate: bool,
+        pointer_dragging: bool,
+    ) {
         self.settings_pending = Some(PendingSave::schedule(
             self.settings_pending,
             now,
             immediate,
             pointer_dragging,
         ));
+    }
+
+    /// Only that, not all the settings: in a stream started from the command line they are as old as
+    /// its start, and the launcher beside it may have saved others since.
+    fn note_control_center_opened(&mut self, store: &Store, waker: &hosts::Waker) {
+        if store.is_read_only() {
+            return;
+        }
+        match self.ensure_worker(waker) {
+            Ok(worker) => worker.enqueue_opened(store.dir().to_path_buf()),
+            Err(e) => self.pending_errors.push_back(e),
+        }
     }
 
     pub(crate) fn schedule_osc(&mut self, now: Instant, immediate: bool, pointer_dragging: bool) {
@@ -670,6 +836,10 @@ impl StreamDiskIo {
                 p.saw_drag = true;
             }
         }
+    }
+
+    pub(crate) fn has_pending_saves(&self) -> bool {
+        self.settings_pending.is_some() || self.osc_pending.is_some()
     }
 
     pub(crate) fn next_flush_in(&self, now: Instant, pointer_dragging: bool) -> Option<Duration> {
@@ -719,7 +889,9 @@ impl StreamDiskIo {
             self.settings_pending = None;
             if !store.is_read_only() {
                 match self.ensure_worker(waker) {
-                    Ok(worker) => worker.enqueue_settings(store.dir().to_path_buf(), settings.clone()),
+                    Ok(worker) => {
+                        worker.enqueue_settings(store.dir().to_path_buf(), settings.clone())
+                    }
                     Err(e) => self.pending_errors.push_back(e),
                 }
             }
@@ -760,7 +932,9 @@ impl StreamDiskIo {
         if !store.is_read_only() {
             if self.settings_pending.take().is_some() {
                 match self.ensure_worker(waker) {
-                    Ok(worker) => worker.enqueue_settings(store.dir().to_path_buf(), settings.clone()),
+                    Ok(worker) => {
+                        worker.enqueue_settings(store.dir().to_path_buf(), settings.clone())
+                    }
                     Err(e) => self.pending_errors.push_back(e),
                 }
             }
@@ -816,6 +990,20 @@ mod disk_io_tests {
     }
 
     #[test]
+    fn idle_disk_io_needs_no_drag_state_until_a_save_is_scheduled() {
+        let mut io = StreamDiskIo::default();
+        let now = Instant::now();
+        assert!(!io.has_pending_saves());
+        io.schedule_settings(now, false, false);
+        assert!(io.has_pending_saves());
+        io.settings_pending = None;
+        io.schedule_osc(now, false, true);
+        assert!(io.has_pending_saves());
+        assert_eq!(io.next_flush_in(now, true), None);
+        assert_eq!(io.next_flush_in(now, false), Some(Duration::ZERO));
+    }
+
+    #[test]
     fn disk_io_worker_writes_settings_and_osc_layouts_and_coalesces_on_join() {
         let dir = std::env::temp_dir().join(format!(
             "nightjar-stream-disk-io-{}-{}",
@@ -853,6 +1041,79 @@ mod disk_io_tests {
             serde_json::from_slice(&std::fs::read(dir.join("osc_layout_portrait.json")).unwrap())
                 .unwrap();
         assert_eq!(saved_port, port);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where no new file fits, on a full disk or in a read-only folder, the layout saved before must
+    /// stay: writing over it instead would empty it first.
+    // Unix (Linux and macOS): a folder without the write permission takes no new file, but the files
+    // in it stay writable.
+    #[cfg(unix)]
+    #[test]
+    fn a_touch_layout_that_cannot_be_saved_leaves_the_one_before_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "nightjar-stream-osc-{}-{}",
+            std::process::id(),
+            crate::startup::session_now_ns()
+        ));
+        let store = Store::at(dir.clone()).unwrap();
+        let before = PadLayout::default_landscape();
+        let port = PadLayout::default_portrait();
+        write_osc_layouts(&dir, &before, &port).unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        // Root may write there all the same.
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            allow(0o700);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut moved = before.clone();
+        moved.controls.values_mut().for_each(|c| c.scale = 1.25);
+        let waker: hosts::Waker = std::sync::Arc::new(|| {});
+        let mut io = StreamDiskIo::default();
+        let worker = io.ensure_worker(&waker).unwrap();
+        worker.enqueue_osc(dir.clone(), moved, port);
+        io.flush_and_join(&store.settings(), &store, None, &waker);
+        allow(0o700);
+
+        assert!(io.take_settings_error().is_some());
+        let kept: PadLayout =
+            serde_json::from_slice(&std::fs::read(dir.join("osc_layout_landscape.json")).unwrap())
+                .unwrap();
+        assert_eq!(kept, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stream from the command line beside the open launcher, which saved another frame rate
+    /// since: opening the Control Center for the first time must not bring the old one back.
+    #[test]
+    fn opening_the_control_center_leaves_what_another_window_saved() {
+        let dir = std::env::temp_dir().join(format!(
+            "nightjar-stream-opened-{}-{}",
+            std::process::id(),
+            crate::startup::session_now_ns()
+        ));
+        let store = Store::at(dir.clone()).unwrap();
+        let ours = store.settings();
+        assert!(ours.fps != 90 && !ours.control_center_opened);
+        let theirs = config::Settings {
+            fps: 90,
+            ..ours.clone()
+        };
+        store.save_settings(&theirs).unwrap();
+
+        let waker: hosts::Waker = std::sync::Arc::new(|| {});
+        let mut io = StreamDiskIo::default();
+        io.note_control_center_opened(&store, &waker);
+        io.flush_and_join(&ours, &store, None, &waker);
+        let saved = store.settings();
+        assert!(saved.control_center_opened);
+        assert_eq!(saved.fps, 90);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

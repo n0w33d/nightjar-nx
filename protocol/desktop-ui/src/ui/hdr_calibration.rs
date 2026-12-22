@@ -87,9 +87,7 @@ impl Launcher {
             let shift = i.modifiers.shift;
             i.events.retain(|event| {
                 let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    ..
+                    key, pressed: true, ..
                 } = event
                 else {
                     return true;
@@ -135,6 +133,10 @@ impl Launcher {
                 }
             });
         });
+        if fine_delta != 0 || coarse_delta != 0 {
+            // egui has read the arrows already: they change the value, not which button Enter presses.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         if fine_delta != 0 {
             self.hdr_calibration.step_fine(fine_delta);
             ctx.request_repaint();
@@ -174,7 +176,9 @@ impl Launcher {
         let (step_title, instruction, readout, pq10) = match step {
             CalibrationStep::MinLuminance => (
                 tr("Step 1 of 3 — Minimum luminance"),
-                tr("Adjust until the inner dark pattern barely disappears into the black background (0.000 nits on OLED)."),
+                tr(
+                    "Adjust until the inner dark pattern barely disappears into the black background (0.000 nits on OLED).",
+                ),
                 trf("{} nits", &[&format!("{:.3}", volume.min_nits())]),
                 pattern.outer_patch.pq10,
             ),
@@ -534,7 +538,10 @@ mod tests {
         let cmds = run_overlay_frame(&ctx, &mut launcher, key_press(Key::Enter));
         assert_eq!(launcher.hdr_calibration.step, CalibrationStep::MaxFullFrame);
         assert_eq!(launcher.screen, Screen::HdrCalibration);
-        assert!(cmds.is_empty(), "must not double-fire into SaveHdrCalibration");
+        assert!(
+            cmds.is_empty(),
+            "must not double-fire into SaveHdrCalibration"
+        );
 
         // Raise MaxFullFrame (400 -> 410), focus "Reset step", and press Enter: must reset
         // MaxFullFrame back to 400 WITHOUT saving or closing calibration.
@@ -567,6 +574,52 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_adjusts_and_advances_as_the_page_says() {
+        let ctx = egui::Context::default();
+        let mut launcher = Launcher::new(
+            Settings::default(),
+            Profiles::default(),
+            crate::shortcuts::Shortcuts::default(),
+            Display {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                refresh_reported: true,
+            },
+        );
+        launcher.open_hdr_calibration();
+        run_overlay_frame(&ctx, &mut launcher, vec![]);
+        let press = |launcher: &mut Launcher, key| {
+            let events = launcher.controller_key(&ctx, key);
+            run_overlay_frame(&ctx, launcher, events)
+        };
+        // A goes on to the next step, not to the first button of the strip.
+        press(&mut launcher, Key::Enter);
+        assert_eq!(
+            launcher.hdr_calibration.step,
+            CalibrationStep::PeakLuminance
+        );
+        press(&mut launcher, Key::ArrowRight);
+        press(&mut launcher, Key::ArrowRight);
+        assert_eq!(launcher.hdr_calibration.volume().peak_nits, 1020);
+        press(&mut launcher, Key::Enter);
+        assert_eq!(launcher.hdr_calibration.step, CalibrationStep::MaxFullFrame);
+        press(&mut launcher, Key::Escape);
+        assert_eq!(
+            launcher.hdr_calibration.step,
+            CalibrationStep::PeakLuminance
+        );
+        // With a button focused by Tab, the arrows leave Enter on that button.
+        let next = ctx
+            .data(|d| d.get_temp::<Id>(Id::unique("hdr-cal-next-id")))
+            .expect("next button id recorded");
+        ctx.memory_mut(|m| m.request_focus(next));
+        run_overlay_frame(&ctx, &mut launcher, vec![]);
+        run_overlay_frame(&ctx, &mut launcher, key_press(Key::ArrowLeft));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(next));
+    }
+
+    #[test]
     fn kms_fallback_notice_distinguishes_tty_kms_from_os_display_settings() {
         assert_eq!(calibration_notice(true, false), HdrCalibrationNotice::None);
         assert_eq!(calibration_notice(true, true), HdrCalibrationNotice::None);
@@ -583,8 +636,7 @@ mod tests {
         let os_copy = notice_text(HdrCalibrationNotice::OsHdrOff).expect("OS notice");
         assert!(os_copy.contains("OS display settings"));
 
-        let kms_copy =
-            notice_text(HdrCalibrationNotice::KmsHdrUnavailable).expect("KMS notice");
+        let kms_copy = notice_text(HdrCalibrationNotice::KmsHdrUnavailable).expect("KMS notice");
         assert!(
             !kms_copy.contains("OS display settings"),
             "tty/KMS fallback must not tell users to toggle OS display settings: {kms_copy}"

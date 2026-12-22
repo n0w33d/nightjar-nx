@@ -336,6 +336,7 @@ fn text_input_is_requested_and_heard_and_the_layout_reported() {
         notices: true,
         surrounding_text: false,
         element_ids: false,
+        field_rect: false,
         max_text: 0,
     };
     let layout = KeyboardLayout {
@@ -374,6 +375,7 @@ fn text_input_is_requested_and_heard_and_the_layout_reported() {
         selection_end: 0,
         text: String::new(),
         element: 0,
+        rect: None,
     };
     let lower = TextInputNotice {
         kind: NoticeKind::Lower,
@@ -942,4 +944,50 @@ fn cursor_state_request_fails_closed_when_host_lacks_cursor_state_capability() {
     v3.handle_datagram(Instant::now(), &from_host(1, 0x5542, &state.encode()))
         .unwrap();
     assert_eq!(v3.take_events(), [ControlEvent::CursorState(state)]);
+}
+
+/// Motion cover's request goes only to a host that announced it, and its moves are heard from the
+/// request on.
+#[test]
+fn motion_cover_is_asked_of_a_host_that_announced_it_and_heard_after_that() {
+    use rubylight_protocol::motion_cover::{Move, Moves, Request, Step};
+    let request = |enabled| ClientMessage::MotionCoverRequest(Request { enabled });
+    let with = |ids: &[u16]| {
+        ControlSession::new(
+            HostCapabilities {
+                control_messages: ids.to_vec(),
+                ..rubylight()
+            },
+            &KEY,
+            SessionOptions::default(),
+        )
+    };
+    let mut older = with(&[0x5543, 0x5549]);
+    assert_eq!(older.send(request(true)), Err(SendError::Unsupported));
+    assert!(older.poll_transmit().is_none());
+
+    let mut session = with(&[0x5559]);
+    let warp = crate::frame_warp::FrameWarp::asking(None, 0, false, true);
+    session.set_frame_warp(Some(warp.clone()));
+    let turn = Step::Moved(Move([1.0, 0.0, 0.01, 0.0, 1.0, 0.0, 0.0, 0.0]));
+    let moves = |frame| {
+        Moves {
+            frame,
+            skip: 0,
+            steps: vec![turn; 3],
+        }
+        .encode()
+        .unwrap()
+    };
+    session
+        .handle_datagram(Instant::now(), &from_host(0, 0x5559, &moves(6)))
+        .unwrap();
+    assert_eq!(warp.status().cover.unwrap().heard, 0, "not asked yet");
+    session.send(request(true)).unwrap();
+    let sent = host_reads(&mut session);
+    assert_eq!((sent[0].2, &sent[0].3[..]), (0x5559, &[1, 1, 1, 0][..]));
+    session
+        .handle_datagram(Instant::now(), &from_host(1, 0x5559, &moves(6)))
+        .unwrap();
+    assert_eq!(warp.status().cover.unwrap().heard, 1);
 }

@@ -55,6 +55,11 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   filter skips texels there and small text loses strokes. A picture made up to a tenth larger, as
   2560x1600 on the open phone, goes through the same filter, where the linear one blurs small text.
   At its own size or larger still nothing changes.
+- `patches/ios-display-rest.patch` (UIKit, iOS only) lets the app slow SDL's callbacks down while
+  nothing moves: it keeps their `CADisplayLink` in the global property
+  `SDL.ios.main_callbacks.display_link`. SDL asks for two thirds of the screen's maximum at least,
+  so a ProMotion screen stayed at 80 to 120 Hz on a still home screen. The view controller's second
+  link, which calls nothing when the app uses SDL's main callbacks, is no longer made then.
 - `patches/window-target.patch` (GPU renderer only) draws a frame straight into its swapchain
   image instead of the backbuffer, which SDL 3.4.20 blits to the swapchain at present. The image
   is acquired on the frame's first draw into the window's target (a clear before it is folded into
@@ -76,9 +81,27 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `SDL.renderer.gpu.video_only_frame` holds the value SDL settled for the latest frame. The output
   colorspace, HDR headroom and SDR white point properties do not change. The comment above
   `GPU_FrameEligible` is the contract.
-- `patches/display-hdr-state.patch` keeps `SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN` true to the
-  display's HDR state. SDL 3.4.20 sets it once, when the display is added, and a Wayland
-  compositor's answer about an output can come later. Drop it once upstream SDL updates it.
+- `patches/event-wakeup-race.patch` (all backends with `WaitEventTimeout`: Linux via `build.rs`
+  and macOS via `desktop-media/macos-deps.sh`) re-checks `SDL_PeepEvents` immediately after
+  publishing `_this->wakeup_window` in `SDL_WaitEventTimeout_Device`, so a cross-thread
+  `SDL_PushEvent` racing before the atomic store cannot strand the render thread in
+  `WaitEventTimeout` until its idle timeout expires.
+- `patches/input-thread.patch` (Wayland, X11 and KMSDRM; dated 2026-12-22, by Nightjar) lets the
+  app read the keyboard and the mouse on a thread of its own while the main thread waits in a
+  present: SDL 3.4.20 reads them in `SDL_PumpEvents` only, so they waited out V-Sync. The app takes
+  a table of functions from the global pointer property `SDL.video.input_thread`; the comment above
+  `SDL_InputThreadInterface` in `SDL_video.c` is the contract, `stream/direct_motion/input_thread.rs`
+  the caller. On Wayland the keyboard and pointer objects move to an event queue of their own for
+  that time, at one point of the event stream and only when the main queue is empty; on X11 the
+  thread takes events off the front of Xlib's queue and stops at the first that is not a key,
+  button or move; on KMSDRM it polls evdev. Focus changes, grabs, keymaps and VT switches call
+  `SDL_ParkInputThread` first, which returns once the main thread stands still. Do not send it to
+  SDL: the project takes no AI-written contributions. Drop it if SDL reads input on another thread.
+- `patches/display-hdr-state.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`)
+  keeps `SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN` true to the display's HDR state when
+  `SDL_SetDisplayHDRProperties` updates it (late Wayland output answers and macOS
+  `Cocoa_UpdateDisplays` HDR toggles). SDL 3.4.20 sets it once, when the display is added. Drop it
+  once upstream SDL updates it.
 - `patches/renderer-sdr-white.patch` lets the app set the SDR white a renderer with `SRGB_LINEAR`
   output draws with, in the float window property `SDL.window.renderer.sdr_white_level` (above
   zero; read where the renderer reads the window's own level, at creation and on each HDR report).

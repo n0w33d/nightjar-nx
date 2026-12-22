@@ -20,31 +20,30 @@ const HIDDEN: &[&str] = &[
     "sdr_10bit",
     "native_decoders",
     "frame_warp",
+    "motion_cover",
     "adaptive_quality",
     "quality_min_short_edge",
     "quality_min_fps",
     "hdr_desktop_brightness",
     "rtx_hdr",
     "rtx_video",
-    // Display & image
+    // Display & image, which keeps the PC's own display
     "window_mode",
     "video_scaling",
     "vrr",
     "frame_pacing",
     "vsync",
+    "fractional_vsync",
+    "phase_lock",
     "upscaling",
     "upscale_sharpness",
     "align_video_top",
     "full_range",
-    "host_display",
-    "virtual_display_scale",
-    "virtual_display_dpi",
-    // Mouse & keyboard (Mouse mode and Send system keys apply on webOS TVs too)
+    // Mouse & keyboard (Mouse mode, Mouse speed, the side buttons and Send system keys apply on
+    // webOS TVs too)
     "pointer_region_lock",
     "keyboard_follows_text_fields",
     "clipboard_sync",
-    "mouse_speed",
-    "mouse_nav_buttons",
     "native_touchpad",
     "stream_hotkeys",
     "keyboard_shortcuts",
@@ -52,7 +51,6 @@ const HIDDEN: &[&str] = &[
     "swap_macos_modifiers",
     // Controller: the TV's app is always in front, its USB devices stay its own, and the Control
     // Center is driven with the D-pad.
-    "emulated_controller",
     "background_controllers",
     "disable_ui_gamepad",
     "stream_menu_buttons",
@@ -71,15 +69,12 @@ const HIDDEN: &[&str] = &[
     "audio_passthrough",
     // Streaming
     "overlay_position",
-    "auto_reconnect",
     "connection_test",
     "client_roaming",
-    "network_grace_ms",
     "jumbo_frames",
     "wifi_keepawake",
     "internet_play",
     "wake_on_lan",
-    "hide_connection_warnings",
     "compact_overlay_device_info",
     "floating_stream_button",
     "dual_screen",
@@ -115,7 +110,7 @@ const HIDDEN: &[&str] = &[
 ];
 
 /// Sections with no row left on a TV, left out of its section list.
-const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Advanced"), en("Debug")];
+const HIDDEN_SECTIONS: &[&str] = &[en("Advanced"), en("Debug")];
 
 /// An Apple TV streams with the iPhone's media engine, so it keeps what webOS leaves out (picture,
 /// pacing, upscaling, HDR) and leaves out what an iPhone does (`ios::hides`, `ios::is_ios_only`)
@@ -195,23 +190,32 @@ pub fn stream_may_fall_behind(width: u32, height: u32, fps: u32) -> bool {
 
 /// What a TV says of such a stream, in the player's language.
 pub fn fall_behind_warning() -> &'static str {
-    tr("This may be more than the TV can decode in time. If the stream falls behind, choose a lower frame rate or resolution.")
+    tr(
+        "This may be more than the TV can decode in time. If the stream falls behind, choose a lower frame rate or resolution.",
+    )
 }
 
 /// Live warning shown once per stream when the TV's decoder falls behind during playback.
 pub fn decoder_falling_behind_warning() -> &'static str {
-    tr("The TV’s decoder is falling behind. Lower the frame rate or resolution for smoother streaming.")
+    tr(
+        "The TV’s decoder is falling behind. Lower the frame rate or resolution for smoother streaming.",
+    )
 }
 
 /// Note shown under Send system keys on a TV, explaining Esc/Windows forwarding and how to open
 /// the Control Center when short BACK goes to the PC as Esc.
 pub fn system_keys_note() -> &'static str {
-    tr("On a TV, Always sends Esc and the Windows key to the PC; hold BACK on the remote or press Ctrl+Alt+Shift+Tab for the Control Center.")
+    tr(
+        "On a TV, Always sends Esc and the Windows key to the PC; hold BACK on the remote or press Ctrl+Alt+Shift+Tab for the Control Center.",
+    )
 }
 
 /// On a TV (webOS), `MouseMode::Automatic` falls back to `MouseMode::Capture` at runtime;
 /// map it consistently for display, summaries, and dependent-row notes.
-pub(in crate::ui) fn effective_tv_mouse_mode(tv: bool, mode: crate::config::MouseMode) -> crate::config::MouseMode {
+pub(in crate::ui) fn effective_tv_mouse_mode(
+    tv: bool,
+    mode: crate::config::MouseMode,
+) -> crate::config::MouseMode {
     if tv && mode == crate::config::MouseMode::Automatic {
         crate::config::MouseMode::Capture
     } else {
@@ -234,5 +238,11 @@ mod tests {
         assert_eq!(hides("hdr_calibration"), !cfg!(target_os = "tvos"));
         assert!(HIDDEN.contains(&"hdr_calibration"));
         assert!(!APPLE_TV_HIDDEN.contains(&"hdr_calibration"));
+        assert!(
+            !HIDDEN.contains(&"hide_connection_warnings")
+                && !APPLE_TV_HIDDEN.contains(&"hide_connection_warnings")
+                && !hides("hide_connection_warnings"),
+            "TV users can opt back into stream warnings"
+        );
     }
 }

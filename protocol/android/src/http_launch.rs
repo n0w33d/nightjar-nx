@@ -66,9 +66,15 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         });
     let hdr_calibration = v["hdr_calibration"].as_object().map(|c| {
         HdrCalibrationVolume {
-            min_millinits: c["min_millinits"].as_u64().unwrap_or(5).min(u16::MAX as u64) as u16,
+            min_millinits: c["min_millinits"]
+                .as_u64()
+                .unwrap_or(5)
+                .min(u16::MAX as u64) as u16,
             peak_nits: c["peak_nits"].as_u64().unwrap_or(1000).min(u16::MAX as u64) as u16,
-            max_fall_nits: c["max_fall_nits"].as_u64().unwrap_or(400).min(u16::MAX as u64) as u16,
+            max_fall_nits: c["max_fall_nits"]
+                .as_u64()
+                .unwrap_or(400)
+                .min(u16::MAX as u64) as u16,
         }
         .normalized()
     });
@@ -108,6 +114,7 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         clipboard_sync: v["clipboard_sync"].as_bool().unwrap_or(false),
         launch_curtain: v["launch_curtain"].as_bool().unwrap_or(false),
         party_audio: v["party_audio"].as_bool().unwrap_or(false),
+        motion_cover: v["motion_cover"].as_bool().unwrap_or(false),
         display_luminance,
         hdr_calibration,
         rtx_hdr: v["rtx_hdr"].as_bool(),
@@ -284,6 +291,9 @@ mod tests {
         assert!(!parse_launch_request(&older).unwrap().party_audio);
         let party = json!({"ri_key_hex": key, "party_audio": true});
         assert!(parse_launch_request(&party).unwrap().party_audio);
+        assert!(!parse_launch_request(&older).unwrap().motion_cover);
+        let cover = json!({"ri_key_hex": key, "motion_cover": true});
+        assert!(parse_launch_request(&cover).unwrap().motion_cover);
         assert_eq!(parse_launch_request(&older).unwrap().gamepad, None);
         let gamepad = json!({"ri_key_hex": key, "gamepad": "vhf_steam"});
         assert_eq!(

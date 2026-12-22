@@ -6,6 +6,7 @@
 //! equal to it through the shared traces in `tests/traces` (see [`trace`]).
 
 pub mod audio_haptics;
+pub mod away;
 pub mod bitrate;
 pub mod choices;
 pub mod client_hint;
@@ -44,10 +45,12 @@ pub mod panel_follow;
 pub mod party_audio;
 pub mod permissions;
 pub mod pin;
+pub mod power;
 pub mod presets;
 pub mod pyrowave;
 pub mod quality;
 pub mod quick_suspend;
+pub mod radial_wheel;
 pub mod reanchor_gate;
 pub mod recovery;
 pub mod resolution_scale;
@@ -61,6 +64,7 @@ pub mod simple_profile;
 pub mod stats;
 pub mod stick;
 pub mod stream_menu;
+pub mod stream_problems;
 pub mod tile;
 pub mod touch_modes;
 pub mod trace;
@@ -72,3 +76,4 @@ pub mod video_queue;
 pub mod viewport_scale;
 pub mod vsync;
 pub mod wol;
+pub mod workstation;

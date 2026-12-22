@@ -50,7 +50,7 @@ public class AdvancedOptionsTest {
     /** The controls Advanced shows with its More row open. */
     private static final String[] ADVANCED_CONTROLS = {
             "checkbox_phone_performance_hints", "list_hevc_low_latency_mode", "checkbox_vulkan_render",
-            "checkbox_vulkan_front_buffer"
+            "checkbox_vulkan_front_buffer", "list_low_latency_release_mode"
     };
 
     private static SharedPreferences prefs() {
@@ -133,6 +133,25 @@ public class AdvancedOptionsTest {
             assertFalse(config.phonePerformanceHints);
             warmup.setValue("sustained");
             assertEquals("sustained", PreferenceConfiguration.readPreferences(screen).decoderCpuWarmup);
+        }
+    }
+
+    @Test
+    public void av1LowLatencyFlagsShowNextToHevcsOnlyWithAnAv1Decoder() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            StreamSettings.SettingsFragment advanced = open(screen, "advanced");
+            // The fragment finds hidden rows too; the screen has only those that show.
+            assertNull(advanced.getPreferenceScreen().findPreference("list_av1_low_latency_mode"));
+            screen.hasAv1Decoder = true;
+            assertTrue(StreamSettingsRowBindings.showKnownPcRows(advanced));
+            advanced.placeRows();
+            ListPreference av1 = (ListPreference) advanced.getPreferenceScreen().findPreference("list_av1_low_latency_mode");
+            ListPreference hevc = (ListPreference) advanced.findPreference("list_hevc_low_latency_mode");
+            assertNotNull(av1);
+            assertArrayEquals(hevc.getEntryValues(), av1.getEntryValues());
+            av1.setValue("off");
+            assertEquals(PreferenceConfiguration.AV1_LOW_LATENCY_OFF, PreferenceConfiguration.readPreferences(screen).av1LowLatencyMode);
         }
     }
 

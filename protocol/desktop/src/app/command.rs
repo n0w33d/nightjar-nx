@@ -2,6 +2,37 @@
 
 use super::*;
 
+/// Remember the explicit retry before its worker can answer on the next drain.
+/// Background polls never come here, and online refreshes keep their own progress.
+pub(super) fn refresh_pc(hosts: &mut Hosts, launcher: &mut Launcher, id: u64) -> bool {
+    let Some(pc) = hosts.get(id) else {
+        return false;
+    };
+    let retry = pc.reach != hosts::Reach::Online;
+    if retry && pc.checking {
+        return false;
+    }
+    if retry && hosts.identity().is_none() {
+        launcher.toast(tr(
+            "This device’s pairing key is not ready yet. Try again in a moment.",
+        ));
+        return false;
+    }
+    hosts.check_now(id);
+    if retry && let Some(pc) = hosts.get(id) {
+        if !pc.checking {
+            launcher.toast(tr("The page could not start its worker."));
+            return false;
+        }
+        launcher.pc_recheck_started(id, &pc.record.unique_id);
+    }
+    true
+}
+
+pub(super) fn library_running_for_quit(pc: Option<&hosts::Host>) -> bool {
+    pc.is_some_and(|pc| pc.native.library_running())
+}
+
 impl App {
     pub(crate) fn command(&mut self, command: Command) {
         match command {
@@ -104,14 +135,27 @@ impl App {
                 }
             }
             Command::QuitApp { host, named } => {
-                let now = self.hosts.get(host).and_then(|h| h.running_app());
-                match console::recheck_running(named, now) {
+                let pc = self.hosts.get(host);
+                let now = pc.and_then(|h| h.running_app());
+                let library_running = library_running_for_quit(pc);
+                match console::recheck_quit(named, now, library_running) {
                     console::Running::Changed => self.launcher.message(
                         tr("The running app changed"),
                         tr("The PC runs another app now. Check the screen and try again."),
                     ),
-                    console::Running::Gone => {}
+                    // It quit meanwhile: read the PC again so its Quit game goes too.
+                    console::Running::Gone => self.hosts.poll_one(host),
                     console::Running::Same => self.hosts.quit_app(host),
+                }
+            }
+            Command::RememberHome { host, work } => {
+                if (self.hosts.offers_workstation_workspaces(host)
+                    || self.hosts.offers_workstation_control(host))
+                    && let Some(pc) = self.hosts.get_mut(host)
+                    && pc.record.last_home_work != work
+                {
+                    pc.record.last_home_work = work;
+                    self.save_hosts();
                 }
             }
             Command::SetQuitOnLeave {
@@ -132,8 +176,10 @@ impl App {
                     return;
                 }
                 // The PC may run another app than the prompt named: look again before closing anything.
-                let now = self.hosts.get(host).and_then(|h| h.running_app());
-                match console::recheck_running(named, now) {
+                let pc = self.hosts.get(host);
+                let now = pc.and_then(|h| h.running_app());
+                let library_running = library_running_for_quit(pc);
+                match console::recheck_quit(named, now, library_running) {
                     console::Running::Changed => self.launcher.message(
                         tr("The running app changed"),
                         tr("The PC runs another app now. Check the screen and try again."),
@@ -149,10 +195,7 @@ impl App {
             }
             Command::ConfirmReplace => {
                 if let Some(mut plan) = self.pending_replace.take() {
-                    if self.attempts.is_connecting()
-                        || self.network_launch.is_some()
-                        || self.probe.is_some()
-                    {
+                    if self.launch_pending() {
                         eprintln!(
                             "nightjar: another launch is under way; not launching app {} again",
                             plan.app.id
@@ -166,19 +209,29 @@ impl App {
                     plan.confirm_replace = true;
                     self.refresh_plan(&mut plan);
                     let stopping = self.take_stopping();
-                    self.begin_attempt(Connecting::start(*plan, self.waker.clone(), stopping));
+                    self.begin_attempt(*plan, stopping);
                 }
             }
             Command::Pair(host) => {
-                if let Some(why) = self.hosts.get(host).and_then(|h| h.pairing_blocked()) {
+                let Some(pc) = self.hosts.get(host) else {
+                    return;
+                };
+                if pc.paired() {
+                    // A start was refused as not paired before the next poll could notice: the PC is
+                    // asked again, and its answer opens the pairing (`pair_added_step`).
+                    self.pair_when_answered(host);
+                    self.hosts.poll_one(host);
+                    return;
+                }
+                if let Some(why) = pc.pairing_blocked() {
                     self.launcher.pair_failed(host, why, false);
                     return;
                 }
                 let pin = hosts::random_pin();
-                self.launcher.dialog = Dialog::Pairing {
+                self.launcher.ask(Dialog::Pairing {
                     host,
                     pin: pin.clone(),
-                };
+                });
                 self.hosts.pair(host, pin, None);
             }
             Command::PairOtp {
@@ -186,14 +239,17 @@ impl App {
                 pin,
                 passphrase,
             } => {
-                if let Some(why) = self.hosts.get(host).and_then(|h| h.pairing_blocked()) {
+                let Some(pc) = self.hosts.get(host).filter(|pc| !pc.paired()) else {
+                    return;
+                };
+                if let Some(why) = pc.pairing_blocked() {
                     self.launcher.pair_failed(host, why, true);
                     return;
                 }
-                self.launcher.dialog = Dialog::Pairing {
+                self.launcher.ask(Dialog::Pairing {
                     host,
                     pin: String::new(),
-                };
+                });
                 self.hosts.pair(host, pin, Some(passphrase));
             }
             Command::ApprovePairing {
@@ -208,19 +264,10 @@ impl App {
                 name,
             } => self.hosts.deny_pairing(host, request, name),
             Command::Wake(host) => {
-                let base_wake = self
-                    .launcher
-                    .profiles
-                    .settings(
-                        &self.launcher.settings,
-                        self.launcher
-                            .network
-                            .kind(&self.launcher.profiles.home_wifi),
-                    )
-                    .wake_on_lan;
-                self.hosts.set_wake_on_lan(base_wake);
+                self.hosts
+                    .set_wake_on_lan(self.launcher.wake_enabled_for(None));
                 let host_record = self.hosts.get(host).map(|h| &h.record);
-                if !wake_on_lan_enabled_for(&self.launcher, host_record) {
+                if !self.launcher.wake_enabled_for(host_record) {
                     self.launcher.notify(
                         tr("Could not wake the PC"),
                         tr("Wake-on-LAN is turned off in Settings."),
@@ -245,6 +292,15 @@ impl App {
                                 hosts::wake_relay::no_relay_message(&name),
                             );
                         }
+                        hosts::WakeStart::Away { body } => {
+                            self.waking.end();
+                            self.away_wake.clear();
+                            self.launcher.ask(Dialog::WakeFailed {
+                                host,
+                                title: tr("Could not wake the PC").to_owned(),
+                                body,
+                            });
+                        }
                         hosts::WakeStart::Disabled => {
                             self.waking.end();
                             self.away_wake.clear();
@@ -264,6 +320,10 @@ impl App {
                 self.hosts.cancel_wake();
                 self.waking.end();
                 self.away_wake.clear();
+                // A start from the command line waits for this wake, and ends with it.
+                if let Some(cli) = self.cli.as_mut() {
+                    cli.cancel();
+                }
             }
             Command::SleepOffer { host, ask } => self.hosts.sleep_offer(host, ask),
             Command::Sleep {
@@ -372,17 +432,8 @@ impl App {
                     self.launcher
                         .message(tr("Could not save profiles"), e.to_string());
                 }
-                let base_wake = self
-                    .launcher
-                    .profiles
-                    .settings(
-                        &self.launcher.settings,
-                        self.launcher
-                            .network
-                            .kind(&self.launcher.profiles.home_wifi),
-                    )
-                    .wake_on_lan;
-                self.hosts.set_wake_on_lan(base_wake);
+                self.hosts
+                    .set_wake_on_lan(self.launcher.wake_enabled_for(None));
             }
             Command::NetworkTest {
                 host: id,
@@ -416,7 +467,8 @@ impl App {
                             .kind(&self.launcher.profiles.home_wifi),
                     ),
                 );
-                let (_, _, fps, bitrate) = stream::stream_mode(&settings, stream_display_of(self.window));
+                let (_, _, fps, bitrate) =
+                    stream::stream_mode(&settings, stream_display_of(self.window));
                 self.network_test = Some(network_test::Test::start(
                     id,
                     client,
@@ -512,6 +564,15 @@ impl App {
                     let export = matches!(command, Command::ExportShortcuts);
                     self.shortcut_file = Some((export, sdl::choose_json_file(self.window, export)));
                 }
+            }
+            Command::ShowFolder(dir) => {
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+                if let Err(e) = logfile::show_folder(&dir) {
+                    self.launcher.message(tr("Could not open the folder"), e);
+                }
+                // An iPhone or Apple TV has no file manager to open one in; the button is not there.
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                drop(dir);
             }
             Command::OpenLogs => {
                 if let Err(e) = logfile::open_folder() {
@@ -611,7 +672,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 display_name,
                 kind,
             } => {
-                if !cfg!(any(target_os = "ios", target_os = "tvos"))
+                if !cfg!(target_os = "tvos")
                     && self.color_lut_file.is_none()
                     && !display_id.trim().is_empty()
                 {
@@ -682,6 +743,16 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.latency_csv_file = Some(sdl::choose_csv_file(self.window));
                 }
             }
+            Command::RetryMcpBridge => {
+                self.retry_mcp_bridge();
+            }
+            Command::TestControllerRumble { pad_key } => {
+                let feel = self.launcher.settings.rumble_feel;
+                let ok = self.pads.test_rumble_pad(pad_key.as_deref(), feel);
+                if !ok && let Some(key) = pad_key {
+                    self.launcher.pad_rumble_support.insert(key, false);
+                }
+            }
             Command::OpenSource => {
                 if let Err(e) = sdl::open_url(ui::ABOUT_SOURCE) {
                     self.launcher.message(tr("No browser could open the page. Its address is below, to open on another device."), format!("{}\n\n{e}", ui::ABOUT_SOURCE));
@@ -730,6 +801,16 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     );
                 }
             }
+            Command::DvrClips(id) => {
+                if let Some(host) = self.hosts.get(id) {
+                    page_hosts::start_dvr_clips(
+                        &mut self.launcher.dvr_clips,
+                        self.hosts.identity(),
+                        host,
+                        self.waker.clone(),
+                    );
+                }
+            }
             Command::FolderDownload { host, name, size } => {
                 let window = self.window;
                 start_folder_pick(
@@ -765,18 +846,6 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     );
                 }
             }
-            Command::Neural { host, game, app } => {
-                if let Some(host) = self.hosts.get(host) {
-                    page_hosts::start_neural(
-                        &mut self.launcher.neural,
-                        self.hosts.identity(),
-                        host,
-                        game,
-                        app,
-                        self.waker.clone(),
-                    );
-                }
-            }
             Command::OpenFiles(id) => {
                 if let Some(host) = self.hosts.get(id) {
                     page_hosts::open_files(
@@ -793,9 +862,22 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     .files
                     .choose(|done| sdl::choose_files(window, done));
             }
+            Command::ShareFile(path) => {
+                let window = crate::ios_bridge::uikit_window(self.window);
+                if !crate::ios_bridge::share_file(window, &path) {
+                    eprintln!("nightjar: no share sheet for {}", path.display());
+                }
+            }
             Command::OpenWebUi(url) => {
                 if let Some((title, body)) = host_page::open_web_ui(&url, sdl::open_url) {
                     self.launcher.message(title, body);
+                }
+            }
+            // The value of `UIApplicationOpenSettingsURLString`: Nightjar's own page in Settings.
+            Command::OpenAppSettings => {
+                if let Err(e) = sdl::open_url("app-settings:") {
+                    eprintln!("nightjar: could not open the system's settings: {e}");
+                    self.launcher.toast(e);
                 }
             }
             // No browser to open a guide in (an Apple TV): Nightjar's own Help says the same.
@@ -824,8 +906,13 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
                 _ => self
                     .launcher
-                    .message(tr("No pairing link to paste"), tr(hosts::CLIPBOARD_NO_LINK)),
+                    .no_link_pasted(tr("No pairing link to paste"), tr(hosts::CLIPBOARD_NO_LINK)),
             },
+            Command::ScanQr => {
+                if !crate::ios_bridge::start_qr_scanner(tr("Cancel")) {
+                    self.launcher.no_code_scanned(tr(hosts::NO_CAMERA));
+                }
+            }
             Command::Unpair(host) => {
                 // The library and the certificate go when the PC has answered (see the event).
                 if let Err(e) = self.hosts.unpair(host) {
@@ -846,7 +933,9 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
             }
             Command::Refresh(host) => {
-                self.hosts.check_now(host);
+                if !refresh_pc(&mut self.hosts, &mut self.launcher, host) {
+                    return;
+                }
                 match self.launcher.screen {
                     Screen::Apps(id) if id == host => self.hosts.load_apps(host),
                     // Play needs the classic app list; a failed one is read again.
@@ -870,7 +959,8 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 self.hosts.request_art(host, app, &version, &self.store)
             }
             Command::RequestHeroArt { host, app, version } => {
-                self.hosts.request_hero_art(host, app, &version, &self.store)
+                self.hosts
+                    .request_hero_art(host, app, &version, &self.store)
             }
             Command::CloseGame(host) => self.hosts.session_action(host, ActionId::CloseGame),
             Command::LoadApps(host) => {
@@ -899,17 +989,8 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 if self.streaming.is_none() && wanted_launcher != self.launcher_window_mode {
                     self.apply_launcher_window_mode();
                 }
-                let base_wake = self
-                    .launcher
-                    .profiles
-                    .settings(
-                        &self.launcher.settings,
-                        self.launcher
-                            .network
-                            .kind(&self.launcher.profiles.home_wifi),
-                    )
-                    .wake_on_lan;
-                self.hosts.set_wake_on_lan(base_wake);
+                self.hosts
+                    .set_wake_on_lan(self.launcher.wake_enabled_for(None));
                 self.sync_wake_relay();
                 self.sync_tray();
             }
@@ -926,7 +1007,8 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             }
             Command::RetryLaunch => {
                 if let Some((host, app, resume, kind)) = self.failed_launch.take() {
-                    self.launch(host, app, resume, kind, LaunchFrom::Launcher);
+                    let host = self.hosts.canonical_id(host);
+                    self.launch(host, app, resume, kind, LaunchFrom::Retry);
                 }
             }
             Command::TestConnection => self.launcher.test_connection(self.waker.clone()),
@@ -940,7 +1022,10 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 if let Some(cli) = self.cli.as_mut() {
                     cli.cancel();
                 }
+                self.select_read.cancel();
                 self.network_launch = None;
+                self.network_query = None;
+                self.launcher.refocus();
                 self.hdr_wait = None;
                 self.dock_vrr_checked = false;
                 self.dock_vrr_note = None;
@@ -956,11 +1041,67 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.ending_probes.push(probe);
                 }
                 if self.attempts.cancel() {
+                    self.ui_feedback.resume_after_stream();
                     eprintln!(
                         "nightjar: the start was cancelled; the connecting screen ends and its worker finishes on its own"
                     );
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_with_running_library(library_live: bool, error: Option<&str>, running: bool) -> Hosts {
+        use nightjar_core::http::native_api::library::{Artwork, Game, Library};
+
+        let mut hosts = Hosts::without_discovery(
+            vec![config::HostRecord {
+                address: "192.0.2.10".into(),
+                manual: true,
+                ..Default::default()
+            }],
+            Arc::new(|| {}),
+        );
+        let host = &mut hosts.list[0];
+        host.native.library_live = library_live;
+        host.native.error = error.map(str::to_owned);
+        host.native.library = Some(Arc::new(Library {
+            revision: "r1".into(),
+            games: vec![Game {
+                install_id: "install-1".into(),
+                app_id: 1001,
+                title: "Test Game".into(),
+                game_id: Some("steam:1".into()),
+                store: None,
+                installed: Some(true),
+                running,
+                artwork: Artwork {
+                    cover: None,
+                    hero: None,
+                    version: String::new(),
+                },
+                last_played: None,
+                playtime_minutes: None,
+                collections: Vec::new(),
+            }],
+        }));
+        hosts
+    }
+
+    #[test]
+    fn library_running_for_quit_requires_live_error_free_library() {
+        assert!(!library_running_for_quit(None));
+        let stale = host_with_running_library(false, None, true);
+        assert!(!library_running_for_quit(stale.list.first()));
+        let errored = host_with_running_library(true, Some("offline"), true);
+        assert!(!library_running_for_quit(errored.list.first()));
+        let idle = host_with_running_library(true, None, false);
+        assert!(!library_running_for_quit(idle.list.first()));
+        let live = host_with_running_library(true, None, true);
+        assert!(library_running_for_quit(live.list.first()));
     }
 }

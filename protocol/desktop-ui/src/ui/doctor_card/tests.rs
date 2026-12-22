@@ -7,10 +7,13 @@ use egui::{Context, Key, Modifiers, Pos2, Rect};
 use nightjar_policy::doctor_v2::{
     Advice, HostStageName, KeyNumber, RecommendedUpscaler, Stage, UpscaleBlocker, UpscalerVerdict,
 };
-use rubylight_native_api::doctor::{EncoderFacts, HostStages, PipelineRates, StageTimes};
+use rubylight_native_api::doctor::{
+    EncoderFacts, HostProblem, HostStages, PipelineRates, StageTimes,
+};
 
-const CAUSES: [(RootCause, Stage); 9] = [
+const CAUSES: [(RootCause, Stage); 10] = [
     (RootCause::Gathering, Stage::None),
+    (RootCause::Frozen, Stage::None),
     (RootCause::Healthy, Stage::None),
     (RootCause::ReceiveBufferShort, Stage::Network),
     (RootCause::HostOverload, Stage::HostEncode),
@@ -75,6 +78,7 @@ fn keys() -> Vec<KeyNumber> {
             granted_kib: 208,
             asked_kib: 4096,
         },
+        KeyNumber::NoPicture { seconds: 12 },
     ]
 }
 
@@ -136,6 +140,37 @@ fn verdicts() -> Vec<UpscalerVerdict> {
     verdicts
 }
 
+const PROBLEMS: [HostProblem; 12] = [
+    HostProblem::PictureStopped,
+    HostProblem::DisplayLost,
+    HostProblem::WindowLost,
+    HostProblem::SoundStopped,
+    HostProblem::SoundUnavailable,
+    HostProblem::AppSoundMissing,
+    HostProblem::SoundNotConnected,
+    HostProblem::ControllerDriver,
+    HostProblem::InputNotReady,
+    HostProblem::InputBlocked,
+    HostProblem::InputNotAllowed,
+    HostProblem::GamesOnMonitor,
+];
+
+#[test]
+fn a_problem_whose_page_offers_reconnect_says_so_and_an_unknown_one_says_nothing() {
+    use nightjar_policy::stream_problems::reconnect_helps;
+    assert_eq!(copy::problem(HostProblem::Unknown), None);
+    with_lang(Lang::En, || {
+        for problem in PROBLEMS {
+            let text = copy::problem(problem).unwrap().to_lowercase();
+            assert_eq!(
+                text.contains("reconnect"),
+                reconnect_helps(&[problem]),
+                "{problem:?}: {text}"
+            );
+        }
+    });
+}
+
 /// Every text the card's words make, in the language in use.
 fn every_text() -> Vec<String> {
     let mut texts = Vec::new();
@@ -164,6 +199,11 @@ fn every_text() -> Vec<String> {
     }
     texts.extend([BITRATE, KEEP_AWAKE, RESIZE].iter().map(copy::remedy));
     texts.push(copy::host_lines(&host()).expect("the host sent numbers"));
+    texts.extend(PROBLEMS.iter().map(|&problem| {
+        copy::problem(problem)
+            .expect("a known problem has a text")
+            .to_owned()
+    }));
     texts
 }
 
@@ -204,6 +244,7 @@ fn host() -> DoctorSnapshot {
         }),
         active_trials: Vec::new(),
         eligible_remedies: Vec::new(),
+        problems: Vec::new(),
     }
 }
 
@@ -243,10 +284,7 @@ fn numbers_are_written_as_the_language_writes_them() {
             copy::remedy(&BITRATE),
             "Lower bitrate to 36 Mbps (this stream)"
         );
-        assert_eq!(
-            copy::remedy(&KEEP_AWAKE),
-            "Keep Wi-Fi awake (this stream)"
-        );
+        assert_eq!(copy::remedy(&KEEP_AWAKE), "Keep Wi-Fi awake (this stream)");
         assert_eq!(
             copy::remedy(&RESIZE),
             "Lower resolution to 2176×1224 (this stream)"
@@ -431,6 +469,16 @@ fn gathering_offers_no_remedy_but_keeps_an_undo() {
     assert!(shows(&texts, "Your stream is running smoothly") && shows(&texts, "Copy report"));
 }
 
+/// With the picture frozen there is nothing to play on for: the card names the freeze.
+#[test]
+fn a_frozen_picture_is_called_that() {
+    let d = nightjar_policy::doctor_v2::frozen(Some(12_000)).unwrap();
+    let ctx = context();
+    let (_, texts) = with_lang(Lang::En, || frame(&ctx, &view(&d, None), Vec::new()));
+    assert!(shows(&texts, "The picture stands still") && shows(&texts, "No new picture for 12 s"));
+    assert!(!shows(&texts, "Gathering a few seconds of video…"));
+}
+
 #[test]
 fn a_click_or_the_keyboard_picks_a_remedy() {
     let d = network();
@@ -523,7 +571,9 @@ fn platform_extra_advice_appears_in_card_and_report() {
     let ctx = context();
     let (_, texts) = with_lang(Lang::En, || frame(&ctx, &card, Vec::new()));
     assert!(
-        texts.iter().any(|(t, _)| t.contains("Steam Performance Overlay is off")),
+        texts
+            .iter()
+            .any(|(t, _)| t.contains("Steam Performance Overlay is off")),
         "extra advice bullet drawn: {texts:?}"
     );
     let rep = with_lang(Lang::En, || report(&card));
@@ -658,7 +708,12 @@ fn expanded_technical_drawer_renders_localized_measurements_without_english_fall
             card.technical = &technical;
             let (_, texts) = with_lang(lang, || frame(&ctx, &card, Vec::new()));
             let all: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
-            for english in ["Active samples:", "Largest observed values:", "Frame loss:", "Decode:"] {
+            for english in [
+                "Active samples:",
+                "Largest observed values:",
+                "Frame loss:",
+                "Decode:",
+            ] {
                 assert!(
                     !all.iter().any(|t| t.contains(english)),
                     "{lang:?}: unexpected English fallback {english:?} in {all:?}"

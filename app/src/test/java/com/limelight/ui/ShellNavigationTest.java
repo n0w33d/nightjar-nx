@@ -326,6 +326,10 @@ public class ShellNavigationTest {
             assertEquals(View.VISIBLE, bar.getVisibility());
 
             screen.onBackPressed();
+            assertNull("Back from the categories returns to Essentials", nextStarted(screen));
+            assertFalse(screen.isFinishing());
+            assertEquals(screen.getString(R.string.settings), screen.getTitle());
+            screen.onBackPressed();
             Intent root = nextStarted(screen);
             assertEquals(PcView.class.getName(), root.getComponent().getClassName());
             assertRootFlags(root);

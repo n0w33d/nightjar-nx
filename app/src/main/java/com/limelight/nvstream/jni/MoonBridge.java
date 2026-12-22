@@ -10,6 +10,7 @@ import com.limelight.nvstream.RateChangeResult;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.av.video.HostTimingReport;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
+import com.limelight.nvstream.http.HostCapabilities;
 
 import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
@@ -55,6 +56,7 @@ public class MoonBridge implements MoonBridgeConstants {
     static volatile boolean frameWarpWanted;
     static volatile boolean frameWarpRequested;
     static volatile boolean frameWarpHostTooOld;
+    static volatile boolean motionCoverRequested;
     static volatile boolean wifiKeepAwakeRequested;
 
     static {
@@ -414,8 +416,13 @@ public class MoonBridge implements MoonBridgeConstants {
     }
 
     public static void bridgeClTextInput(int kind, int inputType, int flags, int element) {
+        bridgeClTextInput(kind, inputType, flags, element, -1, -1, -1, -1);
+    }
+
+    public static void bridgeClTextInput(int kind, int inputType, int flags, int element,
+                                         int left, int top, int right, int bottom) {
         NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.textInput(kind, inputType, flags, element);
+        if (listener != null) listener.textInput(kind, inputType, flags, element, left, top, right, bottom);
     }
 
     public static void bridgeClClipboardSync(String text) {
@@ -541,10 +548,12 @@ public class MoonBridge implements MoonBridgeConstants {
             }
         }
         if (!RustBridge.initStream()) return -1;
+        if (motionCoverRequested) hostFeatures |= HostCapabilities.NATIVE_MOTION_COVER;
         return NightjarJni.startConnection(address, appVersion, rtspSessionUrl, serverCodecModeSupport,
                 width, height, fps, bitrate, packetSize, streamingRemotely, audioConfiguration,
                 supportedVideoFormats, clientRefreshRateX100, riAesKey, riAesIv, videoCapabilities,
-                colorSpace, colorRange, hostFeatures, inputOnly, enableMic, hapticsPcm,
+                colorSpace, colorRange,
+                hostFeatures, inputOnly, enableMic, hapticsPcm,
                 pyrowaveLinkMbps, pyrowavePaceMbps, clientWireless, networkGracePeriodMs, packed444Requested, packedModes,
                 remoteMonitor, unbatchedInput, networkPriority, roamingRequested, roamingMeteredRequested,
                 audioPassthroughRequested, hdrFormatRequested, videoFecRequested, pyrowaveEarlyRequested,
@@ -580,8 +589,9 @@ public class MoonBridge implements MoonBridgeConstants {
         return PortFlags.fromTerminationErrorCode(errorCode);
     }
 
-    public static String stringifyPortFlags(int portFlags, String separator) {
-        return PortFlags.stringify(portFlags, separator);
+    /** The ports as a PC with this HTTP port has them. */
+    public static String stringifyPortFlags(int portFlags, String separator, int httpPort) {
+        return PortFlags.stringify(portFlags, separator, httpPort);
     }
 
     // The RTT is in the top 32 bits, and the RTT variance is in the bottom 32 bits
@@ -763,6 +773,14 @@ public class MoonBridge implements MoonBridgeConstants {
     }
 
     /**
+     * Call before startConnection(): "Smooth over lost frames" for the next stream, on and offered by the PC. It is
+     * drawn as Frame Warp is, with it or alone, so everything below about Frame Warp's drawing holds for it too.
+     */
+    public static void requestMotionCover(boolean requested) {
+        motionCoverRequested = requested;
+    }
+
+    /**
      * Call before startConnection(): "Keep Wi-Fi awake" for the next stream (only true when the
      * user opted in and the route to the PC is Wi-Fi).
      */
@@ -775,12 +793,20 @@ public class MoonBridge implements MoonBridgeConstants {
         return wifiKeepAwakeRequested && NightjarJni.isAvailable() && NightjarJni.wifiKeepAwakeActive();
     }
 
+    /** Toggles uplink Wi-Fi keep-awake datagrams live for Stream Doctor apply/undo. */
+    public static void setWifiKeepAwakeUplink(boolean enabled) {
+        if (NightjarJni.isAvailable()) {
+            NightjarJni.setWifiKeepAwakeUplink(enabled);
+        }
+    }
+
     /**
      * Whether the running stream draws with Frame Warp: asked for, the host announced it, and no
      * renderer declined it. Known from the end of the RTSP handshake, so while the renderers start.
      */
     public static boolean isFrameWarpStream() {
-        return frameWarpRequested && NightjarJni.isAvailable() && NightjarJni.frameWarpOffered();
+        return (frameWarpRequested || motionCoverRequested) && NightjarJni.isAvailable() &&
+                NightjarJni.frameWarpOffered();
     }
 
     /** The address of the table the native renderers take (jni/frame_warp_api.h), 0 without Frame Warp. */
@@ -812,7 +838,7 @@ public class MoonBridge implements MoonBridgeConstants {
 
     /** The renderer cannot draw Frame Warp for this stream: the host stops its work for it. */
     public static void frameWarpDecline() {
-        if (frameWarpRequested && NightjarJni.isAvailable()) NightjarJni.frameWarpDecline();
+        if ((frameWarpRequested || motionCoverRequested) && NightjarJni.isAvailable()) NightjarJni.frameWarpDecline();
     }
 
     public static int frameWarpStatus(float[] out) {
@@ -965,6 +991,10 @@ public class MoonBridge implements MoonBridgeConstants {
         return NightjarJni.isAvailable()
                 ? NightjarJni.sendControllerBatteryEvent(controllerNumber, batteryState, batteryPercentage)
                 : LI_ERR_UNSUPPORTED;
+    }
+
+    public static void noteInputArrival(byte kind, int ageMs) {
+        if (NightjarJni.isAvailable()) NightjarJni.noteInputArrival(kind, ageMs);
     }
 
     public static void sendKeyboardInput(short keyMap, byte keyDirection, byte modifier, byte flags) {

@@ -251,12 +251,31 @@ fn bt2020_sdr_colorspaces_use_bt2020_10bit_transfer_never_pq() {
         );
         assert!(!hdr_pq_frame(true, &explicit), "trc={trc}");
     }
-    let unspecified = FrameInfo {
-        ten_bit: 1,
-        ..frame(0, 9, 1)
-    };
-    assert_eq!(colorspace_for(&unspecified, true).0, SDL_COLORSPACE_BT2020_LIMITED.0);
-    assert!(hdr_pq_frame(true, &unspecified));
+    for trc in [0, 2] {
+        // Both internal 0 and FFmpeg AVCOL_TRC_UNSPECIFIED (2) treat unspecified 10-bit BT.2020
+        // in an HDR session as PQ (HDR10 without VUI transfer), and keep SDR when hdr == false.
+        let unspecified = FrameInfo {
+            ten_bit: 1,
+            ..frame(trc, 9, 1)
+        };
+        assert_eq!(
+            colorspace_for(&unspecified, true).0,
+            SDL_COLORSPACE_BT2020_LIMITED.0,
+            "trc={trc}"
+        );
+        assert_eq!(
+            colorspace(&unspecified).0,
+            SDL_COLORSPACE_BT2020_LIMITED.0,
+            "trc={trc}"
+        );
+        assert!(hdr_pq_frame(true, &unspecified), "trc={trc}");
+        assert_eq!(
+            colorspace_for(&unspecified, false).0,
+            SDL_COLORSPACE_BT2020_SDR_LIMITED.0,
+            "trc={trc}"
+        );
+        assert!(!hdr_pq_frame(false, &unspecified), "trc={trc}");
+    }
 
     #[cfg(windows)]
     {
@@ -301,7 +320,10 @@ fn unspecified_ffmpeg_color_metadata_falls_back_to_negotiated_setup() {
     apply_setup_color_defaults(&mut unspecified, &setup_full_601);
     assert_eq!(unspecified.color_range, 2);
     assert_eq!(unspecified.color_space, 5);
-    assert_eq!(colorspace_for(&unspecified, false).0, SDL_COLORSPACE_BT601_FULL.0);
+    assert_eq!(
+        colorspace_for(&unspecified, false).0,
+        SDL_COLORSPACE_BT601_FULL.0
+    );
 
     // Explicit bitstream values win over negotiated setup.
     let setup_limited_2020 = make_setup(COLORSPACE_REC_2020, COLOR_RANGE_LIMITED);
@@ -389,6 +411,154 @@ fn the_texture_gets_the_display_white_and_the_peak_as_headroom() {
     assert_eq!(hdr_properties(true, 1.0, None).headroom, None);
     let empty = nightjar_core::control::HdrMetadata::default();
     assert_eq!(hdr_properties(true, 1.0, Some(empty)).headroom, None);
+    // On an output without HDR SDL needs one to tone map from.
+    assert_eq!(unnamed_headroom(false, 1.0, None), Some(12.5));
+    assert_eq!(unnamed_headroom(false, 2.5, Some(empty)), Some(5.0));
+    assert_eq!(unnamed_headroom(false, 1.0, Some(metadata)), None, "named");
+    assert_eq!(unnamed_headroom(true, 1.0, None), None, "HDR output");
+    assert_eq!(unnamed_headroom(false, f32::NAN, None), None);
+}
+
+/// VideoToolbox pictures get textures of their own, and without any peak they had no headroom:
+/// everything above SDR white was cut off on an output without HDR.
+#[test]
+fn a_videotoolbox_picture_without_a_peak_is_tone_mapped_on_an_output_without_hdr() {
+    let named = nightjar_core::control::HdrMetadata {
+        max_display_luminance: 4000,
+        ..Default::default()
+    };
+    let headroom = |output_hdr, metadata, dynamic| {
+        videotoolbox_headroom(true, output_hdr, 2.5, metadata, dynamic)
+    };
+    assert_eq!(headroom(false, None, None), Some(5.0), "1000 nits over 200");
+    assert_eq!(headroom(true, None, None), None, "HDR output shows it");
+    // The stream's peak comes first, then the picture's own.
+    assert_eq!(headroom(false, Some(named), Some(600.0)), Some(20.0));
+    assert_eq!(headroom(false, None, Some(600.0)), Some(3.0));
+    assert_eq!(headroom(true, None, Some(600.0)), Some(3.0));
+    assert_eq!(headroom(false, None, Some(f32::NAN)), Some(5.0));
+    assert_eq!(headroom(false, None, Some(0.0)), Some(5.0));
+    // An SDR picture has nothing above white.
+    assert_eq!(videotoolbox_headroom(false, false, 2.5, None, None), None);
+    assert_eq!(
+        videotoolbox_headroom(false, false, 2.5, None, Some(600.0)),
+        None
+    );
+}
+
+/// Packed 4:4:4 is drawn straight into the window only where nothing has to be tone mapped. A
+/// stream that named no peak counted as fitting everywhere, and was cut off at SDR white.
+#[test]
+fn packed_hdr_without_a_peak_is_not_drawn_straight_into_an_output_without_hdr() {
+    let peak = |nits| {
+        Some(nightjar_core::control::HdrMetadata {
+            max_content_light_level: nits,
+            ..Default::default()
+        })
+    };
+    assert!(!packed_peak_fits(false, 1.0, 1.0, None));
+    assert!(!packed_peak_fits(false, 1.0, 1.0, peak(0)));
+    assert!(packed_peak_fits(true, 4.0, 2.5, None), "HDR output");
+    // A named peak decides alone, on either output.
+    assert!(packed_peak_fits(true, 5.0, 2.5, peak(1000)));
+    assert!(!packed_peak_fits(true, 4.0, 2.5, peak(1000)));
+    assert!(packed_peak_fits(false, 1.0, 1.0, peak(80)));
+}
+
+/// HDR turned off in the desktop, or the window moved to an SDR monitor, in an HDR stream: its
+/// plane pictures are still drawn, with the peak SDL tone maps them down from. They were refused
+/// here once, and the stream ended although the notice says that it goes on in SDR.
+#[test]
+fn an_hdr10_plane_picture_is_drawn_on_an_output_without_hdr() {
+    // SAFETY: SDL calls on a surface and renderer made and used on this thread.
+    unsafe {
+        let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
+        assert!(!surface.is_null(), "{}", crate::sdl::error());
+        let renderer = SDL_CreateSoftwareRenderer(surface);
+        assert!(!renderer.is_null(), "{}", crate::sdl::error());
+        assert!(!crate::sdl::hdr_available(renderer));
+        let mut video = VideoTexture {
+            hdr_mode: Some(true),
+            hdr_stream: true,
+            hdr_frame: true,
+            hdr_metadata: Some(nightjar_core::control::HdrMetadata {
+                max_display_luminance: 1000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = frame(TRC_PQ, 9, 1);
+        let layout = media::PlanarLayout {
+            width: 1920,
+            height: 1080,
+            chroma444: false,
+            ten_bit: true,
+        };
+        let parameters = video.planar_target(renderer, &info, layout, 1.0, true);
+        assert!(parameters.is_some(), "{:?}", video.failure);
+        assert_eq!(
+            parameters.map(|parameters| parameters[6] & 2),
+            Some(2),
+            "read as PQ, not as SDR"
+        );
+        let headroom = SDL_GetFloatProperty(
+            SDL_GetTextureProperties(video.texture),
+            SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+            0.0,
+        );
+        assert_eq!(headroom, 12.5, "1000 nits over the 80-nit white of SDR");
+        video.destroy();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroySurface(surface);
+    }
+}
+
+/// A PC that sends no peak with its HDR10 stream, on an output without HDR: everything above SDR
+/// white was cut off instead of tone mapped.
+#[test]
+fn an_hdr10_picture_without_a_peak_is_tone_mapped_on_an_output_without_hdr() {
+    // SAFETY: SDL calls on a surface and renderer made and used on this thread.
+    unsafe {
+        let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
+        assert!(!surface.is_null(), "{}", crate::sdl::error());
+        let renderer = SDL_CreateSoftwareRenderer(surface);
+        assert!(!renderer.is_null(), "{}", crate::sdl::error());
+        let headroom = |video: &VideoTexture| {
+            SDL_GetFloatProperty(
+                SDL_GetTextureProperties(video.texture),
+                SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                0.0,
+            )
+        };
+        let mut video = VideoTexture {
+            hdr_mode: Some(true),
+            hdr_frame: true,
+            ..Default::default()
+        };
+        let ensure = |video: &mut VideoTexture| {
+            video.ensure(
+                renderer,
+                SDL_PIXELFORMAT_RGBA64_FLOAT,
+                64,
+                64,
+                SDL_COLORSPACE_SRGB_LINEAR,
+                1.0,
+            )
+        };
+        assert!(ensure(&mut video), "{:?}", video.failure);
+        assert_eq!(headroom(&video), 12.5, "1000 nits over the 80-nit white");
+        let made = video.texture;
+        assert!(ensure(&mut video));
+        assert_eq!(video.texture, made, "made once, not for every picture");
+        // An SDR picture has nothing above white.
+        video.destroy();
+        video.hdr_frame = false;
+        assert!(ensure(&mut video));
+        assert!(headroom(&video) <= 1.0, "{}", headroom(&video));
+        video.destroy();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroySurface(surface);
+    }
 }
 
 #[test]
@@ -663,7 +833,7 @@ fn planar_pictures_get_the_plane_shader_flags_of_their_colour_description() {
     assert!(
         planar_hlg(&hdr, true, 2.5, 4.0).is_none() && planar_hlg(&hlg, false, 1.0, 1.0).is_none()
     );
-    // So an HLG picture keeps the stream going when the output loses HDR; a PQ one ends it.
+    // An HLG picture follows an output that loses HDR; a PQ one is tone mapped there.
     let texture = VideoTexture {
         hlg_frame: true,
         hdr_mode: Some(true),
@@ -904,6 +1074,26 @@ fn vendored_sdl3_metal_patch_exposes_command_queue_property_and_is_wired_for_mac
     );
 }
 
+#[test]
+fn vendored_sdl3_wakeup_and_hdr_patches_are_wired_for_macos() {
+    let wakeup = include_str!("../../../../../vendor/sdl3-src/patches/event-wakeup-race.patch");
+    assert!(wakeup.contains("src/events/SDL_events.c"));
+    assert!(wakeup.contains("SDL_SetAtomicPointer(&_this->wakeup_window, wakeup_window);"));
+    assert!(wakeup.contains("SDL_PeepEvents(event, 1, SDL_GETEVENT"));
+    let hdr = include_str!("../../../../../vendor/sdl3-src/patches/display-hdr-state.patch");
+    assert!(hdr.contains("src/video/SDL_video.c"));
+    assert!(hdr.contains("SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN"));
+    let deps = include_str!("../../../../macos-deps.sh");
+    assert!(
+        deps.contains("event-wakeup-race.patch"),
+        "macos-deps.sh must apply the SDL3 event wakeup race patch"
+    );
+    assert!(
+        deps.contains("display-hdr-state.patch"),
+        "macos-deps.sh must apply the SDL3 display HDR state patch"
+    );
+}
+
 /// The report: an HDR stream showed "Cannot show d3d11 pictures". Needs a Direct3D 11 display.
 #[cfg(windows)]
 #[test]
@@ -1106,8 +1296,8 @@ fn a_new_texture_drops_the_crop() {
 
 #[test]
 fn an_uploaded_padded_picture_is_shown_without_its_padding() {
-    // A real decoded 128x128 picture through `upload` on a software renderer (no window), as a
-    // 120x120 stream's picture with its padding.
+    // A real decoded 256x256 picture through `upload` on a software renderer (no window), as a
+    // 248x248 stream's picture with its padding.
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(256, 256, SDL_PIXELFORMAT_RGBA32);
@@ -1122,35 +1312,27 @@ fn an_uploaded_padded_picture_is_shown_without_its_padding() {
             .frame()
             .map(|frame| (frame.info().width, frame.info().height))
             .unwrap();
-        assert_eq!(coded, (128, 128));
+        assert_eq!(coded, (256, 256));
         picture.visible = Some(nightjar_core::video::crop::visible_size(
             coded,
-            &[(120, 120)],
+            &[(248, 248)],
         ));
-        assert!(
-            video.upload(renderer, &picture),
-            "{:?}",
-            video.failure
-        );
-        assert_eq!(video.size(), (120, 120));
+        assert!(video.upload(renderer, &picture), "{:?}", video.failure);
+        assert_eq!(video.size(), (248, 248));
         let rect = video
             .source_rect(video.texture)
             .expect("SDL draws part of the texture");
-        assert_eq!((rect.x, rect.y, rect.w, rect.h), (0.0, 0.0, 119.5, 119.5));
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (0.0, 0.0, 247.5, 247.5));
         // A picture of the stream's size is drawn whole.
         picture.visible = Some(coded);
-        assert!(
-            video.upload(renderer, &picture),
-            "{:?}",
-            video.failure
-        );
+        assert!(video.upload(renderer, &picture), "{:?}", video.failure);
         assert_eq!(video.size(), coded);
         assert!(video.source_rect(video.texture).is_none());
         // A PyroWave or packed picture is never cropped by it.
         picture.setup.chroma_packing = 1;
-        picture.visible = Some((120, 120));
+        picture.visible = Some((248, 248));
         video.upload(renderer, &picture);
-        assert_ne!(video.size(), (120, 120));
+        assert_ne!(video.size(), (248, 248));
         video.destroy();
         SDL_DestroyRenderer(renderer);
         SDL_DestroySurface(surface);
@@ -1419,13 +1601,25 @@ fn a_duo_draws_a_picture_of_the_screens_size_pixel_for_pixel_and_fits_every_othe
         assert_eq!(on(picture, inner), Native, "{picture:?} open");
     }
     for picture in [(2560, 1600), (2560, 1440), (2670, 1808), inner] {
-        assert_eq!(on(picture, outer), Fit, "{picture:?} shrinks on the outer screen");
-        assert_eq!(on(picture, (inner.1, inner.0)), Fit, "{picture:?} shrinks on the upright screen");
+        assert_eq!(
+            on(picture, outer),
+            Fit,
+            "{picture:?} shrinks on the outer screen"
+        );
+        assert_eq!(
+            on(picture, (inner.1, inner.0)),
+            Fit,
+            "{picture:?} shrinks on the upright screen"
+        );
     }
     for area in [inner, outer] {
         assert_eq!(on((1920, 1080), area), Fit, "1080p still grows");
     }
-    assert_eq!(super::super::geometry::duo_scaling(inner, inner, Fill), Fill, "only Fit");
+    assert_eq!(
+        super::super::geometry::duo_scaling(inner, inner, Fill),
+        Fill,
+        "only Fit"
+    );
     // 16:10 fills the open screen's width.
     assert_eq!(on((2560, 1600), inner), Fit);
     let r = viewport((2560, 1600), inner, on((2560, 1600), inner), false);

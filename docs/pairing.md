@@ -2,7 +2,7 @@
 
 [Nightjar docs](index.md) › [Get started](index.md#get-started)
 
-Each Nightjar installation pairs with a PC's host once. Pairing exchanges certificates; afterwards the host recognizes the installation by its client certificate, and Nightjar recognizes the PC by the host's certificate. The steps are the same on Android and on Nightjar for Windows and Linux unless a step names one of them.
+Pair Nightjar once on each device. If you're at the PC, start with the [four-digit PIN](#pin-flow). If you're setting up a TV across the room, [approve it from a paired device](#approve-from-a-paired-device). Pairing exchanges certificates so both devices recognize each other the next time they connect.
 
 | Method | Host support | Who enters what |
 | --- | --- | --- |
@@ -17,17 +17,22 @@ Keep the host running and the PC awake on the same network. Select the PC Nightj
 
 Nightjar keeps a PC's pairing when the PC comes back at a new address after a reboot, an update or a wake, and when another program or device answers at the PC's old address: the PC shows as unavailable with the reason instead of asking to pair again.
 
+If you run two streaming hosts on one PC, start both before adding them. Give each its own HTTP and HTTPS ports. In **Add PC**, enter the PC's address with each host's HTTP port in turn. Nightjar can list both services even when they report the same PC ID. Pair each entry separately. If two ports lead to the same HTTPS service, Nightjar treats them as routes to one host.
+
+If you move a host, keep its existing pairing and let Nightjar find it again. When two hosts share an ID and a certificate, changing both the address and port at once can make them impossible to tell apart. Try their previous ports first. Older Nightjar builds cannot distinguish these entries in a shared PC list.
+
 Discovery does not cross guest networks, VLANs or VPNs. Add the PC by its address there; manual entry works over any route that reaches the PC through its firewall.
 
 ## PIN flow
 
-1. Select the unpaired PC in Nightjar.
-2. Keep the pairing panel open: it shows the PIN in large digits, says where to type it and waits for the PC. A failed pairing says why on the same panel (on the desktop with **Try again**).
-3. Enter the PIN in the host's web UI or settings on the PC.
-4. Wait for Nightjar to report success, then open the PC's library.
-5. If the host grants permissions per device, enable this device and set its permissions there.
+1. In Nightjar, select your PC and choose **Pair**. Leave the four digits on screen.
+2. On the PC, open the streaming app. In Rubylight, sign in to the console and choose **Review in Devices** on the pairing request. You can also open **Devices → Pair a device → Use PIN**. Other hosts may put pairing in their settings. Nightjar shows the Devices instructions when the PC advertises that it supports them.
+3. Check that the request is from your device. Enter the PIN you see in Nightjar and choose **Approve** (**Pair device** on older hosts). If several devices are waiting, select the right request first.
+4. Wait for Nightjar to confirm the pairing, then open the PC's library. If a game is already running, use **Resume** to return to it.
 
-Cancel a pairing attempt before starting another. If the host rejects a PIN, finish or cancel any pending request in the host's web UI and try again with a new PIN. A host that refuses pairing while a game is streaming must end that session first.
+**Still waiting for confirmation?** Leave Nightjar open and use **Check again** on the PC. If Nightjar reports a rejected or expired PIN, cancel the pending attempt and start again on that device. Use only the new digits. If the PC refuses pairing during a stream, wait until that stream ends.
+
+Rubylight lists approved devices in **Devices**. Review the permissions there if a game or an action is missing. **Workstations → Device access** controls Work access separately. Saving that permission alone does not start a workstation or make an unsupported PC ready.
 
 ## Approve from a paired device
 
@@ -43,14 +48,19 @@ This needs **Approve new devices** on the approving device, or Host control. The
 
 ## Host-generated one-time PIN
 
-Create a one-time PIN and passphrase in the host's web UI. In Nightjar, open the PC's options (on Android, long-press the PC) and choose **Pair with one-time PIN**. Enter the four-digit PIN and the passphrase, which has at least four characters. The PIN expires after three minutes; generate a new one after that.
+1. Open **Devices → Other ways to pair** in Rubylight, or the one-time PIN settings in your host.
+2. Choose a passphrase of at least four characters and select **Create PIN**.
+3. In Nightjar, open the PC's options (long-press the PC on Android) and choose **Pair with one-time PIN**. Enter the four digits and the same passphrase.
+
+The PIN expires in three minutes. Create a fresh PIN if you change the passphrase, device name or permissions. A previously issued PIN may still work until it expires.
 
 ## Pair with a QR code
 
-A host with QR pairing (Rubylight 3.0) shows a QR code on its **Devices** page for each of the PC's network addresses. The code carries a one-time PIN that works once and expires after three minutes.
+A host with QR pairing (Rubylight 3.0) shows a QR code under **Devices → Pair a device** for each of the PC's network addresses. The code carries a one-time PIN that works once and expires after three minutes.
 
 - **Android:** choose **Add PC**, then **Scan QR code**, and point the camera at the code; the viewfinder's corners light up when they read a pairing code. Nightjar asks for camera access only at this point; without it, enter the address instead. Devices without a camera do not show the button.
-- **Windows and Linux:** choose **Copy pairing link** under the code on the PC, then **Paste link** in Nightjar's **Add PC** dialog, or paste the link into its address field.
+- **iPhone and iPad:** choose **Add PC**, then **Scan QR code**, and point the camera at the code. The first time, iOS asks for camera access.
+- **Windows, Mac and Linux:** choose **Copy pairing link** under the code on the PC, then **Paste link** in Nightjar's **Add PC** dialog, or paste the link into its address field.
 - **Any device with Nightjar:** choose **Open in Nightjar** under the code, or scan the code with another QR reader and open the link. See [Open a pairing link](#open-a-pairing-link).
 
 Scanned in Nightjar or pasted there, Nightjar adds the PC at the code's address and pairs immediately. It refuses to pair if the PC presents a certificate other than the one named in the code, so a code only pairs with the PC that showed it. A code is consumed by a failed attempt as well as a successful one; scanning a used or expired code again reports that and asks for a new code.
@@ -61,7 +71,7 @@ Android, and the Windows installer and the Linux packages (including the Flatpak
 
 Any web page can open a link, so a link opened from outside Nightjar never pairs on its own. Nightjar first asks, naming the PC and its address, with **Pair** and **Cancel**; focus starts on **Cancel**, and a controller reaches both. **Pair** stays off for a second after the question appears or changes, so a click meant for something else cannot land on it. Nothing is added or paired before **Pair**, and the certificate check above still applies. A name in a link is the link's claim, so check the address. A link that is not valid, including one of another version or a very long one, is refused like a pasted one.
 
-A link cannot move a PC Nightjar knows. If a PC paired here has a certificate other than the one the link names, a link to its address is refused, and so is an address that answers with its identity. A PC's own link still finds it at a new address.
+A link cannot replace a saved pairing with a different certificate. A PC's own link can still find it at a new address. A separate service running alongside it on the same PC gets its own entry and pairing.
 
 On Android, the question opens in its own window, and it leaves no entry in Recents. A link that arrives during a stream or a pairing waits for it to end, and only the newest link waits.
 

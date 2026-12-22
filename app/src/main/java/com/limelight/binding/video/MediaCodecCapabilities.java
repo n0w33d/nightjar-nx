@@ -461,16 +461,67 @@ final class MediaCodecCapabilities {
         return false;
     }
 
+    private static volatile Boolean cachedHasMediaTekDecoder;
+
+    /** Whether this device exposes a MediaTek hardware video decoder ({@code c2.mtk.*} or {@code omx.mtk.*}). */
+    static boolean hasMediaTekDecoder() {
+        Boolean cached = cachedHasMediaTekDecoder;
+        if (cached != null) return cached;
+        boolean found = false;
+        for (MediaCodecInfo codec : MediaCodecDiscovery.getMediaCodecList()) {
+            if (!codec.isEncoder() && isMediaTekDecoder(codec.getName()) && supportsVideoMime(codec)) {
+                found = true;
+                break;
+            }
+        }
+        cachedHasMediaTekDecoder = found;
+        return found;
+    }
+
+    static void forgetHasMediaTekDecoderCache() {
+        cachedHasMediaTekDecoder = null;
+    }
+
+    /** Whether this device has an AV1 hardware decoder; streams use one from Android 10 (isDecoderWhitelistedForAv1). */
+    static boolean hasAv1Decoder() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        for (MediaCodecInfo codec : MediaCodecDiscovery.getMediaCodecList()) {
+            if (codec.isEncoder() || codec.isSoftwareOnly() || !codec.isHardwareAccelerated()) continue;
+            String[] types = codec.getSupportedTypes();
+            if (types == null) continue;
+            for (String type : types) {
+                if ("video/av01".equalsIgnoreCase(type)) return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean supportsVideoMime(MediaCodecInfo codec) {
+        String[] types = codec.getSupportedTypes();
+        if (types == null) return false;
+        for (String type : types) {
+            if (type != null && type.regionMatches(true, 0, "video/", 0, 6)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isMediaTekDecoder(String decoderName) {
+        if (decoderName == null) return false;
+        for (String prefix : mediaTekDecoderPrefixes) {
+            if (decoderName.regionMatches(true, 0, prefix, 0, prefix.length())) return true;
+        }
+        return false;
+    }
+
     /**
      * Whether this decoder is one of those of erratum 23. Other models return false without looking
      * at the name. Needs no {@link MediaCodecHelper#initialize}: preferences ask before the first stream.
      */
     static boolean corruptsInLowLatency(String decoderName) {
         if (!MediaCodecHelper.LOW_LATENCY_CORRUPTION_MODEL.equals(Build.MODEL)) return false;
-        for (String prefix : mediaTekDecoderPrefixes) {
-            if (decoderName.regionMatches(true, 0, prefix, 0, prefix.length())) return true;
-        }
-        return false;
+        return isMediaTekDecoder(decoderName);
     }
 
     /**
@@ -550,6 +601,25 @@ final class MediaCodecCapabilities {
             }
             GET = method;
             ERROR = error;
+        }
+    }
+
+    /**
+     * Reads a trimmed lowercase {@code debug.nightjar.<name>} property for A/B runs, or {@code ""}
+     * when unset or unreadable.
+     */
+    static String debugProperty(String name) {
+        String property = "debug.nightjar." + name;
+        Method get = SystemPropertiesHolder.GET;
+        if (get == null) {
+            return "";
+        }
+        try {
+            Object raw = get.invoke(null, property, "");
+            return raw == null ? "" : raw.toString().trim().toLowerCase(java.util.Locale.ROOT);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            LimeLog.warning("Cannot read " + property + ": " + e);
+            return "";
         }
     }
 

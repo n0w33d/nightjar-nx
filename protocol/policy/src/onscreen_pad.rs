@@ -193,7 +193,8 @@ impl PadLayout {
             entry.cy = cy;
             *entry = entry.snapped(snap);
             let placed = *entry;
-            if mirror && let Some(other) = id.mirror()
+            if mirror
+                && let Some(other) = id.mirror()
                 && let Some(other_entry) = self.controls.get_mut(&other)
             {
                 other_entry.cx = 1.0 - placed.cx;
@@ -209,7 +210,8 @@ impl PadLayout {
         if let Some(entry) = self.controls.get_mut(&id) {
             entry.scale = clamped;
         }
-        if mirror && let Some(other) = id.mirror()
+        if mirror
+            && let Some(other) = id.mirror()
             && let Some(other_entry) = self.controls.get_mut(&other)
         {
             other_entry.scale = clamped;
@@ -241,7 +243,9 @@ impl PadBounds {
         let cx = self.x + placement.cx * self.w;
         let cy = self.y + placement.cy * self.h;
         let base = self.short_side() * id.base_size_ratio() * placement.scale * global_scale;
-        let clamped = base.clamp(44.0, self.short_side() * 0.45);
+        // Below 98 points the 44 point minimum no longer fits, and `clamp` panics when its lower
+        // bound is above the upper one: the pane's size wins.
+        let clamped = base.max(44.0).min(self.short_side() * 0.45);
         if id.is_pill() {
             (cx, cy, clamped * 1.45, (clamped * 0.72).max(40.0))
         } else {
@@ -543,11 +547,7 @@ fn face_mask(dx: f32, dy: f32, deadzone: f32, swap_face: bool) -> u32 {
         return 0;
     }
     let raw = if dx.abs() >= dy.abs() {
-        if dx > 0.0 {
-            btn::B
-        } else {
-            btn::X
-        }
+        if dx > 0.0 { btn::B } else { btn::X }
     } else if dy > 0.0 {
         btn::A
     } else {
@@ -576,13 +576,29 @@ mod tests {
         h: 390.0,
     };
 
+    /// The lower pane of a half-open phone at a large interface size, and a window not laid out yet.
+    #[test]
+    fn controls_have_a_size_in_a_pane_too_small_for_the_minimum() {
+        let layout = PadLayout::default_landscape();
+        for (w, h) in [(300.0, 93.0), (97.0, 400.0), (1.0, 1.0), (0.0, 0.0)] {
+            let bounds = PadBounds { w, h, ..BOUNDS };
+            for (id, placement) in &layout.controls {
+                let (_, _, width, _) = bounds.control_rect(*id, *placement, 1.0);
+                assert!(width > 0.0 && width <= bounds.short_side() * 0.45 * 1.45 + 0.01);
+            }
+        }
+    }
+
     #[test]
     fn simultaneous_multitouch_stick_face_and_trigger() {
         let layout = PadLayout::default_landscape();
         let mut rt = OnScreenPadRuntime::new();
 
-        let (ls_x, ls_y, ls_w, _) =
-            BOUNDS.control_rect(ControlId::LeftStick, layout.controls[&ControlId::LeftStick], 1.0);
+        let (ls_x, ls_y, ls_w, _) = BOUNDS.control_rect(
+            ControlId::LeftStick,
+            layout.controls[&ControlId::LeftStick],
+            1.0,
+        );
         let (fc_x, fc_y, fc_w, _) = BOUNDS.control_rect(
             ControlId::FaceCluster,
             layout.controls[&ControlId::FaceCluster],
@@ -593,7 +609,18 @@ mod tests {
 
         // Finger 1 lands on LeftStick and pushes full right.
         assert_eq!(
-            rt.touch_down(1, ls_x, ls_y, BOUNDS, &layout, 1.0, false, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                1,
+                ls_x,
+                ls_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                false,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (true, true)
         );
         assert!(rt.touch_move(
@@ -624,7 +651,18 @@ mod tests {
         );
         // Finger 3 pulls RT trigger.
         assert_eq!(
-            rt.touch_down(3, rt_x, rt_y, BOUNDS, &layout, 1.0, false, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                3,
+                rt_x,
+                rt_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                false,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (true, true)
         );
 
@@ -664,16 +702,41 @@ mod tests {
 
         let layout = PadLayout::default_landscape();
         let mut rt = OnScreenPadRuntime::new();
-        let (ls_x, ls_y, _, _) =
-            BOUNDS.control_rect(ControlId::LeftStick, layout.controls[&ControlId::LeftStick], 1.0);
+        let (ls_x, ls_y, _, _) = BOUNDS.control_rect(
+            ControlId::LeftStick,
+            layout.controls[&ControlId::LeftStick],
+            1.0,
+        );
         let (l3_x, l3_y, _, _) =
             BOUNDS.control_rect(ControlId::L3, layout.controls[&ControlId::L3], 1.0);
         assert_eq!(
-            rt.touch_down(1, ls_x, ls_y, BOUNDS, &layout, 1.0, true, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                1,
+                ls_x,
+                ls_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                true,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (false, false)
         );
         assert_eq!(
-            rt.touch_down(2, l3_x, l3_y, BOUNDS, &layout, 1.0, true, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                2,
+                l3_x,
+                l3_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                true,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (true, true)
         );
         assert_eq!(rt.state.buttons & btn::LS_CLK, btn::LS_CLK);
