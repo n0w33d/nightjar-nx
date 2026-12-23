@@ -87,19 +87,14 @@ jobs:
         subprocess.run(["git","submodule","update","--init","--recursive","extern/moonlight-common-c"], cwd=f"{wk}/ts", check=True)
         shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc"); shutil.rmtree(f"{wk}/ts")
 
-        # Patch Plutonium source so PadState ALWAYS binds Handheld + Docked/Wireless controllers on HOS 22+!
+        # Keep ONLY the verified clean Plutonium HOS 22+ fixes from Run #53!
         for p in walk_s(f"{wk}/pu"):
           if p.endswith((".cpp",".hpp")):
             t = open(p,encoding="utf-8",errors="ignore").read()
             nt = t.replace("PlServiceType_System","PlServiceType_User")
             nt = re.sub(r"if\s*\(\s*\(\s*IMG_Init\([^)]+\)\s*&[^)]+\)\s*!=\s*[^)]+\)","IMG_Init(IMG_INIT_PNG|IMG_INIT_JPG);if(false)",nt)
             nt = re.sub(r"if\s*\(\s*IMG_Init\(([^)]+)\)\s*!=\s*\1\s*\)","IMG_Init(IMG_INIT_PNG|IMG_INIT_JPG);if(false)",nt)
-            nt = re.sub(r"padConfigureInput\s*\([^)]+\)","padConfigureInput(8, HidNpadStyleSet_NpadStandard)",nt)
-            nt = re.sub(r"padInitializeArray\s*\(\s*(&?[\w.>-]+)\s*,[^)]+\)",r"padInitializeAny(\1)",nt)
-            nt = re.sub(r"padInitialize\s*\(\s*(&?[\w.>-]+)\s*,[^)]+\)",r"padInitializeAny(\1)",nt)
-            if nt != t:
-              open(p,"w",encoding="utf-8").write(nt)
-              print("Patched Plutonium:", p)
+            if nt != t: open(p,"w",encoding="utf-8").write(nt)
 
         hx = f"#{org_r:02x}{org_g:02x}{org_b:02x}ff"
         for fn, nm, bg, cd, fc, ac in (
@@ -117,11 +112,11 @@ jobs:
         if "AddInputNpadStyleTag(" in rh:
           for st in ("HidNpadStyleTag_NpadFullKey","HidNpadStyleTag_NpadHandheld","HidNpadStyleTag_NpadJoyDual","HidNpadStyleTag_NpadJoyLeft","HidNpadStyleTag_NpadJoyRight"):
             ro.append(f"ropts.AddInputNpadStyleTag({st});")
-        if "AddInputNpadIdType(" in rh:
+        if "AddDefaultAllInputNpadIdTypes(" in rh:
+          ro.append("ropts.AddDefaultAllInputNpadIdTypes();")
+        elif "AddInputNpadIdType(" in rh:
           for idt in ("HidNpadIdType_Handheld","HidNpadIdType_No1","HidNpadIdType_No2","HidNpadIdType_No3","HidNpadIdType_No4"):
             ro.append(f"ropts.AddInputNpadIdType({idt});")
-        elif "AddDefaultAllInputNpadIdTypes(" in rh:
-          ro.append("ropts.AddDefaultAllInputNpadIdTypes();")
         mc = "ly->menu->SetItemsColor(njClr(g_t.cd));" if "SetItemsColor(" in mh else ""
         open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MC {mc}\n#define NJ_RO {" ".join(ro)}\n')
 
@@ -162,10 +157,10 @@ jobs:
           void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}
           void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}
         } static g_c;
-        static bool g_mrk=false; static HidVibrationDeviceHandle g_vib;
+        static bool g_mrk=false; static HidVibrationDeviceHandle g_vib; static PadState g_upad;
         static std::atomic<bool> g_st{false};static std::atomic<float> g_ms{1.6f};static std::atomic<u32> g_idr{0};static std::mutex g_mx;
         static std::vector<uint8_t> g_yp,g_uv;static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280;static bool g_vd=false;
-        static std::string g_msg="Ready — D-Pad/Stick + [A] Select, [L/R] or Touch Tabs to Switch Views";
+        static std::string g_msg="Ready — D-Pad/Stick + [A] Select, [L/R] or Tap Tabs to Switch Views";
         static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};static std::vector<std::string> g_ths;
         static AVCodecContext* s_vc=0;static AVBufferRef* s_hw=0;static AVFrame *s_f1=0,*s_f2=0;static AVPacket* s_pk=0;static OpusDecoder* s_op=0;static SDL_AudioDeviceID s_ad=0;
         static int vs(int vf,int w,int h,int,void*,int){g_vw=w;g_vh=h;bool hv=(vf&256)!=0;const AVCodec* d=avcodec_find_decoder_by_name(hv?"hevc_nvtegra":"h264_nvtegra");if(!d)d=avcodec_find_decoder_by_name(hv?"hevc_nvdec":"h264_nvdec");if(!d)d=avcodec_find_decoder(hv?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264);if(!d)return -1;s_vc=avcodec_alloc_context3(d);s_vc->width=w;s_vc->height=h;s_vc->flags|=AV_CODEC_FLAG_LOW_DELAY;AVHWDeviceType ht=av_hwdevice_find_type_by_name("nvtegra");if(ht!=AV_HWDEVICE_TYPE_NONE&&!av_hwdevice_ctx_create(&s_hw,ht,0,0,0))s_vc->hw_device_ctx=av_buffer_ref(s_hw);if(avcodec_open2(s_vc,d,0)<0)return -2;s_f1=av_frame_alloc();s_f2=av_frame_alloc();s_pk=av_packet_alloc();return 0;}
@@ -198,11 +193,10 @@ jobs:
           CONNECTION_LISTENER_CALLBACKS l;LiInitializeConnectionCallbacks(&l);l.connectionTerminated=ct;l.rumble=cb_rmb;
           if(LiStartConnection(&si,&sc,&l,&v,&a,0,0,0,0)!=0){g_msg="Handshake failed — verify PC host is paired & awake";return;}
           g_st.store(true);SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,g_c.flt?"linear":"nearest");SDL_Renderer* sr=render::GetMainRenderer();SDL_Texture* vt=0;int tw=0,th=0,lx=-1,ly=-1;
-          PadState spad;padInitializeAny(&spad);HidSixAxisSensorHandle gh,gp;
-          hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);hidGetSixAxisSensorHandles(&gp,1,HidNpadIdType_No1,HidNpadStyleTag_NpadFullKey);
+          HidSixAxisSensorHandle gh,gp;hidGetSixAxisSensorHandles(&gh,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);hidGetSixAxisSensorHandles(&gp,1,HidNpadIdType_No1,HidNpadStyleTag_NpadFullKey);
           hidStartSixAxisSensor(gh);hidStartSixAxisSensor(gp);
           while(appletMainLoop()&&g_st.load()){
-            padUpdate(&spad);u64 kh=padGetButtons(&spad);HidAnalogStickState ls=padGetStickPos(&spad,0),rs=padGetStickPos(&spad,1);
+            padUpdate(&g_upad);u64 kh=padGetButtons(&g_upad);HidAnalogStickState ls=padGetStickPos(&g_upad,0),rs=padGetStickPos(&g_upad,1);
             if((kh&HidNpadButton_Minus)&&(kh&HidNpadButton_Plus)){LiStopConnection();g_st.store(false);break;}
             short b=0;if(kh&(g_c.swp?HidNpadButton_B:HidNpadButton_A))b|=A_FLAG;if(kh&(g_c.swp?HidNpadButton_A:HidNpadButton_B))b|=B_FLAG;if(kh&(g_c.swp?HidNpadButton_Y:HidNpadButton_X))b|=X_FLAG;if(kh&(g_c.swp?HidNpadButton_X:HidNpadButton_Y))b|=Y_FLAG;
             if(kh&HidNpadButton_Up)b|=UP_FLAG;if(kh&HidNpadButton_Down)b|=DOWN_FLAG;if(kh&HidNpadButton_Left)b|=LEFT_FLAG;if(kh&HidNpadButton_Right)b|=RIGHT_FLAG;if(kh&HidNpadButton_L)b|=LB_FLAG;if(kh&HidNpadButton_R)b|=RB_FLAG;if(kh&HidNpadButton_Plus)b|=PLAY_FLAG;if(kh&HidNpadButton_Minus)b|=BACK_FLAG;if(kh&HidNpadButton_StickL)b|=LS_CLK_FLAG;if(kh&HidNpadButton_StickR)b|=RS_CLK_FLAG;
@@ -227,108 +221,50 @@ jobs:
             const char* tn[]={"Home","PCs & Wake","Presets & Settings","Stream Doctor","About"};
             for(int i=0;i<5;i++){int px=40+i*372;auto pl=Rectangle::New(px,130,356,56,njClr(i==0?g_t.fc:g_t.cd),12);auto lb=TextBlock::New(px+24,143,*(tn+i));lb->SetColor(njClr(i==0?g_t.ac:g_t.tx));pills.push_back(pl);lbls.push_back(lb);this->Add(pl);this->Add(lb);}
             indB=Rectangle::New(52,182,332,4,njClr(g_t.ac));menu=Menu::New(40,202,1840,njClr(g_t.cd),njClr(g_t.fc),92,8);
-            sts=TextBlock::New(68,1006,g_msg);sts->SetColor(njClr(g_t.tx));hnt=TextBlock::New(1120,1006,"[L/R] Views  [A] Select  [X] Refresh  [Y] Update  [+] Quit");hnt->SetColor(njClr(g_t.ac));
+            sts=TextBlock::New(68,1006,g_msg);sts->SetColor(njClr(g_t.tx));hnt=TextBlock::New(1120,1006,"[L/R] Views  [A] Select  [B] Back  [X] Refresh  [Y] Update  [+] Quit");hnt->SetColor(njClr(g_t.ac));
             this->Add(indB);this->Add(ttl);this->Add(sub);this->Add(hud);this->Add(menu);this->Add(sts);this->Add(hnt);
           }
           PU_SMART_CTOR(NjLayout)
         };
         class NjApp:public Application{
         public:
-          NjLayout::Ref ly;int tab=0;bool tprev=false;using Application::Application;PU_SMART_CTOR(NjApp)
+          NjLayout::Ref ly;int tab=0,subm=0;bool pu_in=false,was_t=false;std::vector<std::function<void()>> acts;
+          using Application::Application;PU_SMART_CTOR(NjApp)
           void applyT(){ly->SetBackgroundColor(njClr(g_t.bg));ly->topB->SetColor(njClr(g_t.cd));ly->botB->SetColor(njClr(g_t.cd));ly->indB->SetColor(njClr(g_t.ac));ly->ttl->SetColor(njClr(g_t.ac));ly->sub->SetColor(njClr(g_t.tx));ly->hud->SetColor(njClr(g_t.ac));ly->sts->SetColor(njClr(g_t.tx));ly->hnt->SetColor(njClr(g_t.ac));NJ_MC ly->menu->SetItemsFocusColor(njClr(g_t.fc));}
-          void item(const std::string& l,std::function<void()> f){auto i=MenuItem::New(l);i->SetColor(njClr(g_t.tx));i->AddOnKey(f,HidNpadButton_A);ly->menu->AddItem(i);}
+          void item(const std::string& l,std::function<void()> f){auto i=MenuItem::New(l);i->SetColor(njClr(g_t.tx));i->AddOnKey(f);ly->menu->AddItem(i);acts.push_back(f);}
           void build(){
-            ly->menu->ClearItems();
+            ly->menu->ClearItems();acts.clear();
             for(int i=0;i<5;i++){ly->pills.at((size_t)i)->SetColor(njClr(i==tab?g_t.fc:g_t.cd));ly->lbls.at((size_t)i)->SetColor(njClr(i==tab?g_t.ac:g_t.tx));}
             ly->indB->SetX(52+tab*372);ly->sub->SetText(std::string("v" NJ_VER " • ")+(g_mrk?"Mariko T210B01":"Erista T210")+" • "+g_t.nm);
             const char* pl[]={"Enthusiast (Ultra-Low Latency)","Smoothest (60Hz Paced)","Balanced (Wi-Fi Safe)","Sharp Detail (1080p + Filter)","Handheld Battery Saver"};
-            if(tab==0){item(std::string("Refresh Host Apps (")+g_c.host+")",[this](){apps();build();});for(auto& a:g_ap){auto id=a.second;item("▶  "+a.first,[this,id](){stream(id);build();});}}
+            if(subm==1){
+              for(int p=0;p<5;p++)item(std::string(g_c.pr==p?"●  ":"○  ")+*(pl+p),[this,p](){g_c.setP(p,g_mrk);subm=0;build();});
+              item("← Back",[this](){subm=0;build();});
+            }else if(subm==2){
+              const int bm[]={10,20,25,35,50,65};
+              for(int k=0;k<6;k++){int v=*(bm+k);item((g_c.br==v?"●  ":"○  ")+std::to_string(v)+" Mbps",[this,v](){g_c.br=v;g_c.sv();subm=0;build();});}
+              item("← Back",[this](){subm=0;build();});
+            }else if(subm==3){
+              for(size_t k=0;k<g_ths.size();k++){auto p=g_ths.at(k);item("Theme:  "+p,[this,p](){snprintf(g_c.tp,128,"%s",p.c_str());g_t.ld(g_c.tp);g_c.sv();subm=0;applyT();build();});}
+              item("← Back",[this](){subm=0;build();});
+            }else if(tab==0){item(std::string("Refresh Host Apps (")+g_c.host+")",[this](){apps();build();});for(auto& a:g_ap){auto id=a.second;item("▶  "+a.first,[this,id](){stream(id);build();});}}
             else if(tab==1){
               item(std::string("PC Host / Tailscale IP:  ")+g_c.host,[this](){SwkbdConfig k;if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.host);swkbdShow(&k,g_c.host,64);swkbdClose(&k);g_c.sv();apps();build();}});
-              item(std::string("Wake-on-LAN MAC:  ")+(*g_c.mac?g_c.mac:"Set MAC"),[this](){int c=this->CreateShowDialog("Wake PC","Wake host or edit MAC:",{"Send Wake-on-LAN","Edit MAC","Cancel"},true);if(c==0)wol();else if(c==1){SwkbdConfig k;if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.mac);swkbdShow(&k,g_c.mac,32);swkbdClose(&k);g_c.sv();}}build();});
+              item(std::string("Edit Wake-on-LAN MAC:  ")+(*g_c.mac?g_c.mac:"Not Set"),[this](){SwkbdConfig k;if(R_SUCCEEDED(swkbdCreate(&k,0))){swkbdConfigMakePresetDefault(&k);swkbdConfigSetInitialText(&k,g_c.mac);swkbdShow(&k,g_c.mac,32);swkbdClose(&k);g_c.sv();build();}});
+              item("Send Wake-on-LAN Magic Packet Now",[this](){wol();build();});
               item("Fetch Paired Host Apps (:47984)",[this](){apps();build();});
               item("Quit Active Host Session (/cancel)",[this](){hg("/cancel?uniqueid=0123456789ABCDEF");g_msg="Stopped host session.";build();});
             }else if(tab==2){
-              item(std::string("Nightjar Preset:  ")+*(pl+g_c.pr),[this,pl](){int c=this->CreateShowDialog("Preset","Select Erista/Mariko preset:",{*pl,*(pl+1),*(pl+2),*(pl+3),*(pl+4),"Cancel"},true);if(c>=0&&c<5){g_c.setP(c,g_mrk);build();}});
+              item(std::string("Nightjar Preset:  ")+*(pl+g_c.pr),[this](){subm=1;build();});
               item(std::string("Resolution:  ")+(g_c.res?"1920x1080":"1280x720"),[this](){g_c.res=1-g_c.res;g_c.sv();build();});
               item(std::string("Frame Rate:  ")+(g_c.fps?"60 FPS":"30 FPS"),[this](){g_c.fps=1-g_c.fps;g_c.sv();build();});
               item(std::string("Codec (NVDEC):  ")+(g_c.cod?"HEVC":"H.264"),[this](){g_c.cod=1-g_c.cod;g_c.sv();build();});
-              item("Bitrate:  "+std::to_string(g_c.br)+" Mbps",[this](){int c=this->CreateShowDialog("Bitrate","Target bitrate:",{"10 Mbps","20 Mbps","25 Mbps","35 Mbps","50 Mbps","65 Mbps (Mariko)","Cancel"},true);const int bm[]={10,20,25,35,50,65};if(c>=0&&c<6){g_c.br=*(bm+c);g_c.sv();build();}});
+              item("Bitrate:  "+std::to_string(g_c.br)+" Mbps",[this](){subm=2;build();});
               item(std::string("Experimental — Adaptive Congestion/IDR:  ")+(g_c.abr?"On":"Off"),[this](){g_c.abr=!g_c.abr;g_c.sv();build();});
               item(std::string("Experimental — Spatial Filter:  ")+(g_c.flt?"On":"Off"),[this](){g_c.flt=!g_c.flt;g_c.sv();build();});
               item(std::string("Experimental — 250Hz SixAxis Gyro:  ")+(g_c.gyr?"On":"Off"),[this](){g_c.gyr=!g_c.gyr;g_c.sv();build();});
               item(std::string("Experimental — HD Rumble & Touch:  ")+(g_c.rmb?"On":"Off"),[this](){g_c.rmb=!g_c.rmb;g_c.tch=g_c.rmb;g_c.sv();build();});
-              item("Theme:  "+g_t.nm,[this](){auto o=g_ths;o.push_back("Cancel");int c=this->CreateShowDialog("Theme","Select Nightjar JSON theme:",o,true);if(c>=0&&c<(int)g_ths.size()){snprintf(g_c.tp,128,"%s",g_ths.at((size_t)c).c_str());g_t.ld(g_c.tp);g_c.sv();applyT();build();}});
+              item("Theme:  "+g_t.nm,[this](){subm=3;build();});
             }else if(tab==3){enum{DL=96};char dm[DL];snprintf(dm,DL,"NVTEGRA Decode: %.2f ms | IDR Recoveries: %u",g_ms.load(),g_idr.load());item(std::string("SoC: ")+(g_mrk?"Mariko (T210B01)":"Erista (T210)")+" — 60Hz Low-Delay Active",[](){});item(dm,[](){});}
             else{
-              item("Nightjar v" NJ_VER " — Author: Ramazan Kara (github.com/RamazanKara/nightjar)",[](){});
-              item("UI Engine: XorTroll Plutonium (github.com/XorTroll/Plutonium)",[](){});
-              item("Core: cgutman (moonlight-common-c) • averne (FFmpeg nvtegra)",[](){});
-              item("Update Nightjar Switch Build (" NJ_GH ")",[this](){ota();build();});
-            }
-            ly->menu->SetSelectedIndex(0);ly->sts->SetText(g_msg);
-          }
-          void OnLoad() override {
-            g_c.ld();mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);
-            if(access("sdmc:/switch/nightjar/client.pem",F_OK)){
-              for(const char* od:{"sdmc:/switch/Moonlight-Switch","sdmc:/switch/Artemis-Switch"})if(DIR* d=opendir(od)){while(dirent* e=readdir(d)){std::string fn(e->d_name),fp=std::string(od)+"/"+fn;if(fn.find("client")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/client.pem");else if(fn.find("key")!=std::string::npos&&fn.find(".pem")!=std::string::npos)cpf(fp.c_str(),"sdmc:/switch/nightjar/key.pem");}closedir(d);}
-              if(access("sdmc:/switch/nightjar/client.pem",F_OK)){cpf("romfs:/client.pem","sdmc:/switch/nightjar/client.pem");cpf("romfs:/key.pem","sdmc:/switch/nightjar/key.pem");}
-            }
-            g_ths.clear();for(const char* td:{"romfs:/themes","sdmc:/switch/nightjar/themes"})if(DIR* d=opendir(td)){while(dirent* e=readdir(d)){std::string f(e->d_name);if(f.size()>5&&f.substr(f.size()-5)==".json")g_ths.push_back(std::string(td)+"/"+f);}closedir(d);}
-            std::sort(g_ths.begin(),g_ths.end());g_t.ld(g_c.tp);ly=NjLayout::New();build();this->LoadLayout(ly);
-            this->AddRenderCallback([this](){static u32 tk=0;if((tk++&63)==0){u32 bt=100,ip=0;psmGetBatteryChargePercentage(&bt);nifmGetCurrentIpAddress(&ip);time_t nw=time(0);tm* lt=localtime(&nw);enum{HB=96};char hb[HB];snprintf(hb,HB,"%u.%u.%u.%u  |  %02d:%02d  |  %u%%",ip&255,(ip>>8)&255,(ip>>16)&255,(ip>>24)&255,lt?lt->tm_hour:0,lt?lt->tm_min:0,bt);ly->hud->SetText(hb);ly->sts->SetText(g_msg);}});
-            this->SetOnInput([this](const u64 dn,const u64,const u64,const TouchPoint tp){
-              bool tn=!tp.IsEmpty();
-              if(tn&&!tprev&&tp.Y>=120&&tp.Y<=195){for(int i=0;i<5;i++)if(tp.X>=40+i*372&&tp.X<=40+i*372+356){tab=i;build();break;}}
-              tprev=tn;
-              if(dn&HidNpadButton_Plus)this->CloseWithFadeOut();else if(dn&(HidNpadButton_L|HidNpadButton_ZL)){tab=(tab+4)%5;build();}else if(dn&(HidNpadButton_R|HidNpadButton_ZR)){tab=(tab+1)%5;build();}else if(dn&HidNpadButton_X){apps();build();}else if(dn&HidNpadButton_Y){ota();build();}
-            });
-          }
-        };
-        int main(int,char**){
-          padConfigureInput(8,HidNpadStyleSet_NpadStandard);plInitialize(PlServiceType_User);socketInitializeDefault();nifmInitialize(NifmServiceType_User);psmInitialize();hidInitializeTouchScreen();
-          hidInitializeVibrationDevices(&g_vib,1,HidNpadIdType_Handheld,HidNpadStyleTag_NpadHandheld);
-          if(R_SUCCEEDED(splInitialize())){u64 hw=0;if(R_SUCCEEDED(splGetConfig(SplConfigItem_HardwareType,&hw)))g_mrk=(hw>=2);splExit();}
-          curl_global_init(CURL_GLOBAL_DEFAULT);
-          auto ropts=render::RendererInitOptions(SDL_INIT_VIDEO|SDL_INIT_AUDIO,render::RendererHardwareFlags);
-          ropts.UseImage(IMG_INIT_PNG|IMG_INIT_JPG);ropts.AddDefaultAllSharedFonts();ropts.UseRomfs();NJ_RO
-          auto app=NjApp::New(render::Renderer::New(ropts));app->Load();app->ShowWithFadeIn();
-          curl_global_cleanup();psmExit();nifmExit();socketExit();plExit();return 0;
-        }
-        '''
-        open(f"{wk}/app/main.cpp","w").write("\n".join(l[8:] if l.startswith("        ") else l for l in cpp.splitlines()))
-
-        sh = "\n".join([
-          "#!/bin/bash","set -e","export DEVKITPRO=/opt/devkitpro",
-          "export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/portlibs/switch/bin:/usr/local/bin:/usr/bin:/bin",
-          "export CMAKE_POLICY_VERSION_MINIMUM=3.5",
-          "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates",
-          "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
-          'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
-          "dkp-pacman -Sy --noconfirm || true",
-          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-libtiff switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
-          "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
-          "cd /work/pu/Plutonium && make -j$(nproc) && PU_A=$(find /work/pu -name 'libpu*.a')",
-          "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
-          "MLC=$(find /work/mlc/build -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
-          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
-          f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
-        ])
-        open(f"{wk}/b.sh","w").write(sh); os.chmod(f"{wk}/b.sh",0o755)
-        subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], check=True)
-
-        nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
-        sgh = json.dumps({"url":f"https://api.github.com/repos/{repo}/releases","assets":[{"name":"nightjar-switch.zip","path":"/"},{"name":"nightjar.nro","path":"/switch/nightjar/nightjar.nro"}]},indent=2)
-        inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} for Nintendo Switch (Erista & Mariko)"},indent=2)
-        with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
-          zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
-          for ft in os.listdir(f"{wk}/app/romfs/themes"):
-            if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
-          zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
-          zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
-
-        notes = f"Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Hardware: Erista (T210) & Mariko (T210B01) NVTEGRA (H.264/HEVC), Plutonium UI, Opus, HD Rumble, Touch Trackpad, 250Hz SixAxis Gyro, Wake-on-LAN.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
-        subprocess.run(["gh","release","delete",rel,"--repo",repo,"--yes","--cleanup-tag"], check=False)
-        subprocess.run(["gh","release","create",rel,"--repo",repo,"--target","main","--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
-        print("SUCCESS: Published release", rel)
-# === END OF WORKFLOW ===
+              item("Nightjar v" NJ_VER " — Author: 
