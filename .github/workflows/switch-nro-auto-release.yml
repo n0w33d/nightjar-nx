@@ -52,6 +52,11 @@ jobs:
         shutil.rmtree(wk, ignore_errors=True)
         os.makedirs(f"{wk}/app/romfs/themes", exist_ok=True)
 
+        # Fetch switch-nx/main.cpp directly from your fork (no Node 20 checkout action needed!)
+        subprocess.run(["git","clone","--depth","1",f"https://x-access-token:{tok}@github.com/{repo}.git",f"{wk}/fork"], check=True)
+        shutil.copy2(f"{wk}/fork/switch-nx/main.cpp", f"{wk}/app/main.cpp")
+        shutil.rmtree(f"{wk}/fork", ignore_errors=True)
+
         subprocess.run(["git","clone","--depth","1","--branch",tag,"https://github.com/RamazanKara/nightjar.git",f"{wk}/up"], check=True)
         org_r, org_g, org_b = 242, 169, 59
         corp = []
@@ -117,51 +122,37 @@ jobs:
         mc = "ly->menu->SetItemsColor(njClr(g_t.cd));" if "SetItemsColor(" in mh else ""
         open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MC {mc}\n#define NJ_RO {" ".join(ro)}\n')
 
-        cpp = r'''#define SDL_MAIN_HANDLED
-        #include "nj_gen.h"
-        #include <pu/Plutonium>
-        #include <signal.h>
-        #include <switch.h>
-        #include <curl/curl.h>
-        #include <opus/opus.h>
-        extern "C"{
-        #include <Limelight.h>
-        #include <libavcodec/avcodec.h>
-        #include <libavutil/hwcontext.h>
-        int sigaction(int s,const struct sigaction* a,struct sigaction* o){(void)s;(void)a;(void)o;return 0;}
-        }
-        #include <arpa/inet.h>
-        #include <sys/socket.h>
-        #include <sys/stat.h>
-        #include <dirent.h>
-        #include <unistd.h>
-        #include <time.h>
-        #include <atomic>
-        #include <mutex>
-        #include <vector>
-        #include <algorithm>
-        using namespace pu::ui; using namespace pu::ui::elm;
-        static Color njClr(const std::string& s){const char* v=s.c_str();while(*v=='#'||*v==' ')v++;unsigned long h=strtoul(v,0,16);return s.size()>=9?Color((u8)(h>>24),(u8)(h>>16),(u8)(h>>8),(u8)h):Color((u8)(h>>16),(u8)(h>>8),(u8)h,255);}
-        struct uT{
-          std::string nm="Nightjar Official",bg="#0b0c10ff",cd="#131620f5",fc="#22293eff",ac=NJ_HEX,tx="#f4f5f8ff";
-          static std::string jv(const std::string& j,const char* k,const std::string& d){auto p=j.find(std::string("\"")+k+"\"");if(p==std::string::npos)return d;auto q1=j.find('"',p+strlen(k)+2);if(q1==std::string::npos)return d;auto q2=j.find('"',q1+1);return q2!=std::string::npos?j.substr(q1+1,q2-q1-1):d;}
-          void ld(const char* p){FILE* f=fopen(p,"r");if(!f)return;char b[1024]={0};fread(b,1,1023,f);fclose(f);std::string s(b);nm=jv(s,"name",nm);bg=jv(s,"bg",bg);cd=jv(s,"card",cd);fc=jv(s,"focus",fc);ac=jv(s,"accent",ac);tx=jv(s,"text",tx);}
-        } static g_t;
-        struct Cfg{
-          int pr=0,res=0,fps=1,cod=1,br=20,ti=0;bool abr=true,flt=true,gyr=true,rmb=true,tch=true,swp=false;
-          char host[64]="192.168.1.100",mac[32]="",tp[128]="romfs:/themes/nightjar_official.json";
-          void setP(int p,bool m){pr=p;res=(p==3)?1:0;fps=1;cod=1;br=(p==0)?(m?35:25):(p==1?20:(p==2?18:(p==3?(m?55:38):10)));flt=(p!=4);sv();}
-          void ld(){if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","rb")){fread(this,sizeof(*this),1,f);fclose(f);}}
-          void sv(){mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/nightjar",0777);if(FILE* f=fopen("sdmc:/switch/nightjar/pu_cfg.bin","wb")){fwrite(this,sizeof(*this),1,f);fclose(f);}}
-        } static g_c;
-        static bool g_mrk=false; static HidVibrationDeviceHandle g_vib; static PadState g_upad;
-        static std::atomic<bool> g_st{false};static std::atomic<float> g_ms{1.6f};static std::atomic<u32> g_idr{0};static std::mutex g_mx;
-        static std::vector<uint8_t> g_yp,g_uv;static int g_vw=1280,g_vh=720,g_ys=1280,g_us=1280;static bool g_vd=false;
-        static std::string g_msg="Ready — D-Pad/Stick + [A] Select, [L/R] or Tap Tabs";
-        static std::vector<std::pair<std::string,std::string>> g_ap={{"Desktop / Full Screen","0"}};static std::vector<std::string> g_ths;
-        static AVCodecContext* s_vc=0;static AVBufferRef* s_hw=0;static AVFrame *s_f1=0,*s_f2=0;static AVPacket* s_pk=0;static OpusDecoder* s_op=0;static SDL_AudioDeviceID s_ad=0;
-        static int vs(int vf,int w,int h,int,void*,int){g_vw=w;g_vh=h;bool hv=(vf&256)!=0;const AVCodec* d=avcodec_find_decoder_by_name(hv?"hevc_nvtegra":"h264_nvtegra");if(!d)d=avcodec_find_decoder_by_name(hv?"hevc_nvdec":"h264_nvdec");if(!d)d=avcodec_find_decoder(hv?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264);if(!d)return -1;s_vc=avcodec_alloc_context3(d);s_vc->width=w;s_vc->height=h;s_vc->flags|=AV_CODEC_FLAG_LOW_DELAY;AVHWDeviceType ht=av_hwdevice_find_type_by_name("nvtegra");if(ht!=AV_HWDEVICE_TYPE_NONE&&!av_hwdevice_ctx_create(&s_hw,ht,0,0,0))s_vc->hw_device_ctx=av_buffer_ref(s_hw);if(avcodec_open2(s_vc,d,0)<0)return -2;s_f1=av_frame_alloc();s_f2=av_frame_alloc();s_pk=av_packet_alloc();return 0;}
-        static void vc(void){if(s_pk)av_packet_free(&s_pk);if(s_f1)av_frame_free(&s_f1);if(s_f2)av_frame_free(&s_f2);if(s_vc)avcodec_free_context(&s_vc);if(s_hw)av_buffer_unref(&s_hw);}
-        static int vu(PDECODE_UNIT du){if(!s_vc)return DR_OK;u64 t0=armGetSystemTick();std::vector<uint8_t> b(du->fullLength+AV_INPUT_BUFFER_PADDING_SIZE,0);size_t o=0;for(PLENTRY e=du->bufferList;e;e=e->next){memcpy(b.data()+o,e->data,e->length);o+=e->length;}s_pk->data=b.data();s_pk->size=o;int rc=avcodec_send_packet(s_vc,s_pk);if(!rc&&!avcodec_receive_frame(s_vc,s_f1)){AVFrame* sr=(s_f1->hw_frames_ctx&&!av_hwframe_transfer_data(s_f2,s_f1,0))?s_f2:s_f1;std::lock_guard<std::mutex> lk(g_mx);g_ys=sr->linesize[0];g_us=sr->linesize[1];if(sr->data[0]&&sr->data[1]){g_yp.assign(sr->data[0],sr->data[0]+(size_t)g_ys*sr->height);g_uv.assign(sr->data[1],sr->data[1]+(size_t)g_us*(sr->height/2));g_vd=true;}float ms=(float)armTicksToNs(armGetSystemTick()-t0)/1e6f;g_ms.store(ms);if(g_c.abr&&ms>15.5f){g_idr++;LiRequestIdrFrame();}}else if(rc<0&&g_c.abr){g_idr++;return DR_NEED_IDR;}return DR_OK;}
-        static int ai(int,const POPUS_MULTISTREAM_CONFIGURATION op,void*,int){int e=0;s_op=opus_decoder_create(op->sampleRate,op->channelCount,&e);SDL_AudioSpec w{},h{};w.freq=op->sampleRate;w.format=AUDIO_S16SYS;w.channels=op->channelCount;w.samples=480;s_ad=SDL_OpenAudioDevice(0,0,&w,&h,0);if(s_ad)SDL_PauseAudioDevice(s_ad,0);return 0;}
-        static void ac(void){if(s_ad){SDL_CloseA
+        sh = "\n".join([
+          "#!/bin/bash","set -e","export DEVKITPRO=/opt/devkitpro",
+          "export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/portlibs/switch/bin:/usr/local/bin:/usr/bin:/bin",
+          "export CMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates",
+          "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
+          'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
+          "dkp-pacman -Sy --noconfirm || true",
+          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-libtiff switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
+          "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
+          "cd /work/pu/Plutonium && make -j$(nproc) && PU_A=$(find /work/pu -name 'libpu*.a')",
+          "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
+          "MLC=$(find /work/mlc/build -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
+          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+          f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
+        ])
+        open(f"{wk}/b.sh","w").write(sh); os.chmod(f"{wk}/b.sh",0o755)
+        subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], check=True)
+
+        nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
+        sgh = json.dumps({"url":f"https://api.github.com/repos/{repo}/releases","assets":[{"name":"nightjar-switch.zip","path":"/"},{"name":"nightjar.nro","path":"/switch/nightjar/nightjar.nro"}]},indent=2)
+        inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} for Nintendo Switch (Erista & Mariko)"},indent=2)
+        with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
+          zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
+          for ft in os.listdir(f"{wk}/app/romfs/themes"):
+            if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
+          zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
+          zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
+
+        notes = f"Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Hardware: Erista (T210) & Mariko (T210B01) NVTEGRA (H.264/HEVC), Plutonium UI, Opus, HD Rumble, Touch Trackpad, 250Hz SixAxis Gyro, Wake-on-LAN.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
+        subprocess.run(["gh","release","delete",rel,"--repo",repo,"--yes","--cleanup-tag"], check=False)
+        subprocess.run(["gh","release","create",rel,"--repo",repo,"--target","main","--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
+        print("SUCCESS: Published release", rel)
+# === END OF WORKFLOW ===
