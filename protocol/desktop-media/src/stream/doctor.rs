@@ -3,19 +3,25 @@
 //! second with the host and display p95 times collected here; the stream menu shows its report
 //! and offers the trial, and the launcher shows the report after a stream that had findings.
 
+use nightjar_core::http::bitrate_trial::TrialError;
+pub use nightjar_core::http::bitrate_trial::TrialOutcome;
 use nightjar_core::session::ReceiveBuffer;
+use nightjar_policy::doctor_v2::Platform;
 #[cfg(test)]
 use nightjar_policy::health::TrialOffer;
 use nightjar_policy::health::{BitrateTrial, Finding, Report, StreamHealth, TrialRefused};
 use nightjar_policy::stats::{LateFrames, RecentP95, Stats};
 
 use crate::strings::{tr, trf};
+use nightjar_desktop_config::failure_text;
 pub use nightjar_desktop_config::failure_text::with_host_reason;
 
 #[derive(Default)]
 pub struct Doctor {
     health: StreamHealth,
     pub trial: BitrateTrial,
+    /// Once per stream, including when a player has already undone a reduction.
+    pub(super) tried: bool,
     /// The frame header's host processing time of the frames shown.
     header: RecentP95,
     /// The host timing reports' present to last packet sent.
@@ -80,6 +86,7 @@ impl Doctor {
         };
         tick.display_p95_ms = self.display.tick_once();
         tick.late_frames = Some(self.late.tick(Some(now_us)));
+        tick.channel_scan = self.late.channel_scan();
     }
 
     /// One stats tick, from [`WARMUP_MS`] after the first on.
@@ -92,6 +99,10 @@ impl Doctor {
 
     pub fn report(&mut self, now_ms: u64) -> Report {
         self.health.report(now_ms)
+    }
+
+    pub(super) fn sustained_loss(&mut self, now_ms: u64) -> bool {
+        !self.tried && self.health.sustained_loss(now_ms)
     }
 
     /// The note under the report when the OS granted the video socket a smaller receive buffer
@@ -117,6 +128,11 @@ sudo sysctl -w net.core.rmem_max={}", &[&granted, &asked, &buffer.asked])
     }
 }
 
+/// What to change on this device when its stalls come on a beat and it is on Wi-Fi.
+pub fn scan_hint(report: &Report, wireless: bool, platform: Platform) -> Option<String> {
+    (wireless && report.stall_period_ms > 0).then(|| failure_text::stop_scans(platform).to_owned())
+}
+
 /// Why decoding falls behind on a packed full chroma stream whose pictures are copied through
 /// memory (`pipeline::packed_from_memory`, their coded size): said only when the report found
 /// the decoder slow on this device (#80: 3840x4320 at 100 fps, 200 to 400 ms behind).
@@ -128,7 +144,7 @@ pub fn packed_hint(report: &Report, from_memory: Option<(i32, i32)>) -> Option<S
             .any(|finding| matches!(finding, Finding::Decoder))
     })?;
     Some(trf(
-        "4:4:4 full color: this device copies each {}x{} frame through memory, which takes longer than one frame at this rate. Turn off 4:4:4 full color, or lower resolution or frame rate.",
+        "4:4:4 full color: this device copies each {} × {} frame through memory, which takes longer than one frame at this rate. Turn off 4:4:4 full color, or lower resolution or frame rate.",
         &[&width, &height],
     ))
 }
@@ -191,7 +207,14 @@ pub fn report_text(report: &Report) -> String {
             Finding::Presentation => text.push_str(tr("Presentation: frames were released faster than they were shown, with long display waits. Compare frame-pacing modes and the screen refresh rate.")),
             Finding::Heat => text.push_str(tr("Temperature: this device reported high thermal pressure. Lower frame rate/resolution or disable expensive client processing; allow the device to cool.")),
             Finding::Bursts => text.push_str(&trf("Bursts: in {} of the last {} seconds, frames arrived bunched together, several at once. When the PC sends timing reports, they show no delay on its side that explains this. A cable or a less busy 5 or 6 GHz Wi-Fi channel may help.", &[&report.late_samples, &report.samples])),
-            Finding::Periodic => text.push_str(&trf("Repeating stalls: {} network stalls in the last 35 minutes started about every {}. A steady rhythm like this usually comes from background Wi-Fi scans on this device or on the PC. To reduce them:\n• Connect this device or the PC by cable.\n• Stop tools that scan for Wi-Fi networks or nearby devices while streaming.", &[&report.stalls, &period(report.stall_period_ms)])),
+            Finding::Periodic => {
+                let router = report
+                    .channel_scan
+                    .map(|beat| failure_text::router_scan(beat.returns_ms, beat.pause_ms));
+                let stalls = (report.stall_period_ms > 0 || router.is_none()).then(|| trf("Repeating stalls: {} network stalls in the last 35 minutes started about every {}. A steady rhythm like this usually comes from background Wi-Fi scans on this device or on the PC. To reduce them:\n• Connect this device or the PC by cable.\n• Stop tools that scan for Wi-Fi networks or nearby devices while streaming.", &[&report.stalls, &period(report.stall_period_ms)]));
+                let texts: Vec<String> = router.into_iter().chain(stalls).collect();
+                text.push_str(&texts.join("\n\n"));
+            }
         }
     }
     let evidence = [
@@ -255,7 +278,7 @@ pub fn log_line(report: &Report) -> String {
         .map(|finding| finding.name())
         .collect();
     format!(
-        "{} over {} samples, worst loss {:.1} %, decode {:.1} ms, host p95 {:.1} ms{}, display p95 {:.1} ms, {} stalls{}, late frames in {} samples",
+        "{} over {} samples, worst loss {:.1} %, decode {:.1} ms, host p95 {:.1} ms{}, display p95 {:.1} ms, {} stalls{}, late frames in {} samples{}",
         if findings.is_empty() {
             "no findings".to_owned()
         } else {
@@ -278,53 +301,11 @@ pub fn log_line(report: &Report) -> String {
             String::new()
         },
         report.late_samples,
+        report.channel_scan.map_or_else(String::new, |beat| format!(
+            ", the Wi-Fi pauses for {} ms every {} ms, {} ms apart",
+            beat.pause_ms, beat.returns_ms, beat.apart_ms
+        )),
     )
-}
-
-#[derive(Debug, PartialEq)]
-pub enum TrialError {
-    Refused(TrialRefused),
-    /// The host could not be asked; the text says why.
-    Failed(String),
-}
-
-/// What the worker brings back from a trial step: the live encoder bitrate it started from (0
-/// when unknown) and the bitrate the host applied.
-#[derive(Debug, PartialEq)]
-pub struct TrialOutcome {
-    pub undo: bool,
-    pub live_kbps: u32,
-    pub result: Result<u32, TrialError>,
-}
-
-/// One trial step off the main thread: `live` reads the host's live encoder bitrate, `set` asks
-/// for a bitrate and returns the one applied. `trial` is a copy; [`finished`] applies the outcome
-/// to the stream's own.
-pub fn run_trial(
-    mut trial: BitrateTrial,
-    undo: bool,
-    live: impl FnOnce() -> Result<u32, String>,
-    set: impl FnOnce(u32) -> Result<u32, String>,
-) -> TrialOutcome {
-    let live_kbps = match live() {
-        Ok(kbps) => kbps,
-        Err(error) => {
-            return TrialOutcome {
-                undo,
-                live_kbps: 0,
-                result: Err(TrialError::Failed(error)),
-            };
-        }
-    };
-    let result = match trial.begin(undo, live_kbps) {
-        Ok(target) => set(target).map_err(TrialError::Failed),
-        Err(refused) => Err(TrialError::Refused(refused)),
-    };
-    TrialOutcome {
-        undo,
-        live_kbps,
-        result,
-    }
 }
 
 /// Applies a trial step's outcome: the bitrate now in effect when it is known, and the toast.
@@ -365,6 +346,7 @@ pub fn finished(trial: &mut BitrateTrial, outcome: TrialOutcome) -> (Option<u32>
 mod tests {
     use super::*;
     use crate::strings::{Lang, set};
+    use nightjar_core::http::bitrate_trial::run_trial;
 
     fn tick(now_ms: u64, loss: f32) -> Stats {
         Stats {
@@ -635,7 +617,7 @@ mod tests {
         let hint = packed_hint(&slow, Some((3840, 4320))).expect("named");
         assert!(
             hint.starts_with(
-                "4:4:4 full color: this device copies each 3840x4320 frame through memory"
+                "4:4:4 full color: this device copies each 3840 × 4320 frame through memory"
             ),
             "{hint}"
         );
@@ -741,6 +723,42 @@ mod tests {
     }
 
     #[test]
+    fn a_router_that_leaves_its_channel_is_named_with_its_numbers() {
+        let mut doctor = Doctor::default();
+        let beat = nightjar_policy::channel_scan::Beat {
+            apart_ms: 225,
+            returns_ms: 5_013,
+            pause_ms: 28,
+        };
+        for n in 0..8 {
+            let channel_scan = Some(beat);
+            doctor.add(&Stats {
+                channel_scan,
+                ..tick(n * 1000, 0.0)
+            });
+        }
+        let mut report = doctor.report(7000);
+        assert_eq!(report.findings, [Finding::Periodic]);
+        let text = summary(&report, false).unwrap();
+        assert!(
+            text.contains(
+                "About every 5 s the Wi-Fi pauses several times, for about 28 ms each time."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Repeating stalls"), "{text}");
+        assert!(log_line(&report).ends_with("28 ms every 5013 ms, 225 ms apart"));
+        // The router's part is not this device's: only stalls of its own rhythm name a setting here.
+        assert_eq!(scan_hint(&report, true, Platform::Windows), None);
+        report.stall_period_ms = 120_000;
+        let hint = scan_hint(&report, true, Platform::Windows).unwrap();
+        assert!(hint.contains("Roaming Aggressiveness"), "{hint}");
+        assert_eq!(scan_hint(&report, false, Platform::Windows), None);
+        let both = report_text(&report);
+        assert!(both.contains("About every 5 s") && both.contains("Repeating stalls"));
+    }
+
+    #[test]
     fn the_report_reads_in_german_with_decimal_commas() {
         set(Lang::De);
         let mut doctor = Doctor::default();
@@ -755,7 +773,7 @@ mod tests {
         assert!(text.contains("Bildverlust: 2,5 %"), "{text}");
         assert!(text.contains("Host bis Netzwerk p95: 30,0 ms"), "{text}");
         assert!(
-            text.contains("PC: die langsameren Bilder des PCs"),
+            text.contains("PC: Die langsameren Bilder des PCs"),
             "{text}"
         );
         assert_eq!(period(150_000), "2,5 min");
@@ -869,7 +887,7 @@ mod tests {
             Some(("Warum hat der Stream geruckelt?", "Netzwerk".to_owned()))
         );
         // The reason is translated before the report joins it; the dialog cannot translate both at once.
-        let reason = "Video arrived, but no complete picture. Lower the bitrate or use a faster network, then try again.";
+        let reason = "No complete picture arrived from the PC.";
         let (title, body) = after_stream(Some(reason.into()), Some("Netzwerk".into())).unwrap();
         assert_eq!(title, "Der Stream wurde beendet");
         assert_eq!(body, format!("{}\n\nNetzwerk", tr(reason)));

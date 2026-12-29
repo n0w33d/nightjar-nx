@@ -7,6 +7,7 @@ import static org.junit.Assert.assertTrue;
 import android.app.Application;
 import android.content.Context;
 
+import com.limelight.PcView;
 import com.limelight.R;
 import com.limelight.grid.PcGridAdapter;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -59,6 +60,9 @@ public class AwayTest {
                 "a direct internet path: the PC did not answer in time"));
         assertEquals(4, NightjarPolicyJni.awayAdvice(true, false, true, 1, true,
                 "a direct internet path: this device's network blocks UDP to the internet"));
+        for (String standing : Arrays.asList("still looking for the PC", "not tried yet")) {
+            assertEquals(5, NightjarPolicyJni.awayAdvice(true, false, true, 1, true, "a direct internet path: " + standing));
+        }
         assertEquals(Away.NONE, NightjarPolicyJni.awayAdvice(true, false, true, 1, true, null));
         assertEquals(Away.NONE, NightjarPolicyJni.awayAdvice(false, false, true, 0, false, null));
     }
@@ -81,6 +85,58 @@ public class AwayTest {
         pc.state = ComputerDetails.State.ONLINE;
         assertEquals(R.string.pc_offline, Away.adviceText(pc, R.string.pc_offline));
         assertEquals(R.string.pc_offline, Away.adviceText(null, R.string.pc_offline));
+    }
+
+    @Test
+    public void aPcThatIsStillLookedForReadsOfflineAndSaysSo() {
+        Context context = RuntimeEnvironment.getApplication();
+        ComputerDetails pc = new ComputerDetails();
+        pc.state = ComputerDetails.State.OFFLINE;
+        assertEquals(R.string.pc_offline, Away.offlineText(pc));
+        pc.awayAdvice = 5;
+        assertEquals(R.string.pc_offline_looking, Away.offlineText(pc));
+        assertEquals(R.string.away_looking, Away.adviceText(pc, R.string.pc_offline));
+        assertTrue(context.getString(R.string.pc_offline_looking).startsWith(context.getString(R.string.pc_offline)));
+
+        pc.anotherCertificate = true;
+        assertEquals("another PC at its address comes first", R.string.pc_offline, Away.offlineText(pc));
+    }
+
+    @Test
+    public void aPcStillBeingCheckedOnlySaysThatItIsLookedForOverTheInternet() {
+        Context context = RuntimeEnvironment.getApplication();
+        ComputerDetails pc = new ComputerDetails();
+        PcView.ComputerObject row = new PcView.ComputerObject(pc);
+        pc.state = ComputerDetails.State.UNKNOWN;
+        String checking = context.getString(R.string.pc_checking), looking = context.getString(R.string.pc_looking);
+        assertEquals(checking, PcGridAdapter.shortStatus(context, row));
+
+        new Away.Polled(true, 5).noteOn(pc);
+        assertEquals(looking, PcGridAdapter.shortStatus(context, row));
+        assertEquals("spoken too", looking, PcGridAdapter.statusText(context, row));
+        assertEquals("then with Offline before it", context.getString(R.string.pc_offline) + " · " + looking,
+                context.getString(R.string.pc_offline_looking));
+        assertEquals("nothing to do about it yet", R.string.pc_offline, Away.adviceText(pc, R.string.pc_offline));
+        assertFalse("a wake goes the usual way", pc.fromAway);
+        pc.anotherCertificate = true;
+        assertEquals("another PC at its address comes first", checking, PcGridAdapter.shortStatus(context, row));
+        pc.anotherCertificate = false;
+
+        // What a PC that turned out to be offline gets is not said a moment too early, nor of one that answers.
+        for (int advice = Away.SET_UP_AT_HOME; advice < 5; advice++) {
+            pc.state = ComputerDetails.State.UNKNOWN;
+            new Away.Polled(true, advice).noteOn(pc);
+            assertEquals(Away.NONE, pc.awayAdvice);
+            assertEquals(checking, PcGridAdapter.shortStatus(context, row));
+            pc.state = ComputerDetails.State.OFFLINE;
+            new Away.Polled(true, advice).noteOn(pc);
+            assertEquals(advice, pc.awayAdvice);
+            assertTrue(pc.fromAway);
+        }
+        pc.state = ComputerDetails.State.ONLINE;
+        new Away.Polled(true, 5).noteOn(pc);
+        assertEquals(Away.NONE, pc.awayAdvice);
+        assertFalse(pc.fromAway);
     }
 
     /** This machine is on none of these networks, or on none at all: the PC's home then counts as unknown or away. */

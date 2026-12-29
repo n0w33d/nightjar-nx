@@ -183,6 +183,8 @@ fn pipeline_rates_are_requested_and_heard() {
         submit_mhz: 120_000,
         output_mhz: 120_000,
         repeat_mhz: 0,
+        drawing_p50_us: 7_400,
+        drawing_p95_us: 13_100,
     };
     let mut seq = 0;
     let mut feed = |s: &mut ControlSession, payload: &[u8]| {
@@ -311,6 +313,93 @@ fn rate_changes_are_asked_and_answered_only_where_announced() {
         Err(SendError::Unsupported)
     );
     bare.handle_datagram(t0, &from_host(1, 0x553C, &result.encode()))
+        .unwrap();
+    assert!(bare.take_events().is_empty());
+}
+
+#[test]
+fn screen_changes_are_asked_and_answered_only_where_announced() {
+    use rubylight_protocol::screen_change::{Outcome, Panel, Reason, Request};
+    let mut s = ControlSession::new(
+        HostCapabilities {
+            control_messages: vec![0x5532, 0x555E],
+            ..rubylight()
+        },
+        &KEY,
+        SessionOptions::default(),
+    );
+    let t0 = Instant::now();
+    s.start(t0);
+    host_reads(&mut s);
+    let select = Request::Select {
+        sequence: 1,
+        panel: Panel::B,
+        width: 2448,
+        height: 1848,
+    };
+    let cancel = Request::Cancel { sequence: 2 };
+    for request in [select, cancel] {
+        s.send(ClientMessage::ScreenChange(request)).unwrap();
+    }
+    // Reliable, on one channel and in the order asked.
+    let sent = host_reads(&mut s);
+    assert_eq!(sent.len(), 2);
+    for (message, request) in sent.iter().zip([select, cancel]) {
+        assert_eq!(
+            (message.0, message.1, message.2),
+            (0, Delivery::Reliable, 0x555E)
+        );
+        assert_eq!(Request::decode(&message.3), Some(request));
+    }
+    // What the host would drop does not go out.
+    for bad in [
+        Request::Cancel { sequence: 0 },
+        Request::Select {
+            sequence: 3,
+            panel: Panel::A,
+            width: 0,
+            height: 1248,
+        },
+    ] {
+        assert_eq!(
+            s.send(ClientMessage::ScreenChange(bad)),
+            Err(SendError::Invalid)
+        );
+    }
+
+    let outcome = Outcome {
+        sequence: 1,
+        reason: Reason::Applied,
+        display: Some((Panel::B, 2448, 1848)),
+    };
+    let mut seq = 0;
+    let mut feed = |s: &mut ControlSession, payload: &[u8]| {
+        seq += 1;
+        s.handle_datagram(t0, &from_host(seq, 0x555E, payload))
+            .unwrap();
+    };
+    feed(&mut s, &outcome.encode());
+    // The client's own kind, a runt and a longer message are no results.
+    feed(&mut s, &select.encode());
+    feed(&mut s, &outcome.encode()[..11]);
+    let mut longer = outcome.encode().to_vec();
+    longer.push(0);
+    feed(&mut s, &longer);
+    assert_eq!(s.take_events(), [ControlEvent::ScreenChange(outcome)]);
+
+    // A host that did not announce it, as for a launch that did not ask, is neither asked nor
+    // heard, whatever else it takes.
+    let mut bare = session(SessionOptions::default());
+    bare.start(t0);
+    host_reads(&mut bare);
+    for request in [select, cancel] {
+        assert_eq!(
+            bare.send(ClientMessage::ScreenChange(request)),
+            Err(SendError::Unsupported)
+        );
+    }
+    assert!(host_reads(&mut bare).is_empty());
+    bare.handle_datagram(t0, &from_host(1, 0x555E, &outcome.encode()))
         .unwrap();
     assert!(bare.take_events().is_empty());
 }
@@ -482,7 +571,9 @@ fn clipboard_frames_go_both_ways_only_once_announced() {
 
 #[test]
 fn quick_suspend_goes_both_ways_only_once_announced() {
-    use rubylight_protocol::quick_suspend::{ClientRequest, HostState, Message, Op, Reason, State};
+    use rubylight_protocol::quick_suspend::{
+        ClientRequest, HostState, Message, Name, Op, Reason, State,
+    };
     let mut s = ControlSession::new(
         HostCapabilities {
             control_messages: vec![0x5530, 0x554B],
@@ -512,17 +603,20 @@ fn quick_suspend_goes_both_ways_only_once_announced() {
         reason: Reason::AntiCheatDetected,
         suspended_count: 0,
         suspended_since_unix_ms: 0,
+        anti_cheat: Name::new("Easy Anti-Cheat"),
     };
     let resumed_elsewhere = HostState {
         request_id: 0,
         state: State::Ready,
         reason: Reason::None,
+        anti_cheat: Name::default(),
         ..refused
     };
-    s.handle_datagram(t0, &from_host(1, 0x554B, &refused.encode()))
-        .unwrap();
-    s.handle_datagram(t0, &from_host(2, 0x554B, &resumed_elsewhere.encode()))
-        .unwrap();
+    for (n, state) in [(1, refused), (2, resumed_elsewhere)] {
+        let (frame, len) = state.encode();
+        s.handle_datagram(t0, &from_host(n, 0x554B, &frame[..len]))
+            .unwrap();
+    }
     // A request echoed back and a short frame are no state.
     s.handle_datagram(t0, &from_host(3, 0x554B, &request.encode()))
         .unwrap();
@@ -542,7 +636,8 @@ fn quick_suspend_goes_both_ways_only_once_announced() {
         bare.send(ClientMessage::QuickSuspend(request)),
         Err(SendError::Unsupported)
     );
-    bare.handle_datagram(t0, &from_host(1, 0x554B, &refused.encode()))
+    let (frame, len) = refused.encode();
+    bare.handle_datagram(t0, &from_host(1, 0x554B, &frame[..len]))
         .unwrap();
     assert_eq!(bare.take_events(), []);
 }

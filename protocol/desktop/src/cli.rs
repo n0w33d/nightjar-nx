@@ -8,6 +8,9 @@
 //! error (exit code 1) instead of leaving the launcher open; a wrong command line exits with 64.
 //! Cancelling the start closes Nightjar with exit code 0.
 //!
+//! `--keep-open`, which the shortcuts Nightjar makes use (`game_shortcut`), starts the game as Play
+//! in the window does: questions and failures show there, and Nightjar stays open.
+//!
 //! moonlight-qt's form works too, for tools written for it (MoonDeck):
 //! `nightjar [options] stream <host> <app>`, which closes Nightjar when the stream ends, with
 //! moonlight-qt's stream options (`--resolution 1920x1080`, `--fps`, `--bitrate` in Kbps, `--hdr`,
@@ -17,6 +20,13 @@
 //! `nightjar list <host> [--verbose]` prints the PC's apps, one name a line, as moonlight-qt's
 //! `list` does (MoonDeck reads it), with its exit codes: 0, -1 for a PC that is not saved, not
 //! paired or cannot be reached, and 1 when the app list cannot be read ([`run_list`]).
+//!
+//! `nightjar --host <pc> --app <game> --split-host <pc> --split-app <game> [--split-layout
+//! side-by-side|top-bottom] [--split-share <percent>] [--split-resolution <W>x<H>]
+//! [--split-bitrate <Kbps>]` starts split screen (`app::split`): the first game on the left (or
+//! top), the second on the right (or bottom), each from its own PC, each streaming half of the
+//! resolution (the screen's own without one) and a share of the bitrate (Automatic without one)
+//! ([`SplitTarget`]).
 //!
 //! `nightjar json <request>` answers in JSON, for programs such as the Decky plugin ([`json`],
 //! `client/docs/json-interface.md`).
@@ -49,7 +59,7 @@ pub use wake_relay::WakeRelay;
 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub use wake_relay::run as run_wake_relay;
 
-pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--disable-ui-gamepad] [--version | --host <name|uuid> [--app <name|uuid>] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | json <request> | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
+pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--disable-ui-gamepad] [--version | --host <name|uuid> [--app <name|uuid>] [--split-host <name|uuid> --split-app <name|uuid> [--split-layout side-by-side|top-bottom] [--split-share <percent>] [--split-resolution <W>x<H>] [--split-bitrate <Kbps>]] [--quit-on-exit | --keep-open] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | json <request> | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
 stream options, as moonlight-qt's: --resolution <W>x<H>, --720, --1080, --1440, --4K, --fps <n>, --bitrate <Kbps>,
   --packet-size <bytes>, --video-codec auto|H.264|HEVC|AV1, --video-decoder auto|software|hardware, --audio-config stereo|5.1-surround|7.1-surround,
   --display-mode fullscreen|windowed|borderless, --capture-system-keys never|fullscreen|always, and these with their --no- forms:
@@ -91,12 +101,30 @@ pub struct Launch {
     pub host: String,
     pub app: Option<String>,
     pub quit_on_exit: bool,
+    /// `--keep-open`, as a shortcut Nightjar made starts: once the PC answers, the game goes on
+    /// like Play in the window, questions included, and a start that fails says why there.
+    pub keep_open: bool,
     /// The game the PC runs for another device, joined by its id: the second screen of a first
     /// screen that joined it (`--second-screen-join`). The PC reports no running game to this
     /// device then, so `app` cannot find it.
     pub join: Option<i32>,
     /// moonlight-qt's stream options, for this run's streams from this PC.
     pub options: StreamOptions,
+    /// `--split-host` and its company: split screen, this launch's game on the first side.
+    pub split: Option<SplitTarget>,
+}
+
+/// Split screen from the command line: the second side's PC and game, how the screen is cut, the
+/// first side's share of the bitrate, and the whole screen's resolution (None: the screen's own)
+/// and bitrate (0: Automatic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitTarget {
+    pub host: String,
+    pub app: String,
+    pub layout: nightjar_policy::split_screen::Layout,
+    pub share: u8,
+    pub resolution: Option<(u32, u32)>,
+    pub bitrate_kbps: u32,
 }
 
 /// moonlight-qt's stream options (its `app/cli/commandlineparser.cpp`), as given: None leaves the
@@ -232,12 +260,14 @@ impl StreamOptions {
         // Windows) is no choice.
         match self.frame_pacing {
             Some(true)
-                if [FramePacing::Latency, FramePacing::STANDARD]
-                    .contains(&settings.frame_pacing) =>
+                if !settings.frame_pacing.forces_vsync()
+                    || settings.frame_pacing == FramePacing::STANDARD =>
             {
                 settings.frame_pacing = FramePacing::Smoothness
             }
-            Some(false) => settings.frame_pacing = FramePacing::Latency,
+            Some(false) if settings.frame_pacing.forces_vsync() => {
+                settings.frame_pacing = FramePacing::Latency
+            }
             _ => {}
         }
         set(self.overlay, &mut settings.overlay);
@@ -422,6 +452,13 @@ pub struct McpBridgeCli {
     pub socket: Option<std::path::PathBuf>,
 }
 
+impl McpBridgeCli {
+    /// Whether this start asked for the bridge, whatever the settings say.
+    pub fn asks_for_bridge(&self) -> bool {
+        self.enabled || self.allow_control || self.allow_dev
+    }
+}
+
 /// Strips `--enable-mcp-bridge`, `--mcp-allow-control`, `--mcp-allow-dev`, and
 /// `--mcp-socket <path>` (or `--mcp-socket=<path>`) from the command line (when not a
 /// standalone pairing link).
@@ -462,7 +499,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
     let mut host = None;
     let mut app = None;
     let mut quit_on_exit = false;
+    let mut keep_open = false;
     let mut options = StreamOptions::default();
+    let mut split = SplitFlags::default();
     // moonlight-qt's `stream <host> <app>` or `list <host>`, as its words come.
     let mut words: Vec<String> = Vec::new();
     // `list`'s own options.
@@ -515,6 +554,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
             "--help" | "-h" if inline.is_none() => return Ok(Parsed::Help),
             "--version" if inline.is_none() => return Ok(Parsed::Version),
             "--quit-on-exit" if inline.is_none() => quit_on_exit = true,
+            "--keep-open" if inline.is_none() => keep_open = true,
             "--verbose" | "--csv" if inline.is_none() => list_flags.push(flag.clone()),
             "--enroll" | "--leave" if inline.is_none() => relay_flags.push(flag.clone()),
             "--name" => {
@@ -529,6 +569,21 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
                     &mut host
                 } else {
                     &mut app
+                };
+                if slot.replace(value).is_some() {
+                    return Err(format!("{flag} is given twice"));
+                }
+            }
+            "--split-host" | "--split-app" | "--split-layout" | "--split-share"
+            | "--split-resolution" | "--split-bitrate" => {
+                let value = value_of(inline)?;
+                let slot = match flag.as_str() {
+                    "--split-host" => &mut split.host,
+                    "--split-app" => &mut split.app,
+                    "--split-layout" => &mut split.layout,
+                    "--split-share" => &mut split.share,
+                    "--split-resolution" => &mut split.resolution,
+                    _ => &mut split.bitrate,
                 };
                 if slot.replace(value).is_some() {
                     return Err(format!("{flag} is given twice"));
@@ -570,6 +625,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
             || host.is_some()
             || app.is_some()
             || quit_on_exit
+            || keep_open
             || options.any()
             || !list_flags.is_empty()
         {
@@ -584,7 +640,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
         .first()
         .is_some_and(|w| w.eq_ignore_ascii_case("list"))
     {
-        if host.is_some() || app.is_some() || quit_on_exit || options.any() {
+        if host.is_some() || app.is_some() || quit_on_exit || keep_open || options.any() {
             return Err("list takes only a host and --verbose: list <host> [--verbose]".into());
         }
         if list_flags.iter().any(|f| f == "--csv") {
@@ -620,25 +676,125 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
         // moonlight-qt closes when the stream it started from the command line ends.
         (host, app, quit_on_exit) = (Some(stream_host), Some(stream_app), true);
     }
+    let split = split_target(split, app.is_some())?;
+    // The start becomes one of the window's own, which knows neither.
+    if keep_open && (quit_on_exit || options.any() || split.is_some()) {
+        return Err("--keep-open takes only --host and --app".into());
+    }
     match host {
         Some(host) => Ok(Parsed::Launch(Launch {
             host,
             app,
             quit_on_exit,
+            keep_open,
             join: None,
             options,
+            split,
         })),
+        None if split.is_some() => Err("--split-host needs --host and --app".into()),
         None if app.is_some() => Err("--app needs --host".into()),
         None if quit_on_exit => Err("--quit-on-exit needs --host".into()),
+        None if keep_open => Err("--keep-open needs --host".into()),
         None if options.any() => Err("stream options need --host or stream <host> <app>".into()),
         None => Ok(Parsed::Gui),
     }
 }
 
+/// The split screen flags as given.
+#[derive(Default)]
+struct SplitFlags {
+    host: Option<String>,
+    app: Option<String>,
+    layout: Option<String>,
+    share: Option<String>,
+    resolution: Option<String>,
+    bitrate: Option<String>,
+}
+
+/// Reads the split screen flags: none of them, or the second PC and game with the rest optional.
+fn split_target(flags: SplitFlags, first_app: bool) -> Result<Option<SplitTarget>, String> {
+    use nightjar_policy::split_screen::{
+        Layout, SHARE_EVEN, SHARE_MAX, SHARE_MIN, normalize_share,
+    };
+    let SplitFlags {
+        host,
+        app,
+        layout,
+        share,
+        resolution,
+        bitrate,
+    } = flags;
+    let (Some(host), Some(app)) = (host.clone(), app.clone()) else {
+        if host.is_some()
+            || app.is_some()
+            || layout.is_some()
+            || share.is_some()
+            || resolution.is_some()
+            || bitrate.is_some()
+        {
+            return Err("split screen needs both --split-host and --split-app".into());
+        }
+        return Ok(None);
+    };
+    if !first_app {
+        return Err("split screen needs --app for the first side".into());
+    }
+    let layout = match layout.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("side-by-side") | Some("side_by_side") | Some("vertical") => Layout::SideBySide,
+        Some("top-bottom") | Some("top_bottom") | Some("horizontal") => Layout::TopBottom,
+        Some(other) => {
+            return Err(format!(
+                "--split-layout is side-by-side or top-bottom, not {other}"
+            ));
+        }
+    };
+    let share = match share {
+        None => SHARE_EVEN,
+        Some(text) => {
+            let percent: u8 = text
+                .trim_end_matches('%')
+                .parse()
+                .map_err(|_| format!("--split-share takes a percent, not {text}"))?;
+            if !(SHARE_MIN..=SHARE_MAX).contains(&percent) {
+                return Err(format!("--split-share is {SHARE_MIN} to {SHARE_MAX}"));
+            }
+            normalize_share(percent)
+        }
+    };
+    let resolution = match resolution {
+        None => None,
+        Some(text) => {
+            let size = text
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+                .filter(|&(w, h): &(u32, u32)| w >= 320 && h >= 240 && w <= 16384 && h <= 16384);
+            Some(size.ok_or_else(|| {
+                format!("--split-resolution takes a size such as 3840x2160, not {text}")
+            })?)
+        }
+    };
+    let bitrate_kbps = match bitrate {
+        None => 0,
+        Some(text) => text
+            .parse::<u32>()
+            .ok()
+            .filter(|&kbps| kbps <= nightjar_policy::bitrate::MAX_BITRATE_KBPS)
+            .ok_or_else(|| format!("--split-bitrate takes Kbps such as 150000, not {text}"))?,
+    };
+    Ok(Some(SplitTarget {
+        host,
+        app,
+        layout,
+        share,
+        resolution,
+        bitrate_kbps,
+    }))
+}
+
 /// Whether an error that ends Nightjar is shown in a box too. A frontend start only writes it to
 /// stderr and the log: a box could open behind the fullscreen frontend and keep Nightjar open.
 pub fn shows_error_box(launch: Option<&Launch>) -> bool {
-    launch.is_none()
+    launch.is_none_or(|launch| launch.keep_open)
 }
 
 /// Whether this build has a console for the usage text: a Windows release build has none.

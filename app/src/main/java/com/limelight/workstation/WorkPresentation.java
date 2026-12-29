@@ -163,6 +163,18 @@ public final class WorkPresentation {
         }
     }
 
+    /** A picture of this size, in a frame of that one, shows on any external surface of the display. */
+    public void setPicture(long virtualDisplayId, long incarnation, int width, int height,
+                           int frameWidth, int frameHeight) {
+        for (WorkDisplayPresentation presentation : presentations.values()) {
+            if (presentation.virtualDisplay().id == virtualDisplayId) {
+                presentation.surfaceHost().setFrameSize(frameWidth, frameHeight);
+                presentation.surfaceHost().setSurfaceTarget(virtualDisplayId, incarnation,
+                        width, height);
+            }
+        }
+    }
+
     public int mappedDisplayCount() {
         return presentations.size();
     }
@@ -206,7 +218,7 @@ public final class WorkPresentation {
             if (physical == null) continue;
             try {
                 WorkDisplayPresentation presentation = new WorkDisplayPresentation(
-                        activity, physical, entry.getValue());
+                        activity, physical, entry.getValue(), virtualDisplays.indexOf(entry.getValue()) + 1);
                 presentation.setInputRouter(inputRouter);
                 presentation.setSurfaceListener(surfaceListener);
                 presentation.show();
@@ -299,8 +311,9 @@ public final class WorkPresentation {
         private final WorkSurfaceHost surfaceHost;
         private final TextView labelView;
 
+        /** {@code number}: its place on the Displays page, from 1. */
         public WorkDisplayPresentation(@NonNull Context context, @NonNull Display display,
-                                      @NonNull WorkHostState.Display virtualDisplay) {
+                                      @NonNull WorkHostState.Display virtualDisplay, int number) {
             super(context, display);
             this.virtualDisplay = virtualDisplay;
             this.content = new FrameLayout(getContext());
@@ -315,7 +328,7 @@ public final class WorkPresentation {
             this.labelView.setTextColor(Color.WHITE);
             this.labelView.setBackgroundColor(0x66000000);
             this.labelView.setPadding(16, 8, 16, 8);
-            this.labelView.setText(describe(getContext(), virtualDisplay));
+            this.labelView.setText(describe(getContext(), virtualDisplay, number));
             this.content.addView(labelView, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START));
@@ -377,12 +390,12 @@ public final class WorkPresentation {
             return labelView;
         }
 
-        private static String describe(@NonNull Context context, WorkHostState.Display display) {
+        private static String describe(@NonNull Context context, WorkHostState.Display display, int number) {
             return context.getString(
                     display.primary
                             ? R.string.ws_displays_work_label_primary
                             : R.string.ws_displays_work_label,
-                    display.id, display.width, display.height, display.scalePct,
+                    number, display.width, display.height, display.scalePct,
                     WorkSubViews.localizedOrientation(context, display.orientation));
         }
 

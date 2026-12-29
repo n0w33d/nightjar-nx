@@ -11,11 +11,17 @@
 #if TARGET_OS_IPHONE
 
 #import <AVFoundation/AVFoundation.h>
+#if TARGET_OS_TV
+#import <AVKit/AVKit.h>
+#import <CoreMedia/CoreMedia.h>
+#endif
 #import <CoreHaptics/CoreHaptics.h>
 #if !TARGET_OS_TV
 #import <CoreMotion/CoreMotion.h>
+#import <CoreSpotlight/CoreSpotlight.h>
 #endif
 #import <Foundation/Foundation.h>
+#import <GameController/GameController.h>
 #import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
@@ -63,6 +69,12 @@ typedef struct {
 // Display, ProMotion, EDR, Safe Area, Brightness & Orientation
 // ---------------------------------------------------------------------------
 
+// A scene with the app's own window. A connected monitor's scene (ios_bridge/monitor.m) is none.
+static bool nj_ios_is_app_scene(UIScene *scene) {
+    return [scene isKindOfClass:[UIWindowScene class]] &&
+        [scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication];
+}
+
 static UIScreen *nj_ios_screen_for_window(void *ui_window) {
     if (ui_window) {
         UIWindow *win = (__bridge UIWindow *)ui_window;
@@ -72,7 +84,7 @@ static UIScreen *nj_ios_screen_for_window(void *ui_window) {
         }
     }
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
+        if (nj_ios_is_app_scene(scene)) {
             UIWindowScene *ws = (UIWindowScene *)scene;
             if (ws.activationState == UISceneActivationStateForegroundActive && ws.screen) {
                 return ws.screen;
@@ -80,7 +92,7 @@ static UIScreen *nj_ios_screen_for_window(void *ui_window) {
         }
     }
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
+        if (nj_ios_is_app_scene(scene)) {
             UIWindowScene *ws = (UIWindowScene *)scene;
             if (ws.screen) {
                 return ws.screen;
@@ -90,12 +102,12 @@ static UIScreen *nj_ios_screen_for_window(void *ui_window) {
     return nil;
 }
 
-static UIWindow *nj_ios_active_window(void *ui_window) {
+UIWindow *nj_ios_active_window(void *ui_window) {
     if (ui_window) {
         return (__bridge UIWindow *)ui_window;
     }
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
+        if (nj_ios_is_app_scene(scene)) {
             UIWindowScene *ws = (UIWindowScene *)scene;
             for (UIWindow *w in ws.windows) {
                 if (w.isKeyWindow) {
@@ -109,6 +121,33 @@ static UIWindow *nj_ios_active_window(void *ui_window) {
     }
     return nil;
 }
+
+#if TARGET_OS_TV
+// UIKit takes the app switcher snapshot before SDL can draw another frame.
+// Keep the sign-in code covered until the foreground launcher has redrawn.
+void nj_tv_cover_login(bool hide) {
+    static UIView *cover;
+    if (!hide) {
+        [cover removeFromSuperview];
+        cover = nil;
+    } else if (!cover) {
+        UIWindow *window = nj_ios_active_window(NULL);
+        if (!window) return;
+        cover = [[UIView alloc] initWithFrame:window.bounds];
+        cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        cover.backgroundColor = UIColor.blackColor;
+        cover.userInteractionEnabled = NO;
+        [window addSubview:cover];
+    }
+}
+#else
+bool nj_ios_exclude_backup(const char *path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+        return [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+}
+#endif
 
 bool nj_ios_display_info(void *ui_window, NJIosDisplayInfo *out) {
     if (!out) {
@@ -277,6 +316,35 @@ void nj_ios_hold_full_rate(bool hold) {
     holder.link.paused = !hold;
 }
 
+// Keeps the app running for a while after it leaves the front, while `wanted`: iOS then grants some
+// seconds, not minutes. It ends the app if a task is still open when they are over, so the handler
+// closes it. Main thread only, as iOS calls the handler there.
+void nj_ios_finish_in_background(bool wanted) {
+#if TARGET_OS_TV
+    (void)wanted;
+#else
+    static UIBackgroundTaskIdentifier task;
+    static bool open = false;
+    UIApplication *app = UIApplication.sharedApplication;
+    if (wanted == open) {
+        return;
+    }
+    if (!wanted) {
+        open = false;
+        [app endBackgroundTask:task];
+        return;
+    }
+    task = [app beginBackgroundTaskWithName:@"File transfer"
+                          expirationHandler:^{
+                              if (open) {
+                                  open = false;
+                                  [UIApplication.sharedApplication endBackgroundTask:task];
+                              }
+                          }];
+    open = task != UIBackgroundTaskInvalid;
+#endif
+}
+
 // Lets the screen rest while the home screen stands still, and wakes it. `callback_link` is SDL's display
 // link for the app's callbacks (patches/ios-display-rest.patch), which asks for 80 Hz at least on a
 // ProMotion screen, whether a pixel changes or not. Main thread only; cheap when nothing changes.
@@ -366,6 +434,17 @@ bool nj_ios_is_foldable(void *ui_window) {
 }
 
 #endif // !TARGET_OS_TV
+
+// SDL's view while a program that reads the screen runs, else NULL.
+void *nj_ios_screen_reader_view(void *ui_window) {
+    if (!ui_window ||
+        !(UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning() ||
+          UIAccessibilityIsSpeakScreenEnabled())) {
+        return NULL;
+    }
+    UIWindow *window = (__bridge UIWindow *)ui_window;
+    return (__bridge void *)window.rootViewController.viewIfLoaded;
+}
 
 bool nj_ios_reduces_motion(void) {
     @autoreleasepool {
@@ -558,6 +637,56 @@ void nj_ios_request_orientation(void *ui_window, int32_t mode) {
 #endif // !TARGET_OS_TV
 
 // ---------------------------------------------------------------------------
+// Apple TV: the HDR display mode
+// ---------------------------------------------------------------------------
+
+#if TARGET_OS_TV
+void nj_tv_display(void *ui_window, bool *eligible, bool *matching, float *headroom) {
+    UIWindow *window = (__bridge UIWindow *)ui_window;
+    *eligible = AVPlayer.eligibleForHDRPlayback;
+    *matching = window.avDisplayManager.isDisplayCriteriaMatchingEnabled;
+    *headroom = (float)window.screen.currentEDRHeadroom;
+}
+
+// Asks for HDR10 at the rate the screen runs now, or gives the mode back. tvOS honors it only as
+// its Match Content settings allow.
+bool nj_tv_set_hdr(void *ui_window, bool hdr) {
+    UIWindow *window = (__bridge UIWindow *)ui_window;
+    if (!window) {
+        return false;
+    }
+    if (!hdr) {
+        window.avDisplayManager.preferredDisplayCriteria = nil;
+        return true;
+    }
+    NSDictionary *colour = @{
+        (__bridge id)kCMFormatDescriptionExtension_ColorPrimaries :
+            (__bridge id)kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+        (__bridge id)kCMFormatDescriptionExtension_TransferFunction :
+            (__bridge id)kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+        (__bridge id)kCMFormatDescriptionExtension_YCbCrMatrix :
+            (__bridge id)kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+    };
+    CMVideoFormatDescriptionRef format = NULL;
+    OSStatus status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_HEVC, 3840, 2160,
+                                                     (__bridge CFDictionaryRef)colour, &format);
+    if (status != noErr) {
+        fprintf(stderr, "nightjar: Apple TV HDR: no format description (%d)\n", (int)status);
+        return false;
+    }
+    AVDisplayCriteria *criteria =
+        [[AVDisplayCriteria alloc] initWithRefreshRate:(float)window.screen.maximumFramesPerSecond
+                                     formatDescription:format];
+    CFRelease(format);
+    if (!criteria) {
+        return false;
+    }
+    window.avDisplayManager.preferredDisplayCriteria = criteria;
+    return true;
+}
+#endif // TARGET_OS_TV
+
+// ---------------------------------------------------------------------------
 // AVAudioSession, Mic Permission, Interruption & Route Change Tracking
 // ---------------------------------------------------------------------------
 
@@ -567,6 +696,62 @@ static _Atomic bool g_audio_session_wanted = false;
 // Counts every configuration, the end of the session and its return after an interruption, so an
 // older retry stops.
 static _Atomic unsigned g_audio_session_gen = 0;
+#if !TARGET_OS_TV
+// True while the active stream uses the microphone with Bluetooth HFP disabled, so route changes
+// and interruption recovery keep the built-in microphone pinned whenever no wired headset or USB
+// microphone is connected, while stereo audio stays on A2DP.
+static _Atomic bool g_audio_prefer_builtin_mic = false;
+
+static void nj_ios_audio_clear_preferred_input(AVAudioSession *session) {
+    if (session.preferredInput != nil) {
+        NSError *err = nil;
+        if (![session setPreferredInput:nil error:&err]) {
+            NSLog(@"Nightjar AVAudioSession setPreferredInput(nil) failed: %@", err);
+        }
+    }
+}
+
+static void nj_ios_audio_apply_preferred_input(
+    AVAudioSession *session,
+    bool prefer_builtin,
+    bool skip_if_preferred
+) {
+    if (!prefer_builtin) {
+        nj_ios_audio_clear_preferred_input(session);
+        return;
+    }
+    AVAudioSessionPortDescription *builtin_mic = nil;
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        AVAudioSessionPort type = port.portType;
+        if ([type isEqualToString:AVAudioSessionPortHeadsetMic] ||
+            [type isEqualToString:AVAudioSessionPortUSBAudio]) {
+            // Preserve plugged-in wired headset and USB-C microphones by clearing any built-in
+            // override so iOS routes input to the external wired/USB microphone normally.
+            nj_ios_audio_clear_preferred_input(session);
+            return;
+        }
+        if (builtin_mic == nil && [type isEqualToString:AVAudioSessionPortBuiltInMic]) {
+            builtin_mic = port;
+        }
+    }
+    if (builtin_mic == nil) {
+        return;
+    }
+    bool already_preferred = [session.preferredInput.UID isEqualToString:builtin_mic.UID];
+    AVAudioSessionPortDescription *current_input = session.currentRoute.inputs.firstObject;
+    bool active_is_builtin =
+        [current_input.portType isEqualToString:AVAudioSessionPortBuiltInMic];
+    // Avoid re-triggering AVAudioSessionRouteChangeNotification when the built-in mic
+    // is already preferred and active (or on our own override notification).
+    if (already_preferred && (active_is_builtin || skip_if_preferred)) {
+        return;
+    }
+    NSError *err = nil;
+    if (![session setPreferredInput:builtin_mic error:&err]) {
+        NSLog(@"Nightjar AVAudioSession setPreferredInput(built-in mic) failed: %@", err);
+    }
+}
+#endif
 
 // A call that goes on refuses the session when the app returns, and its end tells nothing to a
 // session that was never active. Asks again every two seconds until the sound is ours or no longer
@@ -576,7 +761,7 @@ static void nj_ios_audio_ask_again(unsigned gen) {
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
         ^{
-            if (gen != atomic_load(&g_audio_session_gen)) {
+            if (gen != atomic_load(&g_audio_session_gen) || !atomic_load(&g_audio_session_wanted)) {
                 return;
             }
             AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -588,8 +773,13 @@ static void nj_ios_audio_ask_again(unsigned gen) {
                        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                              error:nil];
             } else {
-                atomic_store(&g_audio_interrupted, false);
+#if !TARGET_OS_TV
+                if (atomic_load(&g_audio_prefer_builtin_mic)) {
+                    nj_ios_audio_apply_preferred_input(session, true, false);
+                }
+#endif
                 atomic_fetch_add(&g_audio_route_gen, 1);
+                atomic_store(&g_audio_interrupted, false);
             }
         });
 }
@@ -609,22 +799,44 @@ static void nj_ios_install_audio_observers(void) {
             if (type == AVAudioSessionInterruptionTypeBegan) {
                 atomic_store(&g_audio_interrupted, true);
             } else if (type == AVAudioSessionInterruptionTypeEnded) {
-                atomic_store(&g_audio_interrupted, false);
                 if (atomic_load(&g_audio_session_wanted)) {
-                    NSError *err = nil;
-                    if ([[AVAudioSession sharedInstance] setActive:YES error:&err]) {
-                        // The sound is back: a retry that still waits would open it a second time.
-                        atomic_fetch_add(&g_audio_session_gen, 1);
+                    // A second interruption can still own the output. Retry just as at launch,
+                    // and let the successful activation tell the output when to reopen.
+                    unsigned gen = atomic_fetch_add(&g_audio_session_gen, 1) + 1;
+                    AVAudioSession *session = [AVAudioSession sharedInstance];
+                    if (![session setActive:YES error:nil]) {
+                        nj_ios_audio_ask_again(gen);
+                        return;
                     }
+#if !TARGET_OS_TV
+                    if (atomic_load(&g_audio_prefer_builtin_mic)) {
+                        nj_ios_audio_apply_preferred_input(session, true, false);
+                    }
+#endif
                     atomic_fetch_add(&g_audio_route_gen, 1);
                 }
+                // Last: setActive can wait, and until then the output has a reason to be silent.
+                atomic_store(&g_audio_interrupted, false);
             }
         }];
         [nc addObserverForName:AVAudioSessionRouteChangeNotification
                         object:nil
                          queue:nil
                     usingBlock:^(NSNotification *note) {
+#if !TARGET_OS_TV
+            if (atomic_load(&g_audio_session_wanted) &&
+                atomic_load(&g_audio_prefer_builtin_mic)) {
+                NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+                AVAudioSessionRouteChangeReason reason = reasonNum
+                    ? (AVAudioSessionRouteChangeReason)reasonNum.unsignedIntegerValue
+                    : AVAudioSessionRouteChangeReasonUnknown;
+                bool is_override = (reason == AVAudioSessionRouteChangeReasonOverride);
+                nj_ios_audio_apply_preferred_input(
+                    [AVAudioSession sharedInstance], true, is_override);
+            }
+#else
             (void)note;
+#endif
             atomic_fetch_add(&g_audio_route_gen, 1);
         }];
     });
@@ -646,7 +858,11 @@ bool nj_ios_audio_configure(bool with_mic, bool allow_bluetooth) {
         AVAudioSessionCategory category = with_mic
             ? AVAudioSessionCategoryPlayAndRecord
             : AVAudioSessionCategoryPlayback;
-        AVAudioSessionMode mode = with_mic
+        // AVAudioSessionModeVoiceChat implicitly enables AllowBluetooth (HFP), which degrades
+        // AirPods/Bluetooth headsets from A2DP stereo to mono call audio even when AllowBluetooth
+        // is omitted. Use ModeVoiceChat only when Bluetooth mic routing is explicitly enabled;
+        // otherwise keep ModeDefault with AllowBluetoothA2DP and pin the built-in mic.
+        AVAudioSessionMode mode = (with_mic && allow_bluetooth)
             ? AVAudioSessionModeVoiceChat
             : AVAudioSessionModeDefault;
         AVAudioSessionCategoryOptions opts = 0;
@@ -660,11 +876,21 @@ bool nj_ios_audio_configure(bool with_mic, bool allow_bluetooth) {
 #pragma clang diagnostic pop
             }
         }
+        bool prefer_builtin = with_mic && !allow_bluetooth;
+        // Clear before setCategory so any synchronous route-change notification fired while
+        // switching away from built-in mic preference does not re-pin it.
+        if (!prefer_builtin) {
+            atomic_store(&g_audio_prefer_builtin_mic, false);
+        }
 #endif
         if (![session setCategory:category mode:mode options:opts error:&err]) {
             NSLog(@"Nightjar AVAudioSession setCategory failed: %@", err);
             return false;
         }
+#if !TARGET_OS_TV
+        atomic_store(&g_audio_prefer_builtin_mic, prefer_builtin);
+        nj_ios_audio_apply_preferred_input(session, prefer_builtin, false);
+#endif
         [session setPreferredSampleRate:48000.0 error:nil];
         [session setPreferredIOBufferDuration:0.005 error:nil];
         // Wanted even while a call or Siri still holds the sound: the end of the interruption can
@@ -685,16 +911,38 @@ void nj_ios_audio_deactivate(void) {
     @autoreleasepool {
         atomic_store(&g_audio_session_wanted, false);
         atomic_fetch_add(&g_audio_session_gen, 1);
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+#if !TARGET_OS_TV
+        atomic_store(&g_audio_prefer_builtin_mic, false);
+        nj_ios_audio_apply_preferred_input(session, false, false);
+#endif
         NSError *err = nil;
-        [[AVAudioSession sharedInstance]
-            setActive:NO
-          withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                error:&err];
+        [session setActive:NO
+               withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                     error:&err];
     }
 }
 
 uint64_t nj_ios_audio_route_generation(void) {
     return atomic_load(&g_audio_route_gen);
+}
+
+// The numbers of `ios_bridge::audio_route`.
+int32_t nj_ios_audio_route(void) {
+    @autoreleasepool {
+        AVAudioSessionPortDescription *port =
+            [AVAudioSession sharedInstance].currentRoute.outputs.firstObject;
+        if (!port) return 0;
+        AVAudioSessionPort type = port.portType;
+        if ([type isEqualToString:AVAudioSessionPortHeadphones]) return 1;
+        if ([type isEqualToString:AVAudioSessionPortBuiltInSpeaker] ||
+            [type isEqualToString:AVAudioSessionPortBuiltInReceiver]) return 2;
+        if ([type isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+            [type isEqualToString:AVAudioSessionPortBluetoothLE] ||
+            [type isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+            [type isEqualToString:AVAudioSessionPortUSBAudio]) return 0;
+        return 3;
+    }
 }
 
 bool nj_ios_audio_is_interrupted(void) {
@@ -717,6 +965,46 @@ void nj_ios_request_mic_permission(void) {
 void nj_ios_request_mic_permission(void) {
 }
 #endif // !TARGET_OS_TV
+
+// ---------------------------------------------------------------------------
+// DualSense triggers
+// ---------------------------------------------------------------------------
+
+// `mode`: 0 off, 1 resistance at each position, 2 a weapon's pull (start, end, strength), 3 vibration
+// at each position (gamepad/trigger_modes.rs). `gc_controller` is SDL's GCController or NULL. False when
+// the framework has no DualSense there.
+bool nj_ios_set_trigger(
+    void *gc_controller, bool left, int32_t mode, const float *values, size_t count, float frequency) {
+    @autoreleasepool {
+        GCController *controller = (__bridge GCController *)gc_controller;
+        GCExtendedGamepad *gamepad = controller.extendedGamepad;
+        if (![gamepad isKindOfClass:[GCDualSenseGamepad class]]) {
+            return false;
+        }
+        GCDualSenseGamepad *dualsense = (GCDualSenseGamepad *)gamepad;
+        GCDualSenseAdaptiveTrigger *trigger = left ? dualsense.leftTrigger : dualsense.rightTrigger;
+        if (mode == 1) {
+            GCDualSenseAdaptiveTriggerPositionalResistiveStrengths strengths = {0};
+            if (count * sizeof(float) == sizeof(strengths.values)) {
+                memcpy(strengths.values, values, sizeof(strengths.values));
+                [trigger setModeFeedbackWithResistiveStrengths:strengths];
+                return true;
+            }
+        } else if (mode == 2 && count == 3) {
+            [trigger setModeWeaponWithStartPosition:values[0] endPosition:values[1] resistiveStrength:values[2]];
+            return true;
+        } else if (mode == 3) {
+            GCDualSenseAdaptiveTriggerPositionalAmplitudes amplitudes = {0};
+            if (count * sizeof(float) == sizeof(amplitudes.values)) {
+                memcpy(amplitudes.values, values, sizeof(amplitudes.values));
+                [trigger setModeVibrationWithAmplitudes:amplitudes frequency:frequency];
+                return true;
+            }
+        }
+        [trigger setModeOff];
+        return true;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // CoreHaptics (Device Rumble + Audio-to-Haptics + On-Screen Control Taps)
@@ -1344,16 +1632,8 @@ float nj_ios_keyboard_height(void) {
 #endif // !TARGET_OS_TV
 
 #if !TARGET_OS_TV
-bool nj_ios_share_file(void *ui_window, const char *path) {
-    (void)ui_window;
-    if (!path || path[0] == '\0') {
-        return false;
-    }
-    NSString *nsPath = [NSString stringWithUTF8String:path];
-    if (!nsPath) {
-        return false;
-    }
-    NSURL *url = [NSURL fileURLWithPath:nsPath];
+static bool nj_ios_share_item(id item) {
+    if (!item) return false;
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             // Re-query the active UIWindow on the main thread rather than capturing raw void* across async.
@@ -1366,7 +1646,7 @@ bool nj_ios_share_file(void *ui_window, const char *path) {
                 return;
             }
             UIActivityViewController *activity =
-                [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+                [[UIActivityViewController alloc] initWithActivityItems:@[item] applicationActivities:nil];
             if (activity.popoverPresentationController) {
                 activity.popoverPresentationController.sourceView = vc.view;
                 activity.popoverPresentationController.sourceRect =
@@ -1376,6 +1656,18 @@ bool nj_ios_share_file(void *ui_window, const char *path) {
         }
     });
     return true;
+}
+
+bool nj_ios_share_file(void *ui_window, const char *path) {
+    (void)ui_window;
+    NSString *file = path ? [NSString stringWithUTF8String:path] : nil;
+    return file.length && nj_ios_share_item([NSURL fileURLWithPath:file]);
+}
+
+bool nj_ios_share_link(const char *text) {
+    // A custom URL as plain text works with Copy, Notes and messaging extensions.
+    NSString *link = text ? [NSString stringWithUTF8String:text] : nil;
+    return link.length && nj_ios_share_item(link);
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,6 +1779,145 @@ void nj_ios_pick_files(const char *extension, bool many, NJIosFilesPicked done, 
 }
 
 // ---------------------------------------------------------------------------
+// Games in the device's own search (Spotlight)
+// ---------------------------------------------------------------------------
+
+static NSString *const kNJSearchDomain = @"games";
+// Which list is the newest: deleting the one of before ends later, on a queue of the system's.
+static _Atomic uint64_t g_search_turn = 0;
+
+static os_unfair_lock g_search_lock = OS_UNFAIR_LOCK_INIT;
+static NSString *g_search_press = nil;
+
+static CSSearchableIndex *nj_ios_search_index(void) {
+    static CSSearchableIndex *index = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Readable once the device was unlocked after its start, as the search itself is.
+        index = [[CSSearchableIndex alloc]
+                 initWithName:@"nightjar-games"
+              protectionClass:NSFileProtectionCompleteUntilFirstUserAuthentication];
+    });
+    return index;
+}
+
+// `games`: a JSON array of {"link", "title", "pc"}, in place of what the search holds.
+void nj_ios_search_show(const char *games) {
+    @autoreleasepool {
+        if (!games || !CSSearchableIndex.isIndexingAvailable) {
+            return;
+        }
+        id parsed = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:games length:strlen(games)]
+                                                    options:0
+                                                      error:NULL];
+        NSMutableArray<CSSearchableItem *> *items = [NSMutableArray array];
+        if ([parsed isKindOfClass:NSArray.class]) {
+            for (NSDictionary *game in (NSArray *)parsed) {
+                CSSearchableItemAttributeSet *shown =
+                    [[CSSearchableItemAttributeSet alloc] initWithContentType:UTTypeItem];
+                shown.title = game[@"title"];
+                shown.contentDescription = game[@"pc"];
+                CSSearchableItem *item = [[CSSearchableItem alloc] initWithUniqueIdentifier:game[@"link"]
+                                                                           domainIdentifier:kNJSearchDomain
+                                                                               attributeSet:shown];
+                // The app takes its games away itself; without this they go after a month.
+                item.expirationDate = NSDate.distantFuture;
+                [items addObject:item];
+            }
+        }
+        uint64_t mine = atomic_fetch_add(&g_search_turn, 1) + 1;
+        CSSearchableIndex *index = nj_ios_search_index();
+        [index deleteSearchableItemsWithDomainIdentifiers:@[ kNJSearchDomain ]
+                                        completionHandler:^(NSError *error) {
+            if (error || items.count == 0 || atomic_load(&g_search_turn) != mine) {
+                return;
+            }
+            [index indexSearchableItems:items completionHandler:nil];
+        }];
+    }
+}
+
+static bool nj_ios_keep_search_press(NSUserActivity *activity) {
+    if (![activity.activityType isEqualToString:CSSearchableItemActionType]) {
+        return false;
+    }
+    id link = activity.userInfo[CSSearchableItemActivityIdentifier];
+    if (![link isKindOfClass:NSString.class]) {
+        return false;
+    }
+    os_unfair_lock_lock(&g_search_lock);
+    g_search_press = [link copy];
+    os_unfair_lock_unlock(&g_search_lock);
+    return true;
+}
+
+size_t nj_ios_search_take_press(char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    os_unfair_lock_lock(&g_search_lock);
+    NSString *link = g_search_press;
+    g_search_press = nil;
+    os_unfair_lock_unlock(&g_search_lock);
+    const char *text = link.UTF8String;
+    size_t len = text ? strlen(text) : 0;
+    // Half a link is none.
+    if (len == 0 || len >= cap) {
+        return 0;
+    }
+    memcpy(buf, text, len + 1);
+    return len;
+}
+
+static BOOL nj_ios_app_continue(id self, SEL selector, UIApplication *app, NSUserActivity *activity,
+                                void (^restore)(NSArray *)) {
+    (void)self;
+    (void)selector;
+    (void)app;
+    (void)restore;
+    return nj_ios_keep_search_press(activity);
+}
+
+static void nj_ios_scene_continue(id self, SEL selector, UIScene *scene, NSUserActivity *activity) {
+    (void)self;
+    (void)selector;
+    (void)scene;
+    nj_ios_keep_search_press(activity);
+}
+
+typedef void (*NJSceneConnect)(id, SEL, UIScene *, UISceneSession *, UISceneConnectionOptions *);
+static NJSceneConnect g_scene_connect = NULL;
+
+static void nj_ios_scene_connect(id self, SEL selector, UIScene *scene, UISceneSession *session,
+                                 UISceneConnectionOptions *options) {
+    // A press that starts the app comes along here, and not in scene:continueUserActivity:.
+    for (NSUserActivity *activity in options.userActivities) {
+        nj_ios_keep_search_press(activity);
+    }
+    g_scene_connect(self, selector, scene, session, options);
+}
+
+// SDL's delegates pass on links and files, but no search press. This runs before main, because
+// UIKit asks its delegate what it can do when it gets it. A later SDL that takes them itself keeps
+// its own methods: class_addMethod replaces none.
+__attribute__((constructor)) static void nj_ios_follow_search(void) {
+    Class app = objc_getClass("SDLUIKitDelegate");
+    if (app) {
+        class_addMethod(app, @selector(application:continueUserActivity:restorationHandler:),
+                        (IMP)nj_ios_app_continue, "B@:@@@?");
+    }
+    Class scene = objc_getClass("SDLUIKitSceneDelegate");
+    if (scene) {
+        class_addMethod(scene, @selector(scene:continueUserActivity:), (IMP)nj_ios_scene_continue, "v@:@@");
+        Method connect = class_getInstanceMethod(scene, @selector(scene:willConnectToSession:options:));
+        if (connect) {
+            g_scene_connect = (NJSceneConnect)method_getImplementation(connect);
+            method_setImplementation(connect, (IMP)nj_ios_scene_connect);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Apple Pencil Double-Tap Interaction
 // ---------------------------------------------------------------------------
 
@@ -1511,6 +1942,8 @@ static __weak UIView *g_pencil_view = nil;
 
 void nj_ios_install_pencil_interaction(void *ui_window) {
     @autoreleasepool {
+        // Taps made in the launcher since the last stream are not this PC's.
+        atomic_store(&g_pencil_taps, 0);
         UIWindow *win = nj_ios_active_window(ui_window);
         UIView *view = win.rootViewController.view;
         if (!view) {
@@ -1544,6 +1977,16 @@ bool nj_ios_share_file(void *ui_window, const char *path) {
     (void)ui_window;
     (void)path;
     return false;
+}
+
+void nj_ios_search_show(const char *games) {
+    (void)games;
+}
+
+size_t nj_ios_search_take_press(char *buf, size_t cap) {
+    (void)buf;
+    (void)cap;
+    return 0;
 }
 
 void nj_ios_install_pencil_interaction(void *ui_window) {
@@ -1605,7 +2048,9 @@ static _Atomic int32_t g_qr_problem = 0;
 
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     [cancel setTitle:self.cancelTitle forState:UIControlStateNormal];
-    cancel.titleLabel.font = [UIFont boldSystemFontOfSize:17.0];
+    cancel.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    cancel.titleLabel.adjustsFontForContentSizeCategory = YES;
+    cancel.titleLabel.numberOfLines = 0;
     [cancel setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     cancel.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.75];
     cancel.layer.cornerRadius = 12.0;
@@ -1615,8 +2060,9 @@ static _Atomic int32_t g_qr_problem = 0;
     [NSLayoutConstraint activateConstraints:@[
         [cancel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16.0],
         [cancel.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16.0],
+        [cancel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16.0],
         [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:88.0],
-        [cancel.heightAnchor constraintEqualToConstant:44.0],
+        [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
     ]];
 
 #if !TARGET_OS_SIMULATOR
@@ -2251,6 +2697,39 @@ bool nj_ios_keychain_read(const char *key, uint8_t **out_data, size_t *out_len) 
             return false;
         }
         return nj_ios_copy_out((__bridge_transfer NSData *)result, out_data, out_len);
+    }
+}
+
+// Calls `work` once on the main queue, after what already waits there.
+void nj_ios_on_main(void (*work)(void)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        work();
+    });
+}
+
+// Calls `moved` on the main queue (GCController's default for its handlers) when a button or stick of
+// a controller changes. SDL only reads the controllers when asked, so nothing else tells of input. SDL
+// does not set this handler itself. The Siri Remote has no extended gamepad and is left out.
+void nj_ios_watch_pads(void (*moved)(void)) {
+    static id connected = nil;
+    if (connected) {
+        return;
+    }
+    void (^watch)(GCController *) = ^(GCController *controller) {
+        controller.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gamepad, GCControllerElement *element) {
+            (void)gamepad;
+            (void)element;
+            moved();
+        };
+    };
+    connected = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification
+                                                                  object:nil
+                                                                   queue:nil
+                                                              usingBlock:^(NSNotification *note) {
+                                                                  watch((GCController *)note.object);
+                                                              }];
+    for (GCController *controller in [GCController controllers]) {
+        watch(controller);
     }
 }
 

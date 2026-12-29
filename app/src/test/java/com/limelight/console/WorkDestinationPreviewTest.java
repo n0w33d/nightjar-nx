@@ -16,7 +16,6 @@ import static org.junit.Assert.assertTrue;
 import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
-import android.content.Intent;
 import android.graphics.Rect;
 import android.preference.PreferenceManager;
 import android.util.DisplayMetrics;
@@ -29,8 +28,6 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 
-import com.limelight.AppView;
-import com.limelight.AppViewLifecycleTest.Library;
 import com.limelight.PcViewLifecycleTest;
 import com.limelight.R;
 import com.limelight.nativeapi.HostEndpoint;
@@ -52,12 +49,10 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
-import org.robolectric.util.ReflectionHelpers;
 
 import java.io.File;
 import java.io.IOException;
@@ -93,7 +88,7 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
     private HomeDestinations open(HomeShellTest.Home screen, ComputerDetails... pcs) throws Exception {
         for (ComputerDetails pc : pcs) capabilities(pc, true, true);
         showHostsOnHome(screen, temporary.newFolder(), invalidated, pcs);
-        screen.findViewById(R.id.home_work).performClick();
+        screen.findViewById(R.id.shell_work).performClick();
         HomeDestinations destinations = destinationsOf(screen);
         assertTrue(destinations.showingWork());
         assertTrue(screen.findViewById(R.id.home_work_status).isShown());
@@ -173,7 +168,6 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
         gaming.runningGameUuid = "g7";
         context.getSharedPreferences("home_destinations", Context.MODE_PRIVATE).edit()
                 .putBoolean(gaming.uuid, true).commit();
-        Intent switched;
         try (var controller = home()) {
             HomeShellTest.Home screen = controller.get();
             WorkDestinationView work = open(screen, studio, gaming).workView();
@@ -194,30 +188,19 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
                 }
             }
             assertFalse(sheet.isOpen());
-            switched = nextStarted(screen);
-            assertNotNull(switched);
-            assertEquals(AppView.class.getName(), switched.getComponent().getClassName());
-            assertEquals(gaming.uuid, switched.getStringExtra(AppView.UUID_EXTRA));
+            assertNull(nextStarted(screen));
             assertTrue(screen.woken.isEmpty());
-        }
-        try (var controller = Robolectric.buildActivity(Library.class, switched.setClass(context, Library.class))
-                .setup().visible()) {
-            Library screen = controller.get();
-            ReflectionHelpers.setField(screen, "computer", gaming);
-            ReflectionHelpers.setField(screen, "managerBinder", WorkDestinationTest.trackingBinder(invalidated, gaming));
-            Object chrome = ReflectionHelpers.getField(screen, "viewChrome");
-            ReflectionHelpers.callInstanceMethod(chrome, "updateDestinations");
-            assertTrue(destinationsOf(chrome).showingWork());
-            assertEquals(gaming.name, destinationsOf(chrome).workView().titleView().getText().toString());
-            capture(screen, "phone-switched-library");
-            HomeDestinations library = destinationsOf(chrome);
-            library.setBindingFactory((activity, handle) ->
+            assertTrue(destinationsOf(screen).showingWork());
+            assertEquals(gaming.name, work.titleView().getText().toString());
+            capture(screen, "phone-switched-pc");
+            HomeDestinations switched = destinationsOf(screen);
+            switched.setBindingFactory((activity, handle) ->
                     WorkspaceBindings.fake(activity, handle, action -> SAVED_WORKSPACE));
-            library.workspaceChanged(gaming.uuid, 82);
+            switched.workspaceChanged(gaming.uuid, 82);
             capture(screen, "phone-fixture-workspace");
-            WorkDestinationTest.panelButton(library.workView(), R.string.ws_rename).performClick();
+            WorkDestinationTest.panelButton(switched.workView(), R.string.ws_rename).performClick();
             capture(screen, "phone-fixture-rename");
-            WorkDestinationTest.panelButton(library.workView(), R.string.ws_cancel).performClick();
+            WorkDestinationTest.panelButton(switched.workView(), R.string.ws_cancel).performClick();
             assertNull(nextStarted(screen));
         }
     }
@@ -272,7 +255,7 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
             ComputerDetails pc = nativeHost("studio", "Studio PC", true);
             HomeDestinations destinations = open(screen, pc);
             ScreenShots.fit(screen, 1920, 1080);
-            assertTrue(screen.findViewById(R.id.home_work).requestFocusFromTouch());
+            assertTrue(screen.findViewById(R.id.shell_work).requestFocusFromTouch());
             WorkDestinationTest.press(screen, KeyEvent.KEYCODE_DPAD_DOWN);
             assertTrue(destinations.workView().detailsButton().hasFocus());
             capture(screen, "tv-details-focus");
@@ -280,7 +263,7 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
             assertTrue(destinations.workView().refreshButton().hasFocus());
             capture(screen, "tv-refresh-focus");
             capabilities(pc, false, true);
-            assertTrue(screen.findViewById(R.id.home_pc).hasFocus());
+            assertTrue(screen.findViewById(R.id.shell_home).hasFocus());
             capture(screen, "tv-revoked");
             capabilities(pc, true, true);
             assertTrue(destinations.showingWork());
@@ -304,7 +287,7 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
             assertTrue(destinations.workView().gamesButton().requestFocus());
             WorkDestinationTest.press(screen, KeyEvent.KEYCODE_DPAD_CENTER);
             capture(screen, "tv-games-focus");
-            assertTrue(screen.findViewById(R.id.home_games).hasFocus());
+            assertTrue(screen.findViewById(R.id.shell_home).hasFocus());
         }
     }
 
@@ -393,6 +376,59 @@ public class WorkDestinationPreviewTest extends HomeShellCase {
             invited.requestRectangleOnScreen(new Rect(0, 0, invited.getWidth(), invited.getHeight()), true);
             capture(screen, name + "-viewers");
         }
+    }
+
+    /** Every section of a running session, each from its first line. */
+    private void sections(String name) throws Exception {
+        try (var controller = home()) {
+            HomeShellTest.Home screen = controller.get();
+            ComputerDetails pc = nativeHost("studio", "Studio PC", true);
+            HomeDestinations destinations = open(screen, pc);
+            WorkDestinationView work = destinations.workView();
+            NativeApiFixtures.FakeTransport transport = new NativeApiFixtures.FakeTransport();
+            WorkHostState state = connectedWork(pc, transport);
+            state.applyAppsJson(Json.parseObject("{\"revision\":4,\"generation\":2,\"request_id\":3,\"apps\":["
+                    + "{\"app_id\":101,\"state\":\"running\",\"presentation\":1},{\"app_id\":202,\"state\":\"closed\"}]}"));
+            state.applyManageJson(Json.parseObject("{\"revision\":6,\"generation\":2,\"request_id\":3,"
+                    + "\"processes\":[{\"pid\":4298,\"created_unix_ms\":1792303200100,\"kind\":\"app\"}],"
+                    + "\"peripherals\":[{\"id\":11,\"class\":\"playback\",\"attached\":true}]}"));
+            state.applyDisplaysJson(Json.parseObject("{\"revision\":5,\"generation\":2,\"request_id\":3,\"displays\":["
+                    + "{\"id\":1,\"x\":0,\"y\":0,\"width\":1920,\"height\":1080,\"scale_pct\":100,"
+                    + "\"orientation\":\"landscape\",\"primary\":true}]}"));
+            state.setResourceProfile(WorkHostState.ResourceProfile.CUSTOM);
+            destinations.setBindingFactory((activity, handle) ->
+                    WorkspaceBindings.fake(activity, handle, action -> SAVED_WORKSPACE));
+            destinations.workspaceChanged(pc.uuid, 41);
+            work.bindHostState(state);
+            DisplayMetrics size = screen.getResources().getDisplayMetrics();
+            ScreenShots.fit(screen, size.widthPixels, size.heightPixels);
+            capture(screen, name + "-top");
+            WorkSubViews subViews = work.workSubViews();
+            for (String tab : List.of(WorkSubViews.TAB_OVERVIEW, WorkSubViews.TAB_APPLICATIONS, WorkSubViews.TAB_DISPLAYS,
+                    WorkSubViews.TAB_DEVICES, WorkSubViews.TAB_PERFORMANCE)) {
+                subViews.selectTab(tab);
+                ScreenShots.fit(screen, size.widthPixels, size.heightPixels);
+                subViews.requestRectangleOnScreen(new Rect(0, 0, subViews.getWidth(), size.heightPixels), true);
+                capture(screen, name + "-" + tab.toLowerCase(java.util.Locale.ROOT));
+                assertTrue(subViews.tabButton(tab).isSelected());
+            }
+        }
+    }
+
+    @Test @Config(qualifiers = PHONE + "-night-xhdpi")
+    public void phoneSections() throws Exception {
+        sections("phone-sections");
+    }
+
+    @Test @Config(qualifiers = "de-" + PHONE + "-notnight-xhdpi")
+    public void phoneSectionsGerman() throws Exception {
+        RuntimeEnvironment.setFontScale(1.3f);
+        sections("phone-sections-de");
+    }
+
+    @Test @Config(qualifiers = HANDHELD + "-television-night-xhdpi")
+    public void tvSections() throws Exception {
+        sections("tv-sections");
     }
 
     @Test @Config(qualifiers = PHONE + "-night-xhdpi")

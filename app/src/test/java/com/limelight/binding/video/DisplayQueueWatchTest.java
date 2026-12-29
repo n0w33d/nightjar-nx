@@ -7,7 +7,7 @@ import java.util.List;
 
 import static org.junit.Assert.*;
 
-// Nightjar #7: a display that keeps a frame too many waiting for minutes in Lowest latency and Balanced.
+// Nightjar #7: a display that keeps a frame too many waiting for minutes in Low latency and Balanced.
 public class DisplayQueueWatchTest {
     private static final long REFRESH_NS = 16_683_000L;
     private static final long MS = 1_000_000L;
@@ -121,7 +121,7 @@ public class DisplayQueueWatchTest {
 
     @Test
     public void theWaitThatClockDriftAddsWithinOneRefreshNeverDrops() {
-        // Lowest latency with the host 45 ppm faster than the display: drift staying under the
+        // Low latency with the host 45 ppm faster than the display: drift staying under the
         // 3/4-refresh over-floor threshold never triggers a spurious over-floor drop.
         Display display = new Display();
         for (int cycle = 0; cycle < 2; cycle++) {
@@ -268,5 +268,35 @@ public class DisplayQueueWatchTest {
         assertTrue(display.events.toString(), display.said("down by at least half a refresh"));
         display.show(60, 60 * MS);
         assertEquals(1, display.drops);
+    }
+
+    /**
+     * nightjar#450: frames planned for their refresh and shown a fixed way later, through the statistics as the
+     * decoder's callback brings them. {@code hold} is how long each frame waits in the app before its hand-off.
+     */
+    private static int dropsWithAHold(boolean relativeOnly, java.util.function.IntToLongFunction hold) {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        DisplayQueueWatch watch = new DisplayQueueWatch();
+        watch.configure(true, REFRESH_NS, relativeOnly);
+        stats.setDisplayQueueWatch(watch);
+        int drops = 0;
+        for (int i = 0; i < 60 * 60; i++) {
+            long planNs = 100_000 * MS + i * REFRESH_NS, readyNs = planNs - 40 * MS, shownNs = planNs + 30 * MS;
+            stats.onFrameReceived(readyNs - 3 * MS);
+            stats.onDecoderInput(i + 1, i + 1, readyNs - 3 * MS, readyNs - 2 * MS, readyNs - MS, (char) 0);
+            stats.onDecoderOutput(0, i + 1, readyNs);
+            stats.onOutputHandedOff(0, readyNs, readyNs + hold.applyAsLong(i), planNs, true);
+            stats.onFrameRendered(i + 1, shownNs, shownNs + MS);
+            if (watch.takeDrop(shownNs)) drops++;
+        }
+        return drops;
+    }
+
+    @Test
+    public void inSmoothestTheAppsOwnHoldIsNoQueue() {
+        // The reserve goes after 20 seconds: from then on frames are handed over a refresh sooner before their turn.
+        java.util.function.IntToLongFunction reserveGoes = i -> i < 20 * 60 ? REFRESH_NS + 5 * MS : 5 * MS;
+        assertEquals("Smoothest", 0, dropsWithAHold(true, reserveGoes));
+        assertTrue("Balanced measures from the hand-off as before", dropsWithAHold(false, reserveGoes) > 0);
     }
 }

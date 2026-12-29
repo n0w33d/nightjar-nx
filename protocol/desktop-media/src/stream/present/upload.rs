@@ -178,7 +178,62 @@ pub(super) fn native_picture_route(kind: NativePictureKind, color_trc: i32) -> N
     }
 }
 
+/// The peaks in a picture's own metadata, for SDL's draw to follow (`followed_headroom`).
+// Linux and macOS (unix): Windows' draw pass reads them itself.
+#[cfg(unix)]
+fn picture_peaks(picture: &media::Picture) -> super::super::tone_map::Dynamic {
+    let (dolby_vision, hdr10_plus) = match picture {
+        media::Picture::Frame(frame) => (None, frame.hdr10_plus_peak()),
+        media::Picture::VkVideo { meta, .. } => (None, meta.hdr10_plus_peak),
+        #[cfg(target_os = "linux")]
+        media::Picture::V4l2Video { meta, .. } | media::Picture::VaapiVideo { meta, .. } => {
+            (None, meta.hdr10_plus_peak)
+        }
+        // A profile 5 (IPT) picture is drawn as HDR10, so its RPU's peak is not its own.
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        media::Picture::VtPixelBuffer { meta, .. } => (
+            meta.dolby_vision
+                .filter(|dovi| !dovi.ipt)
+                .and_then(|dovi| dovi.peak),
+            meta.hdr10_plus_peak,
+        ),
+        media::Picture::GpuPlanes { .. } | media::Picture::Taken => (None, None),
+    };
+    super::super::tone_map::Dynamic {
+        dolby_vision,
+        hdr10_plus,
+    }
+}
+
 impl VideoTexture {
+    /// The headroom that has SDL tone map the current PQ picture by its own peak, as Windows'
+    /// draw pass does; None leaves the texture to the peak the stream names, or the one taken where
+    /// it names none (`unnamed_headroom`). Needs the patched SDL, whose draws read a texture's
+    /// headroom anew.
+    // Linux and macOS (unix), whose SDL is built with that patch.
+    #[cfg(unix)]
+    fn followed_headroom(&mut self, renderer: *mut SDL_Renderer, white_level: f32) -> Option<f32> {
+        if !self.hdr_frame || !crate::sdl::texture_headroom_follows(renderer) {
+            return None;
+        }
+        let (headroom, source) = super::super::tone_map::picture_headroom(
+            self.followed.source.is_some(),
+            self.followed.peaks,
+            self.hdr_metadata
+                .filter(|_| self.hdr_mode == Some(true))
+                .and_then(static_peak),
+            80.0 * white_level,
+        )?;
+        if self.followed.source != Some(source) {
+            eprintln!(
+                "nightjar: HDR tone mapping follows {}, headroom {headroom:.2}",
+                source.describe()
+            );
+            self.followed.source = Some(source);
+        }
+        Some(headroom)
+    }
+
     pub(super) fn ensure(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -219,8 +274,14 @@ impl VideoTexture {
             && self.importer.is_none();
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let reusable = pixel_buffer.is_null();
+        // Linux and macOS (unix): only a renderer whose draws read a changed headroom has a source.
+        #[cfg(unix)]
+        let follows = self.followed.source.is_some();
+        // Windows (not unix): its draw pass maps, not SDL.
+        #[cfg(not(unix))]
+        let follows = false;
         let headroom_reusable = self.texture_headroom == texture_headroom
-            || (format == SDL_PIXELFORMAT_RGBA64_FLOAT
+            || ((format == SDL_PIXELFORMAT_RGBA64_FLOAT || follows)
                 && self.texture_headroom.is_some()
                 && texture_headroom.is_some());
         let white_reusable = self.white_level == white_level || space == SDL_COLORSPACE_SRGB_LINEAR;
@@ -295,6 +356,12 @@ impl VideoTexture {
         texture_headroom: Option<f32>,
         pixel_buffer: *mut c_void,
     ) -> bool {
+        // The picture's own peak comes first, then the peak the stream names (None here), then
+        // the one taken where it names none.
+        // Linux and macOS (unix): a PQ picture's own peak.
+        #[cfg(unix)]
+        let texture_headroom =
+            texture_headroom.or_else(|| self.followed_headroom(renderer, white_level));
         let metadata = self.hdr_metadata.filter(|_| self.hdr_mode == Some(true));
         let texture_headroom = texture_headroom.or_else(|| {
             self.hdr_frame
@@ -315,7 +382,8 @@ impl VideoTexture {
                 && let Some(headroom) = texture_headroom
             {
                 // SAFETY: `self.texture` is live on the calling thread; update its headroom
-                // property in place for `SdlLook::of` without tearing down the target.
+                // property in place for `SdlLook::of` (and the patched SDL's own draw) without
+                // tearing down the target.
                 unsafe {
                     SDL_SetFloatProperty(
                         SDL_GetTextureProperties(self.texture),
@@ -418,7 +486,7 @@ impl VideoTexture {
     /// Pools Metal `SDL_Texture` wrappers per VideoToolbox `IOSurfaceID` (up to 16 entries).
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn ensure_videotoolbox(
+    pub(super) unsafe fn ensure_videotoolbox(
         &mut self,
         renderer: *mut SDL_Renderer,
         format: SDL_PixelFormat,
@@ -448,18 +516,22 @@ impl VideoTexture {
             white_level,
             metadata,
         );
-        // A direct-VT picture's own HDR10+/Dolby Vision peak stands in for the static
-        // metadata's headroom only when the stream carries none: static wins, and the
-        // caller quantizes the peak so this key (and the texture) does not churn per frame.
+        // A picture's own peak wins, set on the texture below and not part of the key. An SDL
+        // whose draws do not follow it keeps the static metadata's; there a direct-VT picture's
+        // peak stands in only when the stream carries none, and the caller quantizes it so this
+        // key (and the texture) does not churn per frame.
         // The cache key already includes `format`, so a 4:4:4 surface never reuses a
         // 4:2:0 texture cached under the same IOSurface.
-        let headroom = videotoolbox_headroom(
-            self.hdr_frame,
-            crate::sdl::hdr_available(renderer),
-            white_level,
-            metadata,
-            dynamic_peak_nits,
-        );
+        let followed = self.followed_headroom(renderer, white_level);
+        let headroom = followed.or_else(|| {
+            videotoolbox_headroom(
+                self.hdr_frame,
+                crate::sdl::hdr_available(renderer),
+                white_level,
+                metadata,
+                dynamic_peak_nits,
+            )
+        });
         let key = macos_cache::CacheKey {
             renderer: renderer as usize,
             decoder_generation: super::super::pipeline::decoder_generation(),
@@ -469,7 +541,8 @@ impl VideoTexture {
             space: space.0,
             white_level_bits: white_level.to_bits(),
             white_point_bits: hdr.white_point.map(f32::to_bits),
-            headroom_bits: headroom.map(f32::to_bits),
+            headroom_bits: headroom.filter(|_| followed.is_none()).map(f32::to_bits),
+            follows: followed.is_some(),
         };
         let cache_valid = self
             .importer
@@ -483,6 +556,16 @@ impl VideoTexture {
                 .and_then(crate::dmabuf::Importer::macos_slot_mut::<macos_cache::TextureCache>)
                 .and_then(|cache| cache.activate(surface_id))
         {
+            if let Some(headroom) = followed {
+                // SAFETY: a live texture of this cache, on the presenting thread.
+                unsafe {
+                    SDL_SetFloatProperty(
+                        SDL_GetTextureProperties(texture),
+                        SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                        headroom,
+                    );
+                }
+            }
             self.texture = texture;
             return true;
         }
@@ -575,6 +658,11 @@ impl VideoTexture {
     /// the whole picture and what draws it samples only the stream's part, so nothing is copied.
     pub fn upload(&mut self, renderer: *mut SDL_Renderer, decoded: &Decoded) -> bool {
         let (is_plain, visible, setup) = (plain(decoded), decoded.visible, decoded.setup);
+        // Linux and macOS (unix): the peaks SDL's tone map follows.
+        #[cfg(unix)]
+        {
+            self.followed.peaks = picture_peaks(&decoded.picture);
+        }
         self.run_upload(visible, is_plain, |this| match &decoded.picture {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             media::Picture::GpuPlanes { lease, fence_value } => {
@@ -635,6 +723,11 @@ impl VideoTexture {
     /// Like `upload`, but moves hardware frames directly into `self.held` without `av_frame_clone`.
     pub fn upload_take(&mut self, renderer: *mut SDL_Renderer, decoded: &mut Decoded) -> bool {
         let (is_plain, visible, setup) = (plain(decoded), decoded.visible, decoded.setup);
+        // Linux and macOS (unix): the peaks SDL's tone map follows.
+        #[cfg(unix)]
+        {
+            self.followed.peaks = picture_peaks(&decoded.picture);
+        }
         self.run_upload(visible, is_plain, |this| match &decoded.picture {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             media::Picture::GpuPlanes { lease, fence_value } => {
@@ -690,6 +783,9 @@ impl VideoTexture {
         ))]
         let last_planes = {
             self.planes_invalidated = false;
+            // A new picture is drawn from its own planes, and the last one if this one fails.
+            #[cfg(target_os = "linux")]
+            self.show_own_planes();
             self.planes_pending.take()
         };
         let uploaded = upload(self);
@@ -737,7 +833,7 @@ impl VideoTexture {
             self.fail(reason.to_owned(), reason.to_owned());
             return false;
         }
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
         self.dolby_vision_frame = meta.dolby_vision.is_some();
@@ -891,6 +987,14 @@ impl VideoTexture {
         } {
             self.held = None;
             self.held_vt = Some((buffer, meta));
+            self.moved_buffer.look = Some(super::moved_buffer::Look {
+                format,
+                width: info.width,
+                height: info.height,
+                space,
+                white_level,
+                dynamic_peak,
+            });
             return true;
         }
         false
@@ -1083,7 +1187,7 @@ impl VideoTexture {
             return false;
         };
         let route = native_picture_route(NativePictureKind::Vk, meta.color_trc);
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, meta.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, meta.color_trc);
         self.hdr_frame = hdr && !route.is_hlg();
         self.hlg_frame = route.is_hlg() && hdr;
         self.dolby_vision_frame = meta.dolby_vision.is_some();
@@ -1332,7 +1436,7 @@ impl VideoTexture {
             color_trc: meta.color_trc,
             centred_chroma: meta.centred_chroma,
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
             unsafe { hdr_white_level(renderer) }
@@ -1563,7 +1667,7 @@ impl VideoTexture {
             color_trc: meta.color_trc,
             centred_chroma: meta.centred_chroma,
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         // HLG takes the imported route below with `hlg_frame` set — the route
         // an FFmpeg VA-API HLG picture takes on this (OpenGL) renderer. The
         // plane-shader HLG entry (`upload_hlg`, from memory-mapped planes) is
@@ -1582,9 +1686,7 @@ impl VideoTexture {
         self.hlg_frame = hdr && route.is_hlg();
         self.dolby_vision_frame = meta.dolby_vision.is_some();
         self.centred_chroma = info.centred_chroma;
-        // The dynamic HDR peaks ride in `meta` (as the other native rungs' do); the
-        // peak fields this texture carries are Windows/D3D11-shaped, and the VA-API
-        // DMA-BUF import above sets none either.
+        // The dynamic HDR peaks ride in `meta`; `picture_peaks` took them before the upload.
         let made = self.ensure_imported_nv12(
             renderer,
             meta.coded_width,
@@ -1701,7 +1803,7 @@ impl VideoTexture {
             color_trc: meta.color_trc,
             centred_chroma: meta.centred_chroma,
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         let route = native_picture_route(NativePictureKind::Vaapi, info.color_trc);
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
@@ -1781,7 +1883,7 @@ impl VideoTexture {
             self.converted_current = false;
         }
         // SDL's HDR headroom and tone mapping are relative to the display's SDR white.
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         let white_level = if hdr {
             // SAFETY: The live renderer belongs to the presenting thread.
             unsafe { hdr_white_level(renderer) }
@@ -1865,7 +1967,7 @@ impl VideoTexture {
                 return false;
             }
             let hdr = self.hdr_mode.unwrap_or(self.hdr_stream);
-            let parameters = [
+            let mut parameters = [
                 layout.width,
                 layout.height,
                 layout.padded_width,
@@ -1879,6 +1981,36 @@ impl VideoTexture {
                 0,
                 0,
             ];
+            // The picture's own HDR10+ peak tone maps it in the unpacking shader, and SDL's draw no
+            // more (`tone::plan`); without one the picture is static HDR10, as ever.
+            let peak = source.frame().hdr10_plus_peak().filter(|_| hdr);
+            if let Some(peak) = peak
+                && self.packed_peak.is_none()
+            {
+                eprintln!(
+                    "nightjar: packed 4:4:4 tone mapping follows the stream's HDR10+ metadata, peak {peak:.0} nits"
+                );
+            }
+            self.packed_peak = peak;
+            self.packed_own_tone |= peak.is_some();
+            let (peak, texture_headroom) = super::super::packed444::tone::plan(
+                self.packed_own_tone && hdr,
+                peak,
+                stream_peak(
+                    crate::sdl::hdr_available(renderer),
+                    white_level,
+                    self.hdr_metadata.filter(|_| self.hdr_mode == Some(true)),
+                ),
+            );
+            // SAFETY: The live renderer belongs to the presenting thread.
+            let headroom = unsafe {
+                SDL_GetFloatProperty(
+                    SDL_GetRendererProperties(renderer),
+                    SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT,
+                    1.0,
+                )
+            };
+            super::super::packed444::tone::set(&mut parameters, peak, white_level, headroom);
             // A picture mapped into Vulkan (or Vulkan video's) is rebuilt from its planes; one in
             // memory from a buffer. A new decoder may change which, so the reconstruction goes too.
             #[cfg(target_os = "linux")]
@@ -1892,9 +2024,9 @@ impl VideoTexture {
             #[cfg(not(target_os = "linux"))]
             let other_path = false;
             if other_path
-                || self
-                    .packed_format
-                    .is_some_and(|previous| previous != parameters)
+                || self.packed_format.is_some_and(|previous| {
+                    !super::super::packed444::tone::same_layout(&previous, &parameters)
+                })
             {
                 self.destroy();
             }
@@ -1919,22 +2051,20 @@ impl VideoTexture {
                 && (!hdr
                     || unsafe {
                         let properties = SDL_GetRendererProperties(renderer);
-                        // Keep SDL's texture path when the peak calls for tone mapping.
+                        // Keep SDL's texture path when the stream's peak calls for tone mapping;
+                        // with HDR10+ the shader has done it.
                         SDL_GetNumberProperty(
                             properties,
                             SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER,
                             0,
                         ) == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0)
-                            && packed_peak_fits(
-                                crate::sdl::hdr_available(renderer),
-                                SDL_GetFloatProperty(
-                                    properties,
-                                    SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT,
-                                    1.0,
-                                ),
-                                white_level,
-                                self.hdr_metadata,
-                            )
+                            && (texture_headroom.is_some()
+                                || packed_peak_fits(
+                                    crate::sdl::hdr_available(renderer),
+                                    headroom,
+                                    white_level,
+                                    self.hdr_metadata,
+                                ))
                     })
                 && !crate::render_device::live_renderer_pointer(
                     renderer,
@@ -1963,13 +2093,15 @@ impl VideoTexture {
                 }
                 return success;
             }
-            if !self.ensure(
+            if !self.ensure_with(
                 renderer,
                 SDL_PIXELFORMAT_RGBA64_FLOAT,
                 setup.logical_width,
                 setup.logical_height,
                 SDL_COLORSPACE_SRGB_LINEAR,
                 white_level,
+                texture_headroom,
+                std::ptr::null_mut(),
             ) {
                 return false;
             }
@@ -2021,6 +2153,17 @@ impl VideoTexture {
         }
         self.centred_chroma = source.frame().centred_chroma();
         if let Some(layout) = media::PlanarLayout::of(&info) {
+            #[cfg(target_vendor = "apple")]
+            if info.kind == media::FRAME_YUV420P10 && crate::sdl::renderer_is(renderer, "metal") {
+                // After a hardware failure Metal has no SDL_GPU plane pass. Use its P010 upload.
+                let mut pixels = std::mem::take(&mut self.software_p010);
+                // SAFETY: the live software frame owns all three planes through the copy.
+                let uploaded = unsafe { software_p010(&info, &mut pixels) }.is_some_and(|packed| {
+                    self.upload_nv(renderer, &packed, colorspace_for(&info, hdr), white_level)
+                });
+                self.software_p010 = pixels;
+                return uploaded;
+            }
             return self.upload_planar(renderer, &info, layout, white_level);
         }
         #[cfg(target_os = "linux")]
@@ -2137,6 +2280,14 @@ impl VideoTexture {
                         {
                             self.held = Some(held);
                             self.last_setup = Some(setup);
+                            self.moved_buffer.look = Some(super::moved_buffer::Look {
+                                format,
+                                width: w,
+                                height: h,
+                                space,
+                                white_level,
+                                dynamic_peak: None,
+                            });
                             return true;
                         }
                     }
@@ -2333,7 +2484,7 @@ impl VideoTexture {
         picture_transfer(
             self.format,
             self.hdr_mode,
-            self.hdr_stream,
+            false, // hdr_frame already includes negotiation for an unspecified transfer.
             self.hdr_frame,
             self.hlg_frame,
         )
@@ -2399,17 +2550,14 @@ impl OpenedD3d12Lease {
         &self,
         lease: &crate::native_decode::d3d12_decode::OutputLease,
     ) -> Result<(), String> {
+        let value = lease.reserve_presenter_read().map_err(|e| e.to_string())?;
         // SAFETY: the live shared fence belongs to this presenter device.
-        if let Err(e) = unsafe {
-            self.context4
-                .Signal(&self.presenter_fence11, lease.presenter_fence_value())
-        } {
+        if let Err(e) = unsafe { self.context4.Signal(&self.presenter_fence11, value) } {
             lease.mark_presenter_signal_failed();
             return Err(format!(
                 "signalling the native D3D12VA presenter fence: {e}"
             ));
         }
-        lease.mark_presenter_copy_signalled();
         // SAFETY: this live immediate context must submit the signal even
         // when there is no subsequent Present to flush it.
         unsafe { self.context.Flush() };
@@ -2809,6 +2957,97 @@ pub(crate) fn vk_linux_flags(
         | (u32::from(hlg) << 7)
         | 256
         | (u32::from(centred_chroma) << 14)
+}
+
+/// Repack low-bit planar Main10 into Metal's high-bit Y and interleaved CbCr.
+/// The three source planes must be readable for their coded size. The result borrows `pixels`.
+#[cfg(any(test, target_vendor = "apple"))]
+unsafe fn software_p010(info: &FrameInfo, pixels: &mut Vec<u16>) -> Option<FrameInfo> {
+    let w = usize::try_from(info.width).ok()?;
+    let h = usize::try_from(info.height).ok()?;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if w == 0
+        || h == 0
+        || info.data.iter().any(|p| p.is_null())
+        || info
+            .linesize
+            .iter()
+            .zip([w, cw, cw])
+            .any(|(stride, width)| (stride.unsigned_abs() as usize) < width * 2)
+    {
+        return None;
+    }
+    let y = w.checked_mul(h)?;
+    let uv = (cw * 2).checked_mul(ch)?;
+    let mut packed = *info;
+    packed.kind = media::FRAME_P010;
+    packed.linesize = [i32::try_from(w * 2).ok()?, i32::try_from(cw * 4).ok()?, 0];
+    pixels.resize(y.checked_add(uv)?, 0);
+    let (luma, chroma) = pixels.split_at_mut(y);
+    let sample = |plane: usize, row: usize, col: usize| {
+        // SAFETY: All coordinates are inside the corresponding plane, with its own signed stride.
+        unsafe {
+            info.data[plane]
+                .offset(row as isize * info.linesize[plane] as isize)
+                .cast::<u16>()
+                .add(col)
+                .read_unaligned()
+                << 6
+        }
+    };
+    for (row, line) in luma.chunks_exact_mut(w).enumerate() {
+        for (x, v) in line.iter_mut().enumerate() {
+            *v = sample(0, row, x);
+        }
+    }
+    for (row, line) in chroma.chunks_exact_mut(cw * 2).enumerate() {
+        for (x, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            pair[0] = sample(1, row, x);
+            pair[1] = sample(2, row, x);
+        }
+    }
+    packed.data = [
+        luma.as_mut_ptr().cast(),
+        chroma.as_mut_ptr().cast(),
+        std::ptr::null_mut(),
+    ];
+    Some(packed)
+}
+
+#[test]
+fn software_main10_for_metal_keeps_padding_out_and_transfer_intact() {
+    let mut y = [0u16, 1, 1023, 99, 4, 5, 6, 99];
+    let mut u = [512u16, 7];
+    let mut v = [64u16, 8];
+    let mut pixels = Vec::new();
+    for trc in [1, 16] {
+        let info = FrameInfo {
+            width: 3,
+            height: 2,
+            kind: media::FRAME_YUV420P10,
+            ten_bit: 1,
+            pts: 0,
+            data: [
+                y.as_mut_ptr().cast(),
+                u.as_mut_ptr().cast(),
+                v.as_mut_ptr().cast(),
+            ],
+            linesize: [8, 4, 4],
+            color_space: 9,
+            color_range: 1,
+            color_trc: trc,
+            centred_chroma: false,
+        };
+        // SAFETY: The arrays above hold both rows and the one chroma row.
+        let packed = unsafe { software_p010(&info, &mut pixels) }.unwrap();
+        assert_eq!(packed.linesize, [6, 8, 0]);
+        assert_eq!(packed.color_trc, trc);
+        assert_eq!(
+            pixels,
+            [0u16, 1, 1023, 4, 5, 6, 512, 64, 7, 8].map(|v| v << 6)
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

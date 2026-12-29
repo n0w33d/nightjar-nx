@@ -44,6 +44,7 @@ pub enum HostOption {
     CheckAgain,
     Remove,
     MicOnly,
+    SpeakersOnly,
     Manage,
     Power,
     Back,
@@ -73,6 +74,7 @@ impl HostOption {
             Self::CheckAgain => Icon::Refresh,
             Self::Remove => Icon::Trash,
             Self::MicOnly => Icon::Mic,
+            Self::SpeakersOnly => Icon::Speaker,
             Self::Manage => Icon::Sliders,
             Self::Power => Icon::Power,
             Self::Back => Icon::Back,
@@ -159,6 +161,7 @@ impl HostOption {
             Self::CheckAgain => en("Check again"),
             Self::Remove => en("Remove PC"),
             Self::MicOnly => en("Microphone only"),
+            Self::SpeakersOnly => en("Speakers only"),
             Self::Manage => en("Manage PC"),
             Self::Power => en("Power"),
             Self::Back => en("Back"),
@@ -287,8 +290,17 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     if !online {
         options.push(HostOption::Details);
     }
-    if crate::device::HAS_MICROPHONE && offers_mic_only(host) {
-        options.push(HostOption::MicOnly);
+    if online
+        && host.paired()
+        && let Some(info) = &host.info
+    {
+        use nightjar_policy::http::Feature;
+        if crate::device::HAS_MICROPHONE && info.capabilities.has(Feature::MicOnly) {
+            options.push(HostOption::MicOnly);
+        }
+        if info.capabilities.has(Feature::SpeakersOnly) {
+            options.push(HostOption::SpeakersOnly);
+        }
     }
     if crate::device::HAS_FILES && files::offers_files(host) {
         options.push(HostOption::Files);
@@ -304,16 +316,6 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
         options.push(HostOption::QuitApp);
     }
     options
-}
-
-/// Microphone only on a paired, online PC whose native capabilities offer it to this device.
-pub fn offers_mic_only(host: &Host) -> bool {
-    host.paired()
-        && host.reach == Reach::Online
-        && host
-            .info
-            .as_ref()
-            .is_some_and(|i| i.capabilities.has(nightjar_policy::http::Feature::MicOnly))
 }
 
 /// The option that selecting the PC's card does ([`host_clicked`]): its row shows Enter.
@@ -333,7 +335,7 @@ pub fn enter_option(host: &Host, quick_resume: bool) -> HostOption {
 }
 
 /// Which game a game menu is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GameTarget {
     /// A game of a PC's native library (Home, All games): `app` is its library id.
     /// `favourite` when opened on the Favourites row, where Delete takes the star off.
@@ -362,6 +364,10 @@ pub enum GameAction {
     OpenOnStart,
     /// It is that game: back to the PCs.
     StopOpenOnStart,
+    /// Copy a link that opens its page.
+    CopyLink,
+    /// Another cover for it on this device.
+    Picture,
 }
 
 impl GameAction {
@@ -379,6 +385,9 @@ impl GameAction {
             Self::Library => (Icon::Grid, en("Open library")),
             Self::OpenOnStart => (Icon::Play, en("Open this when Nightjar starts")),
             Self::StopOpenOnStart => (Icon::Stop, en("Stop opening this when Nightjar starts")),
+            Self::CopyLink if cfg!(target_os = "ios") => (Icon::Link, en("Share")),
+            Self::CopyLink => (Icon::Link, en("Copy link")),
+            Self::Picture => (Icon::Picture, en("Choose picture")),
         };
         let hint = if enter {
             Some(en("Enter"))
@@ -407,22 +416,6 @@ pub(super) fn now_playing_title(device: &str) -> String {
     }
 }
 
-/// egui gives a modal's area the dialog role. Use its visible title as the accessible
-/// name, leaving the instructions and any pairing PIN as separate readable content.
-pub(super) fn name_dialog(title: Response) -> Response {
-    title
-        .ctx
-        .accesskit_node_builder(title.layer_id.id, |dialog| {
-            dialog.set_modal();
-            dialog.push_labelled_by(title.id.accesskit_id());
-        });
-    title
-}
-
-fn dialog_title(ui: &mut Ui, title: impl Into<String>) -> Response {
-    name_dialog(ui.label(RichText::new(title).font(semibold(text::SECTION))))
-}
-
 /// Per-frame state threaded through dialog drawing helpers.
 pub(super) struct DialogFlow {
     pub(super) close: bool,
@@ -449,12 +442,15 @@ impl Launcher {
             f32::from(self.centered_dialog()),
         );
         if matches!(self.dialog, Dialog::None) {
+            self.picture_again();
+        }
+        if matches!(self.dialog, Dialog::None) {
             if dim > 0.0 {
                 let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("sheet-out"));
                 ctx.layer_painter(layer).rect_filled(
                     ctx.content_rect(),
                     0.0,
-                    widgets::DIALOG_SCRIM.gamma_multiply(dim),
+                    dialog_scrim().gamma_multiply(dim),
                 );
             }
             if self.next_queued() {
@@ -481,6 +477,8 @@ impl Launcher {
         } else if !matches!(dialog, Dialog::ConnectFailed { .. }) {
             let _ = self.draw_host_dialog(ctx, view, commands, &mut dialog, &mut flow)
                 || self.draw_pair_dialog(ctx, view, commands, &mut dialog, &mut flow)
+                || self.draw_backup_dialog(ctx, commands, &mut dialog, &mut flow)
+                || self.draw_picture_dialog(ctx, view, commands, &mut dialog, &mut flow)
                 || self.draw_session_dialog(ctx, view, commands, &mut dialog, &mut flow);
         }
         self.dialog = dialog;
@@ -548,6 +546,9 @@ impl Launcher {
     /// Closes the dialog. Those opened from a PC's card or a page's row give focus back to it, the
     /// rest to the screen's first item.
     pub(super) fn close_dialog(&mut self) {
+        if let Dialog::NewClips { host, .. } = self.dialog {
+            self.dvr_clips.forget_share(host);
+        }
         if matches!(self.dialog, Dialog::HostOptions { .. })
             && let Some(opener) = self.host_menu_page.opener()
         {
@@ -555,10 +556,19 @@ impl Launcher {
             self.focus_dialog = true;
             return;
         }
+        // Back from its search page.
+        if let Dialog::Picture(choice) = &mut self.dialog
+            && choice.leave_search()
+        {
+            self.focus_dialog = true;
+            return;
+        }
         let settings_row = match self.dialog {
             Dialog::ConfirmStreamReset => Some(settings::STREAM_RESET_LINK),
             Dialog::ConfirmPreset(preset) => Some(settings::preset_key(preset)),
             Dialog::ColorLut => Some(settings::COLOR_LUT_LINK),
+            Dialog::BackupSave { .. } => Some("backup_and_sync"),
+            Dialog::BackupOpen { .. } | Dialog::BackupReview { .. } => Some("backup_restore"),
             Dialog::NetworkTest { calibrate, .. } => Some(if calibrate {
                 settings::PACE_TEST_LINK
             } else {
@@ -597,6 +607,7 @@ impl Launcher {
                 | Dialog::ApprovePairing { .. }
                 | Dialog::Otp { .. }
                 | Dialog::AddHost { .. }
+                | Dialog::FromMoonlight
                 | Dialog::Pairing { .. }
                 | Dialog::PairError { .. }
                 | Dialog::PairingHelp
@@ -611,6 +622,7 @@ impl Launcher {
                 | Dialog::StreamHotkey { .. }
                 | Dialog::ProfileName { .. }
                 | Dialog::DeleteProfile { .. }
+                | Dialog::Picture(_)
         );
         self.dialog = Dialog::None;
         // The first item takes the focus where the one it came from has gone (a deleted profile).
@@ -754,6 +766,7 @@ impl Launcher {
             }
             HostOption::Remove => return Some(Dialog::ConfirmRemove { host: id, name }),
             HostOption::MicOnly => commands.push(Command::MicOnly { host: id }),
+            HostOption::SpeakersOnly => commands.push(Command::SpeakersOnly { host: id }),
         }
         None
     }
@@ -801,6 +814,11 @@ impl Launcher {
                 }
             }
             (GameAction::StopOpenOnStart, _) => commands.push(Command::OpenOnStart(None)),
+            (GameAction::CopyLink, _) => {
+                if let Some(chosen) = open_game_of(host, game, &self.favourites) {
+                    commands.push(Command::CopyPlayLink(chosen));
+                }
+            }
             (GameAction::Settings, _) => {
                 if let Some(app) = classic_of(host, game, &self.favourites) {
                     commands.push(Command::AppSettings {
@@ -819,7 +837,7 @@ impl Launcher {
                 GameTarget::Classic { .. },
             ) => {}
             // The caller has every PC's library, which a title's copies take.
-            (GameAction::Hide | GameAction::Unhide, _) => {}
+            (GameAction::Hide | GameAction::Unhide | GameAction::Picture, _) => {}
         }
         None
     }
@@ -1039,22 +1057,31 @@ impl Launcher {
     }
 }
 
+mod backup_dialogs;
+pub(super) mod error_details;
 mod host_dialogs;
 mod menus;
 mod pair_dialogs;
-mod pairing_panel;
+pub(super) mod pairing_panel;
+mod parts;
+mod picture_dialog;
 mod session_dialogs;
+mod shortcut_combo;
 
 #[cfg(test)]
-pub(super) use menus::MENU_FADE;
+pub(super) use menus::menu_fill;
 #[cfg(test)]
 pub use menus::place;
 pub use menus::{Anchor, MenuOutcome, MenuRow, pc_sheet};
-use menus::{
-    PIN_LENGTH, PopoverOptions, asking_line, next_of, pin_pad, popover, short_window,
-    stored_favourite, two_rows,
-};
 pub(super) use menus::{
-    approve_dialog, classic_of, dialog_buttons, dialog_field, game_menu, hide_keys_of,
+    ChoiceSearch, SheetChoice, approve_dialog, choice_sheet, classic_of, game_menu, hide_keys_of,
     hover_takes_focus, open_game_of, open_on_start_action, short_device_name, waking,
 };
+use menus::{
+    PIN_LENGTH, PopoverOptions, next_of, pin_pad, popover, short_window, stored_favourite,
+};
+use parts::{asking_line, choice_row, name_dialog, two_rows, waiting_line, waiting_width};
+pub(super) use parts::{
+    dialog_buttons, dialog_field, dialog_title, fit_width, ring_shapes, waiting_row,
+};
+pub(super) use picture_dialog::picture_of;

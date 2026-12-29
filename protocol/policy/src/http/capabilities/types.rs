@@ -104,6 +104,8 @@ pub enum Feature {
     /// microphone and nothing else. Known only after [`super::HostCapabilities::with_native`], and
     /// only for a device with the launch permission.
     MicOnly,
+    /// Receive the PC's sound without video, microphone or input.
+    SpeakersOnly,
     /// Moving the running game's stream to this device (`POST /session/continue-here`).
     ContinueHere,
     /// Play over the internet (`RustHostInternetPlayVersion`): the host publishes rendezvous
@@ -124,6 +126,12 @@ pub enum Feature {
     /// appear only while the host's `quick_suspend` setting is on; known only after
     /// [`super::HostCapabilities::with_native`], and only with Launch or Host control.
     QuickSuspend,
+    /// The dedicated guarded launch route, never an ordinary replacement.
+    PauseAndPlay,
+    /// Native Quit with an explicit foreground launch and both grants.
+    TargetedQuit,
+    /// Restore display and audio only for the confirmed foreground game.
+    TargetedEnd,
     /// Stream DVR (0x554A): save the last seconds of the stream as a clip on the host PC, or
     /// record it. Needs `StreamDvrVersion` 1 in serverinfo and `stream.dvr` in the native
     /// features, so it is known only after [`super::HostCapabilities::with_native`]. Whether
@@ -162,6 +170,9 @@ pub enum Feature {
     AeadAudio,
     /// Client-acknowledged long-term reference frames (`LtrAckVersion >= 1`, `rlLtrAck=1`).
     AckedLtr,
+    /// Numbered input repeated in every direct datagram (`InputRepeatVersion >= 1`,
+    /// `rlInputRepeat=1`).
+    InputRepeat,
     /// Client-calibrated HDR display luminance volume (`HdrCalibrationVersion >= 1`,
     /// `rlHdrMinMillinits`, `rlHdrPeakNits`, `rlHdrMaxFallNits`).
     HdrCalibration,
@@ -191,6 +202,9 @@ pub enum Feature {
     /// active host displays and move the caller's eligible stream between them. Known only after
     /// [`super::HostCapabilities::with_native`], and only with View or Launch.
     MonitorSwitch,
+    /// Lossless Scaling's generated frames for the running game (`session.frame_generation` in
+    /// native features): listed only while the PC has Lossless Scaling, with View or Launch.
+    FrameGeneration,
     /// Stream DVR clip download (`stream.dvr.download` in native features): stream saved MP4
     /// clips from `GET /dvr/clips/{id}/content` with RFC-9110 byte ranges. Known only after
     /// [`super::HostCapabilities::with_native`], and only with View or Launch.
@@ -200,10 +214,22 @@ pub enum Feature {
     /// over paired HTTPS. Known only after [`super::HostCapabilities::with_native`], and only
     /// with View, Launch, or Host control.
     WorkstationAgent,
+    /// A game's waiting or running update (`library.updates` in native features): the library
+    /// says it, and `POST /library/update` asks the store to start it. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with Launch.
+    GameUpdates,
+    /// A foldable's other screen (`ScreenChangeVersion` 1, `rlScreenChange=1`, control message
+    /// 0x555E): the host's virtual display takes the size of the screen the device is used on.
+    /// Only Android asks for it.
+    ScreenChange,
+    /// The PC renders surround for headphones (native `audio.headphone_surround`) and takes the
+    /// launch's choice of it (`audioHeadphoneSurround`), which a host reads as long as it lists
+    /// the feature.
+    HeadphoneSurround,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 80] = [
+    pub const ALL: [Feature; 89] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -253,6 +279,7 @@ impl Feature {
         Feature::SharedFolders,
         Feature::Coop,
         Feature::MicOnly,
+        Feature::SpeakersOnly,
         Feature::ContinueHere,
         Feature::InternetPlay,
         Feature::PcRestart,
@@ -261,6 +288,9 @@ impl Feature {
         Feature::HostUpdate,
         Feature::PairingApprove,
         Feature::QuickSuspend,
+        Feature::PauseAndPlay,
+        Feature::TargetedQuit,
+        Feature::TargetedEnd,
         Feature::StreamDvr,
         Feature::AwayWakeRelay,
         Feature::StreamDoctorV2,
@@ -274,6 +304,7 @@ impl Feature {
         Feature::ChaChaCipher,
         Feature::AeadAudio,
         Feature::AckedLtr,
+        Feature::InputRepeat,
         Feature::HdrCalibration,
         Feature::GamepadOverride,
         Feature::WorkstationWorkspaces,
@@ -282,8 +313,12 @@ impl Feature {
         Feature::WifiKeepAwake,
         Feature::PrivacyCurtain,
         Feature::MonitorSwitch,
+        Feature::FrameGeneration,
         Feature::DvrDownload,
         Feature::WorkstationAgent,
+        Feature::GameUpdates,
+        Feature::ScreenChange,
+        Feature::HeadphoneSurround,
     ];
 }
 
@@ -374,6 +409,8 @@ pub struct Evidence {
     pub network_path_version: i32,
     pub controller_preparation: bool,
     pub current_game_uuid: bool,
+    /// Absent on older hosts. A paired host advertises "none" while idle.
+    pub game_quit_target: Option<String>,
     pub cursor_shape_version: i32,
     /// `FrameWarpVersion`: listed only by hosts before 7.0.
     pub frame_warp_version: i32,
@@ -442,6 +479,8 @@ pub struct Evidence {
     pub view_permission: bool,
     /// `session.mic_only` in the native features, with the launch permission.
     pub mic_only_offered: bool,
+    /// Native speakers-only mode with both View and Launch permission.
+    pub speakers_only_offered: bool,
     pub continue_here_offered: bool,
     /// `power.restart`, `power.shutdown`, `power.hibernate` in native features, and their grants.
     pub restart_offered: bool,
@@ -458,6 +497,12 @@ pub struct Evidence {
     pub quick_suspend_version: i32,
     /// `session.quick_suspend` in native features, with Launch or Host control.
     pub quick_suspend_offered: bool,
+    /// Both session features and the permission to launch games.
+    pub pause_and_play_offered: bool,
+    /// The native action requires Launch and Host control.
+    pub targeted_quit_offered: bool,
+    /// The scoped End action requires Launch.
+    pub targeted_end_offered: bool,
     /// `stream.dvr` in native features.
     pub stream_dvr_offered: bool,
     /// `wake.relay` in native features, with the launch permission or Host control.
@@ -468,6 +513,8 @@ pub struct Evidence {
     pub launch_curtain_version: i32,
     /// `session.launch_curtain` in native features.
     pub launch_curtain_offered: bool,
+    /// `audio.headphone_surround` in native features.
+    pub headphone_surround_offered: bool,
     /// `hub.sync` in native features.
     pub hub_sync_offered: bool,
     /// -1 without `PartyAudioVersion`: the host does not offer Couch Party Audio.
@@ -487,6 +534,8 @@ pub struct Evidence {
     pub session_ciphers: i32,
     /// -1 without `LtrAckVersion`: the host does not mark LTR frames for `0x0350` acks.
     pub ltr_ack_version: i32,
+    /// -1 without `InputRepeatVersion`: the host does not take numbered input (`0x5554`).
+    pub input_repeat_version: i32,
     /// -1 without `HdrCalibrationVersion`: the host does not accept `rlHdr*` calibration volume launch params.
     pub hdr_calibration_version: i32,
     /// -1 without `GamepadOverrideVersion`: the host does not accept the `rlGamepad` launch param.
@@ -506,8 +555,14 @@ pub struct Evidence {
     pub privacy_curtain_offered: bool,
     /// `session.monitor_switch` in native features, with View or Launch.
     pub monitor_switch_offered: bool,
+    /// `session.frame_generation` in native features, with View or Launch.
+    pub frame_generation_offered: bool,
     /// `stream.dvr.download` in native features, with View or Launch.
     pub dvr_download_offered: bool,
     /// `workstation_agent` in native features, with View, Launch, or Host control.
     pub workstation_agent_offered: bool,
+    /// `library.updates` in native features, with Launch.
+    pub game_updates_offered: bool,
+    /// -1 without `ScreenChangeVersion`: the host's virtual display keeps the size it started with.
+    pub screen_change_version: i32,
 }

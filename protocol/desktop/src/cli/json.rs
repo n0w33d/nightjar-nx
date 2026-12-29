@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
+use nightjar_core::console::pictures::{Choice, ChosenPictures};
 use nightjar_core::http::{ClientIdentity, ServerInfo};
 use nightjar_policy::console::{ClassicApps, Favourite};
 use serde_json::{Map, Value, json};
@@ -382,7 +383,16 @@ impl Game {
 
 /// The PC's games as it last listed them.
 fn saved_games(store: &Store, record: &HostRecord) -> Vec<Game> {
+    games_with_art(store, record, None)
+}
+
+/// The launcher prefers the native library's versions. A saved classic app list is
+/// only for an offline PC: its ArtVersion may predate the live list's.
+fn games_with_art(store: &Store, record: &HostRecord, live: Option<Vec<Game>>) -> Vec<Game> {
     let Some(library) = store.library(&record.unique_id) else {
+        if let Some(live) = live {
+            return live;
+        }
         let saved = store
             .classic_apps(&record.unique_id)
             .unwrap_or(ClassicApps {
@@ -391,8 +401,11 @@ fn saved_games(store: &Store, record: &HostRecord) -> Vec<Game> {
             });
         return listed(saved);
     };
-    let games = library.library.games.iter().enumerate();
-    games
+    let saved: Vec<Game> = library
+        .library
+        .games
+        .iter()
+        .enumerate()
         .filter(|(index, _)| {
             let extra = library.extra_for(*index);
             extra.added && extra.launchable != Some(false)
@@ -403,7 +416,11 @@ fn saved_games(store: &Store, record: &HostRecord) -> Vec<Game> {
             name: game.title.clone(),
             art: game.artwork.version.clone(),
         })
-        .collect()
+        .collect();
+    match live {
+        Some(live) => with_saved_art(live, &saved),
+        None => saved,
+    }
 }
 
 fn listed(apps: ClassicApps) -> Vec<Game> {
@@ -464,7 +481,6 @@ fn games(store: &Store, host: &str, covers: bool) -> Result<Value, Refusal> {
     let records = saved_pcs(store);
     let record = named(&records, host)?;
     let identity = saved_identity(store).or_else(|why| refuse("no_identity", why))?;
-    let saved = saved_games(store, record);
     let asking = identity.clone();
     let seen = probe_all(
         std::slice::from_ref(record),
@@ -493,7 +509,7 @@ fn games(store: &Store, host: &str, covers: bool) -> Result<Value, Refusal> {
         _ => None,
     };
     let away = live.is_none();
-    let list = live.map_or_else(|| saved.clone(), |live| with_saved_art(live, &saved));
+    let list = games_with_art(store, record, live);
     if let Some(client) = client.as_ref().filter(|_| covers) {
         fetch_covers(store, record, &list, |id| client.box_art(id).ok());
     }
@@ -584,17 +600,38 @@ fn game_json(
         "favourite": marked(&marks.favourites),
         "hidden": marked(&marks.hidden),
         "last_played": played.map(|(_, at)| *at).max(),
-        "cover": cover_file(store, record, game),
+        "cover": cover_file(store, game, this),
     })
 }
 
-/// The kept cover of a game, unless it is the PC's grey stand-in for none.
-fn cover_file(store: &Store, record: &HostRecord, game: &Game) -> Option<String> {
-    let path = store.art_path(&record.unique_id, game.id, &game.art);
-    let bytes = std::fs::read(&path).ok()?;
-    (!nightjar_core::http::is_placeholder_box_art(&bytes))
+/// The cover Nightjar shows of `game`: the picture chosen for it on this device, else the PC's kept
+/// one, unless that is the grey stand-in for none.
+fn cover_file(store: &Store, game: &Game, this: Favourite) -> Option<String> {
+    let pictures = ChosenPictures::open(store.dir());
+    let pcs = store.art_path(&this.host, game.id, &game.art);
+    let path = match pictures.of(&this.into()) {
+        Some(Choice::Picture(name)) => pictures.path(&name),
+        Some(Choice::OwnTile) => return None,
+        None => pcs,
+    };
+    let file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && real_cover(meta.len(), file))
         .then(|| path.into_os_string().into_string().ok())
         .flatten()
+}
+
+/// Decky asks for the whole library, even when only the first twelve covers are on screen.
+/// Only a file the size of a built-in picture needs a content check.
+fn real_cover(size: u64, mut file: impl std::io::Read) -> bool {
+    if !nightjar_policy::game_info::built_in::BUILT_IN
+        .iter()
+        .any(|picture| picture.bytes == size)
+    {
+        return true;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).is_ok() && !nightjar_core::http::is_placeholder_box_art(&bytes)
 }
 
 /// Loads the covers that are not kept yet into the launcher's cache, a few at once.
@@ -794,7 +831,9 @@ fn settings(
     let mut settings = store.settings();
     if changes {
         change.apply(&mut settings);
-        if let Err(e) = store.save_settings(&settings) {
+        // Saved is what is in the file: a save that waits for a window can still fail.
+        let saved = store.save_settings(&settings);
+        if let Err(e) = saved.and_then(|()| store.finish_saves()) {
             return refuse("failed", format!("the settings could not be saved: {e}"));
         }
     }

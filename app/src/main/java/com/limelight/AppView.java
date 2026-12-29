@@ -59,6 +59,14 @@ import org.xmlpull.v1.XmlPullParserException;
 public class AppView extends NightjarActivity implements AdapterFragmentCallbacks {
     final AppViewChrome viewChrome = new AppViewChrome(this);
     private final AppViewMenu viewMenu = new AppViewMenu(this);
+    final com.limelight.console.PictureSheet pictures = new com.limelight.console.PictureSheet(this,
+            new com.limelight.console.PictureSheet.Screen() {
+                @Override public ComputerDetails host(String uuid) { return computer; }
+                @Override public String uniqueId() { return managerBinder == null ? null : managerBinder.getUniqueId(); }
+                @Override public void onPictureChanged() {
+                    if (appGridAdapter != null) appGridAdapter.notifyDataSetChanged();
+                }
+            });
 
     AppGridAdapter appGridAdapter;
     boolean enterPlayed;
@@ -181,7 +189,6 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
                     final AppGridAdapter adapter;
                     try {
                         adapter = new AppGridAdapter(AppView.this,
-                                PreferenceConfiguration.readPreferences(AppView.this),
                                 pc, localBinder.getUniqueId(),
                                 showHiddenApps);
                     } catch (Exception e) {
@@ -206,7 +213,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
                         appGridAdapter.setSearchQuery(searchQuery);
                         managerBinder = localBinder;
                         viewChrome.showPcState(pc.state == ComputerDetails.State.ONLINE);
-                        viewChrome.updateDestinations();
+                        viewChrome.updateWorkTab();
                         applyLibrarySort();
                         populateAppGridWithCache();
                         startComputerUpdates();
@@ -235,7 +242,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
             serviceWaitThread = null;
             managerBinder = null;
             wake.cancel();
-            viewChrome.updateDestinations();
+            viewChrome.updateWorkTab();
             viewChrome.showPcState(false);
             runningPolling = false;
             pollingGeneration++;
@@ -259,7 +266,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         // If not, it will pick it up when it initializes.
         if (appGridAdapter != null) {
             // Update the app grid adapter to create grid items with the correct layout
-            appGridAdapter.updateLayoutWithPreferences(this, PreferenceConfiguration.readPreferences(this));
+            appGridAdapter.updateLayout(this);
 
             UiHelper.notifyNewRootView(this);
         }
@@ -349,7 +356,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
                     }
                     computer = updated;
                     viewChrome.showPcState(details.state == ComputerDetails.State.ONLINE);
-                    viewChrome.updateDestinations();
+                    viewChrome.updateWorkTab();
                     AppGridAdapter adapter = appGridAdapter;
                     if (adapter != null) {
                         adapter.updateComputer(updated);
@@ -490,7 +497,6 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         UiHelper.setLocale(this);
 
         setContentView(R.layout.activity_app_view);
-        viewChrome.bindSearch();
         viewChrome.setUpChrome();
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() { viewChrome.navigateBack(); }
@@ -726,6 +732,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         if (appGridAdapter != null) appGridAdapter.notifyDataSetChanged();
         // Home may have changed the sort, and read the PC's play times again, while this list was away.
         applyLibrarySort();
+        applyLibraryView(com.limelight.grid.LibraryView.read(this));
         updateLibraryState();
     }
 
@@ -741,18 +748,22 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         if (appGridAdapter != null) appGridAdapter.setSort(chosen.sort, chosen.order);
     }
 
+    /** Shows the list in the layout and size chosen in its options or in Settings. */
+    void applyLibraryView(com.limelight.grid.LibraryView chosen) {
+        if (appGridAdapter == null) return;
+        appGridAdapter.setView(chosen);
+        View grid = findViewById(R.id.fragmentView);
+        if (grid instanceof com.limelight.ui.AdaptiveGridView) {
+            ((com.limelight.ui.AdaptiveGridView) grid).setColumnPolicy(false, chosen.size);
+        }
+    }
+
     /** Puts the list in the chosen sort and reads what the PC says of when and how long its apps were played. */
     private void applyLibrarySort() {
         if (appGridAdapter == null) return;
         HomeView chosen = librarySort();
         appGridAdapter.setSort(chosen.sort, chosen.order);
         AppViewReconciler.readPlayed(this);
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        viewChrome.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
     @Override
@@ -916,10 +927,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         // the connection adds a fresh fragment once it does.
         if (appGridAdapter == null) return;
         viewChrome.applyGridPadding();
-        if (GlassForm.of(this) == GlassForm.PHONE) {
-            listView.setNextFocusUpId(findViewById(R.id.home_destinations).isShown() ? R.id.home_games : R.id.library_back);
-            listView.setAccessibilityTraversalAfter(R.id.library_back);
-        }
+        listView.setAccessibilityTraversalAfter(R.id.library_games_header);
         listView.setAdapter(appGridAdapter);
         viewChrome.bindAmbience(listView);
         if (appGridAdapter.getCount() > 0) viewChrome.playEnterOnce(listView);
@@ -929,7 +937,8 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
             viewMenu.showAppMenu((AppObject) appGridAdapter.getItem(position), view);
             return true;
         });
-        listView.requestFocus();
+        // The PC can answer after the player has already started typing, or after search was restored.
+        if (!viewChrome.searchHasFocus()) listView.requestFocus();
     }
 
     /** A tap plays or resumes; another game running first needs the player's go-ahead. */
@@ -952,6 +961,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         if (computer.hasRunningGame() && !running && ordinary) {
             startInsteadOfRunning(app);
         } else {
+            com.limelight.ui.Haptics.feedback(from, com.limelight.ui.Haptics.Event.LAUNCH_START);
             ServerHelper.doStart(this, app.app, computer, managerBinder, from, LaunchSource.LIBRARY_TAP);
         }
     }

@@ -3,13 +3,18 @@ package com.limelight.binding.audio;
 import android.app.Application;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.media.AudioDeviceInfo;
 import android.media.AudioTrack;
+
+import com.limelight.R;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.Implementation;
+import org.robolectric.annotation.Implements;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.util.ArrayList;
@@ -42,9 +47,87 @@ public class AndroidAudioRendererTest {
         assertEquals(2, AndroidAudioRenderer.reserveStarvations(stats));
     }
 
-    @Test public void headsetMixKeepsLeftRightAndCenterInTheirCorrectChannels() {
+    @Test public void longPausesUseTheOrderedTargetsFromThisWindowNotTheDiagnosticCount() {
+        AudioBufferPolicy policy = AudioBufferPolicy.forReserve(192, 8192, 672, 0, 0, 48000);
+        int[] stats = new int[18];
+        stats[15] = -1;
+        // 6,240, 6,240, 2,880 frames. Only the last one would fit at the longer limit.
+        stats[12] = 3;
+        stats[14] = 2880;
+        assertEquals(672, AndroidAudioRenderer.sampleReserve(policy, 1000, stats));
+        assertEquals(1920, policy.limit());
+
+        // One earlier pause means the second of these activates long mode. The larger first
+        // target is still below the activation count and the final oversized stall is ignored.
+        stats[12] = 7;
+        stats[14] = 3840;
+        stats[16] = 3264;
+        stats[17] = 2688;
+        assertEquals(3264, AndroidAudioRenderer.sampleReserve(policy, 2000, stats));
+        assertEquals(4032, policy.limit());
+
+        // Starting fresh, it is the third qualifying pause that activates the longer reserve.
+        policy = AudioBufferPolicy.forReserve(192, 8192, 672, 0, 0, 48000);
+        stats[12] = 4;
+        assertEquals(2688, AndroidAudioRenderer.sampleReserve(policy, 1000, stats));
+    }
+
+    @Implements(value = AndroidAudioRenderer.class, isInAndroidSdk = false)
+    public static class NativeStats {
+        static int[] stats;
+        static int samples;
+
+        @Implementation protected static int[] nativeAudioStats(long handle, boolean sample) {
+            int[] snapshot = stats.clone();
+            if (sample) {
+                samples++;
+                stats[14] = stats[16] = stats[17] = 0;
+                stats[15] = -1;
+            }
+            return snapshot;
+        }
+
+        @Implementation protected static int nativeAudioReserve(long handle, int frames) {
+            stats[2] = frames;
+            return frames;
+        }
+
+        @Implementation protected static void nativeAudioReserveLimit(long handle, int frames, int normal, int ceiling) {
+            assertEquals(1920, normal);
+            assertEquals(4032, ceiling);
+        }
+    }
+
+    @Test @Config(shadows = NativeStats.class)
+    public void droppedPacketReportCannotConsumeTheTroughThatRenewsTheReserve() {
+        ScriptedRenderer renderer = new ScriptedRenderer();
+        ReflectionHelpers.setField(renderer, "nativeAudio", 1L);
+        ReflectionHelpers.setField(renderer, "routeResolved", true);
+        renderer.sampleRate = 48000;
+        renderer.bufferPolicy = new AudioBufferPolicy(192, 384, 384, 0, 0);
+        renderer.reservePolicy = AudioBufferPolicy.forReserve(192, 8192, 672, 0, 0, 48000);
+        renderer.appliedReserveLimit = renderer.reservePolicy.limit();
+        renderer.stallWatch = new AudioBufferPolicy.StallWatch(0);
+        NativeStats.samples = 0;
+        int[] stats = NativeStats.stats = new int[18];
+        stats[2] = 672;
+        stats[4] = 384;
+        for (int s = 1; s <= 24; s++) {
+            renderer.now = s * 1000L;
+            stats[12] = Math.min(s, 3);
+            stats[14] = s <= 3 ? 2880 : 0;
+            stats[15] = s == 19 ? 480 : 2000;
+            if (s == 19) ReflectionHelpers.callInstanceMethod(renderer, "reportDrops");
+            ReflectionHelpers.callInstanceMethod(renderer, "tuneBuffer");
+            assertEquals("one policy sample per second, including on resize", s, NativeStats.samples);
+        }
+        assertEquals(2880, renderer.reservePolicy.frames());
+        assertEquals(4032, renderer.reservePolicy.limit());
+    }
+
+    @Test public void headsetMixKeepsEveryChannelInItsPlace() {
         for (int channels : new int[] {6, 8}) {
-            short[][] expected = {{1000, 0}, {0, 1000}, {707, 707}, {0, 0},
+            short[][] expected = {{1000, 0}, {0, 1000}, {707, 707}, {354, 354},
                     {707, 0}, {0, 707}, {707, 0}, {0, 707}};
             for (int channel = 0; channel < channels; channel++) {
                 short[] input = new short[channels];
@@ -54,6 +137,32 @@ public class AndroidAudioRendererTest {
                 assertArrayEquals(expected[channel], stereo);
             }
         }
+    }
+
+    @Test public void surroundOnAnOutputKnownToBeStereoIsSaid() {
+        assertTrue(AudioOutputSupport.stereoOnly(new int[] {2}));
+        assertTrue(AudioOutputSupport.stereoOnly(new int[] {1, 2}));
+        assertFalse("a receiver", AudioOutputSupport.stereoOnly(new int[] {6}));
+        assertFalse("one of them doesn't say", AudioOutputSupport.stereoOnly(new int[] {2, 0}));
+        assertFalse(AudioOutputSupport.stereoOnly(new int[0]));
+        int pcm = AudioPassthrough.CODEC_PCM, ac3 = AudioPassthrough.CODEC_AC3, eac3 = AudioPassthrough.CODEC_EAC3;
+        assertEquals(R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(0, ac3 | eac3));
+        assertEquals(R.string.audio_output_dolby_only, AndroidAudioRenderer.stereoOnlyMessage(ac3, ac3 | eac3));
+        assertEquals("the PC can't send Dolby",
+                R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(ac3 | eac3, 0));
+        assertEquals("the PC sends only the other one",
+                R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(ac3, eac3));
+        assertEquals(R.string.audio_output_stereo_only, AndroidAudioRenderer.stereoOnlyMessage(pcm, ac3));
+        // 5.1 PCM taken directly means surround, but not on a phone's speaker or on headphones.
+        assertTrue(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, false));
+        assertTrue(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, true));
+        assertFalse(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, true));
+        assertFalse(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_HDMI, false));
+        assertFalse(AudioOutputSupport.hasTwoSpeakers(AudioDeviceInfo.TYPE_HDMI_ARC, true));
+        for (int calls : new int[] {AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_TELEPHONY}) {
+            assertTrue(AudioOutputSupport.isForCalls(calls));
+        }
+        assertFalse(AudioOutputSupport.isForCalls(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER));
     }
 
     @Test public void headsetMixKeepsBothRearChannelsOfAFourChannelStream() {

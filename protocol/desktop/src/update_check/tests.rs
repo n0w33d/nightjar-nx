@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::Folder;
 use crate::update_net::{Response, Url};
 use std::io::Write;
 use std::net::TcpListener;
@@ -86,6 +87,30 @@ fn desktop_release_offer_and_asset_mapping_smoke() {
     assert_eq!(read(&setup_asset(&bad, &d)), Err(Failure::Address(bad)));
 }
 
+#[test]
+fn an_apple_device_waits_for_its_package_that_follows_the_release() {
+    for copy in [
+        CopyKind::MacApp(PathBuf::from("/Applications/Nightjar.app")),
+        CopyKind::Sideloaded("ios"),
+        CopyKind::Sideloaded("tvos"),
+    ] {
+        let read = |assets: &str| offer(&answer("v4.1.0", false, false, assets), "4.0.0", &copy);
+        let windows = setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#));
+        assert_eq!(read(&windows), Ok(None), "{copy:?}");
+        let name = copy.asset_name("4.1.0").unwrap();
+        let package = windows.replace(&setup(), &name);
+        let found = read(&format!("{windows},{package}")).unwrap().unwrap();
+        assert_eq!(found.asset.unwrap().name, name);
+        // Something wrong with the package itself is still shown.
+        let bare = setup_asset(&github_url(), "").replace(&setup(), &name);
+        assert_eq!(
+            read(&bare).unwrap().unwrap().asset,
+            Err(Failure::NoDigest),
+            "{copy:?}"
+        );
+    }
+}
+
 /// The real request: `cargo test -p nightjar-desktop asks_github -- --ignored`.
 #[test]
 #[ignore = "asks GitHub over the network"]
@@ -122,7 +147,8 @@ fn downloads_the_real_setup() {
         .unwrap()
         .asset
         .unwrap();
-    let part = folder("real").join("setup.part");
+    let dir = folder("real");
+    let part = dir.join("setup.part");
     let progress = Progress {
         cancel: AtomicBool::new(false),
         received: AtomicU64::new(0),
@@ -135,11 +161,12 @@ fn downloads_the_real_setup() {
 
 #[test]
 fn off_is_off_and_no_request_is_made() {
+    let dir = folder("start");
     let updates = Updates::start(
         false,
         false,
         Arc::new(|| {}),
-        folder("start").join("update-skipped.txt"),
+        dir.join("update-skipped.txt"),
     );
     assert!(updates.pending.is_none() && updates.found.is_none());
 }
@@ -405,17 +432,21 @@ fn local(url: &Url) -> bool {
     !url.secure && url.host == "127.0.0.1"
 }
 
-fn folder(name: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nj-update-check-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Windows reuses process ids: an earlier run's folder of the same name may still be there.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn folder(name: &str) -> Folder {
+    Folder::new(&format!("update-check-{name}"))
+}
+
+/// The download worker can outlive a cancellation or a failed assertion.
+/// Keep the directory until the worker drops its copy of the transport.
+struct Download {
+    net: Arc<dyn Transport>,
+    _dir: Arc<Folder>,
+}
+
+impl Transport for Download {
+    fn get(&self, url: &Url, api: bool) -> Result<Response, String> {
+        self.net.get(url, api)
+    }
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -424,14 +455,14 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// The fake installer: keeps what it was handed instead of running anything.
 struct Installer {
-    dir: PathBuf,
+    dir: Arc<Folder>,
     ran: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Installer {
     fn new(name: &str) -> Self {
         Self {
-            dir: folder(name),
+            dir: Arc::new(folder(name)),
             ran: Arc::default(),
         }
     }
@@ -439,9 +470,12 @@ impl Installer {
     fn steps(&self, net: Arc<dyn Transport>, allow: fn(&Url) -> bool) -> Steps {
         let ran = self.ran.clone();
         Steps {
-            net,
+            net: Arc::new(Download {
+                net,
+                _dir: self.dir.clone(),
+            }),
             allow,
-            dir: self.dir.clone(),
+            dir: self.dir.to_path_buf(),
             own_dir: true,
             beside: None,
             marker: Some(self.marker()),
@@ -464,9 +498,17 @@ impl Installer {
         self.ran.lock().unwrap().clone()
     }
 
+    /// After cancellation the job is gone. Only the test holds the progress
+    /// handle once the worker has finished removing the partial download.
+    fn cancelled(&self, progress: &Arc<Progress>) {
+        wait_until("cancelled download still running or left a file", || {
+            Arc::strong_count(progress) == 1 && self.parts() == 0
+        });
+    }
+
     /// No unfinished file stays behind.
     fn parts(&self) -> usize {
-        std::fs::read_dir(&self.dir)
+        std::fs::read_dir(&*self.dir)
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
@@ -733,7 +775,7 @@ fn cancel_stops_the_download_and_runs_nothing() {
         "cancelling isn't a failure"
     );
     let _ = release.send(());
-    wait_until("the file stays", || installer.parts() == 0);
+    installer.cancelled(&progress);
     for _ in 0..50 {
         assert!(updates.step().is_none());
         std::thread::sleep(Duration::from_millis(2));
@@ -742,7 +784,9 @@ fn cancel_stops_the_download_and_runs_nothing() {
     assert!(!installer.marker().exists());
     updates.update_now();
     assert!(updates.job.is_some(), "and it can start over");
+    let progress = updates.job.as_ref().unwrap().progress.clone();
     updates.cancel();
+    installer.cancelled(&progress);
 }
 
 #[test]
@@ -763,7 +807,7 @@ fn a_stream_starting_stops_the_download_and_nothing_runs() {
     updates.hold(true);
     assert!(updates.job.is_none(), "no download next to a stream");
     let _ = release.send(());
-    wait_until("the file stays", || installer.parts() == 0);
+    installer.cancelled(&progress);
     assert!(updates.step().is_none());
     assert!(installer.ran().is_empty());
 }
@@ -785,7 +829,9 @@ fn update_now_does_nothing_during_a_stream() {
     updates.hold(false);
     updates.update_now();
     assert!(updates.job.is_some(), "back on the launcher it works");
+    let progress = updates.job.as_ref().unwrap().progress.clone();
     updates.cancel();
+    installer.cancelled(&progress);
 }
 
 #[test]
@@ -807,7 +853,7 @@ fn a_finished_download_is_never_handed_over_once_a_stream_started() {
     });
     updates.hold(true);
     assert!(updates.step().is_none());
-    wait_until("the file stays", || installer.parts() == 0);
+    installer.cancelled(&progress);
     assert!(installer.ran().is_empty());
 }
 
@@ -1183,15 +1229,18 @@ fn the_appimage_flow_replaces_the_file_with_the_verified_download() {
     let bytes = body();
     let served = bytes.clone();
     let fixture = Fixture::start(move |_, _| Reply::Body(served.clone()));
-    let dir = folder("appimage");
+    let dir = Arc::new(folder("appimage"));
     let target = dir.join("Nightjar.AppImage");
     std::fs::write(&target, b"old").unwrap();
     let started = Arc::new(AtomicBool::new(false));
     let (copy, flag) = (target.clone(), started.clone());
     let steps = Steps {
-        net: native(),
+        net: Arc::new(Download {
+            net: native(),
+            _dir: dir.clone(),
+        }),
         allow: local,
-        dir: dir.clone(),
+        dir: dir.to_path_buf(),
         own_dir: false,
         beside: None,
         marker: None,
@@ -1210,7 +1259,7 @@ fn the_appimage_flow_replaces_the_file_with_the_verified_download() {
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
     assert!(started.load(Ordering::Relaxed));
     assert_eq!(
-        std::fs::read_dir(&dir).unwrap().count(),
+        std::fs::read_dir(&*dir).unwrap().count(),
         1,
         "only the new AppImage"
     );
@@ -1305,7 +1354,8 @@ fn every_failure_has_words() {
 
 #[test]
 fn a_skipped_version_is_not_offered_again_and_a_newer_one_is() {
-    let file = folder("skip").join("update-skipped.txt");
+    let dir = folder("skip");
+    let file = dir.join("update-skipped.txt");
     let (mut updates, _) = checked(CopyKind::Portable, |_| None);
     updates.skip_file = Some(file.clone());
     updates.skip();
@@ -1396,7 +1446,8 @@ fn a_launch_before_the_network_is_up_makes_one_attempt_and_leaves_it_to_the_next
 
 #[test]
 fn an_automatic_check_inside_twelve_hours_asks_nothing_and_a_due_one_records_its_time() {
-    let file = folder("last-check").join("update-last-check.txt");
+    let dir = folder("last-check");
+    let file = dir.join("update-last-check.txt");
     let now = now_ms();
     std::fs::write(&file, now.to_string()).unwrap();
     let count = Arc::new(Counting::default());
@@ -1470,7 +1521,8 @@ fn a_check_that_never_reached_github_does_not_count_for_the_next_launch() {
             })
         }
     }
-    let file = folder("unreached-check").join("update-last-check.txt");
+    let dir = folder("unreached-check");
+    let file = dir.join("update-last-check.txt");
     let run = |status, online: fn() -> bool| {
         let net = Status(status);
         let copy = CopyKind::Portable;

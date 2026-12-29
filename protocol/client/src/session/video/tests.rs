@@ -10,6 +10,103 @@ use super::*;
 use crate::video::tests::early_chunks::{records, Blocks};
 use std::sync::mpsc;
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn incoming_video_timestamp_uses_the_first_accepted_packet_across_blocks() {
+    let shared = VideoShared::new(records(false));
+    let mut host = Blocks::new();
+    let mut blocks = host.frame(&[2, 2], 1);
+    let mut invalid = blocks[0][0].clone();
+    invalid[28..32].fill(0); // No data or parity shards, so this index is out of range.
+    feed(&shared, &[invalid]);
+    assert_eq!(shared.incoming_video_timestamp(), None);
+
+    // The second packet arrived first. Neither the start of frame nor the next block
+    // may replace its timestamp, even if they disagree.
+    blocks[0][1][4..8].fill(0);
+    feed(&shared, &blocks[0][1..2]);
+    assert_eq!(shared.queue.len(), 0);
+    assert_eq!(shared.incoming_video_timestamp(), Some((1, 0)));
+    feed(&shared, &blocks[0][..1]);
+    feed(&shared, &blocks[1]);
+    assert_eq!(shared.incoming_video_timestamp(), Some((1, 0)));
+
+    let late = host.frame(&[2], 2);
+    let next = host.frame(&[2], 3);
+    feed(&shared, &next[0][..1]);
+    feed(&shared, &late[0]);
+    assert_eq!(shared.incoming_video_timestamp(), Some((3, 4500)));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn incoming_video_timestamp_precedes_gf16_assembly_and_wraps_to_zero() {
+    use crate::fec_gf16::tests::frame_packets;
+    use crate::video::tests::{config, h264_idr};
+
+    let mut receiver = VideoReceiver::new(config(0x1));
+    receiver.enable_gf16();
+    let shared = VideoShared::new(receiver);
+    let mut first = frame_packets(u32::MAX, &h264_idr(), 1000, 8192, 20);
+    first[0][4..8].fill(0xff);
+    feed(&shared, &first[..1]);
+    assert_eq!(shared.queue.len(), 0);
+    assert_eq!(
+        shared.incoming_video_timestamp(),
+        Some((u32::MAX, u32::MAX))
+    );
+    feed(&shared, &first[1..]);
+    let next = frame_packets(0, &h264_idr(), 1000, 8192, 20);
+    feed(&shared, &next[..1]);
+    feed(&shared, &first[..1]);
+    assert_eq!(shared.incoming_video_timestamp(), Some((0, 0)));
+}
+
+#[test]
+fn packet_only_updates_pass_a_busy_stats_reader_and_stay_with_their_frame() {
+    let shared = VideoShared::new(records(false));
+    let mut previous = None;
+    let first = VideoStats {
+        packets_received: 2,
+        newest_frame: 1,
+        ..Default::default()
+    };
+    shared.publish_stats(first, &mut previous);
+    let more = VideoStats {
+        packets_received: 7,
+        ..first
+    };
+    std::thread::scope(|scope| {
+        let reader = lock(&shared.stats);
+        assert!(shared.try_stats().is_none(), "teardown does not wait");
+        let (done, completed) = mpsc::channel();
+        let writer = &shared;
+        let last = &mut previous;
+        scope.spawn(move || {
+            writer.publish_stats(more, last);
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(HANG_GUARD)
+            .expect("packet count waited for a stats reader");
+        assert_eq!(shared.snapshot(reader), more);
+    });
+    assert_eq!(shared.stats(), more);
+    assert_eq!(shared.try_stats(), Some(more));
+
+    let loss = VideoStats {
+        packets_received: 8,
+        newest_frame: 3,
+        frame_drops: 1,
+        decoder_drops: 1,
+        ..more
+    };
+    shared.publish_stats(loss, &mut previous);
+    assert_eq!(shared.counters.decoder_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(shared.stats(), loss);
+    assert_eq!(shared.try_stats(), Some(loss));
+}
+
 #[test]
 fn an_unrecoverable_status_wakes_control_even_without_a_keyframe_request() {
     let signal = |parity| {

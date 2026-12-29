@@ -26,6 +26,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub use batch::{BatchReceiver, RECEIVE_BATCH};
 
 use crate::priority::{self, Qos};
+use crate::sdp::StreamLocation;
 
 /// How long a media receive waits before checking for shutdown and timeouts.
 pub const UDP_RECV_POLL_TIMEOUT: Duration = Duration::from_millis(100);
@@ -62,12 +63,38 @@ pub fn resolve(host: &str, test_ports: &[u16]) -> io::Result<SocketAddr> {
         PREFERENCE_WAIT,
         |candidate, timeout| TcpStream::connect_timeout(&candidate, timeout).is_ok(),
     )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            "no working address for host",
-        )
-    })
+    .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, NoAnswer))
+}
+
+/// None of a name's addresses took a connection on a test port, as [`resolve`] says it: the name
+/// itself was found.
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no working address for host")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// Runs `resolve` ([`resolve`]) and, when none of the addresses answered, once more after `pause`:
+/// a network that drops packets, such as mobile data, can lose every attempt of one round. A name
+/// that cannot be looked up fails at once, except where the host `may_open_later` the only port
+/// tested.
+pub(super) fn resolve_in_two_rounds(
+    may_open_later: bool,
+    mut resolve: impl FnMut() -> io::Result<SocketAddr>,
+    pause: impl FnOnce() -> io::Result<()>,
+) -> io::Result<SocketAddr> {
+    match resolve() {
+        Err(e) if may_open_later || e.get_ref().is_some_and(|e| e.is::<NoAnswer>()) => {
+            pause()?;
+            resolve()
+        }
+        first => first,
+    }
 }
 
 /// Tests every port of the first [`PROBED_ADDRESSES`] addresses at once, each pair with
@@ -130,13 +157,84 @@ fn probe(
 /// port is 0; an IPv6 scope (of `remote`, kept by the caller) stays, which link-local
 /// addresses need to connect and bind.
 pub fn local_address_toward(remote: SocketAddr) -> io::Result<SocketAddr> {
+    Ok(with_port(connected_toward(remote)?.local_addr()?, 0))
+}
+
+/// This device's address toward `remote`, and the largest packet in bytes that the route sends in
+/// one piece, where the system tells.
+pub(crate) fn route_toward(remote: SocketAddr) -> io::Result<(IpAddr, Option<u32>)> {
+    let socket = connected_toward(remote)?;
+    Ok((socket.local_addr()?.ip(), mtu(&socket, remote)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn mtu(socket: &UdpSocket, remote: SocketAddr) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let (level, name) = match remote {
+        SocketAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_MTU),
+        SocketAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_MTU),
+    };
+    let mut mtu: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the socket is open, and `mtu` and `length` are live and describe one c_int.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&raw mut mtu).cast(),
+            &mut length,
+        )
+    };
+    u32::try_from(mtu).ok().filter(|mtu| result == 0 && *mtu > 0)
+}
+
+#[cfg(windows)]
+fn mtu(socket: &UdpSocket, remote: SocketAddr) -> Option<u32> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_MTU, IPPROTO_IP, IPPROTO_IPV6, IPV6_MTU, SOCKET, getsockopt,
+    };
+    let (level, name) = match remote {
+        SocketAddr::V4(_) => (IPPROTO_IP, IP_MTU),
+        SocketAddr::V6(_) => (IPPROTO_IPV6, IPV6_MTU),
+    };
+    let mut mtu = 0u32;
+    let mut length = size_of::<u32>() as i32;
+    // SAFETY: the socket is open, and `mtu` and `length` are live and describe one DWORD.
+    let result = unsafe {
+        getsockopt(
+            socket.as_raw_socket() as SOCKET,
+            level,
+            name,
+            (&raw mut mtu).cast(),
+            &mut length,
+        )
+    };
+    (result == 0 && mtu > 0).then_some(mtu)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+fn mtu(_: &UdpSocket, _: SocketAddr) -> Option<u32> {
+    None
+}
+
+/// A UDP socket the system has picked the route to `remote` for. Nothing is sent.
+fn connected_toward(remote: SocketAddr) -> io::Result<UdpSocket> {
     let bind: SocketAddr = match remote {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let socket = UdpSocket::bind(bind)?;
     socket.connect(remote)?;
-    Ok(with_port(socket.local_addr()?, 0))
+    Ok(socket)
+}
+
+/// Where the media of `host`'s `port` go: over a direct path the PC's port may have another number on
+/// this device.
+pub fn media_target(host: SocketAddr, port: u16) -> SocketAddr {
+    use rubylight_traverse::tunnel::{local_end, Protocol};
+    local_end(with_port(host, port), Protocol::Udp)
 }
 
 /// `address` with another port, keeping an IPv6 scope.
@@ -302,17 +400,20 @@ fn granted_receive_buffer(socket: &Socket) -> io::Result<usize> {
 /// A UDP socket bound to `local` (with its IPv6 scope) on an ephemeral port, with the
 /// receive buffer stepped down from `buffer_size` until the OS accepts it (0 keeps the
 /// default). `qos` sets the queue priority as moonlight-common-c's `setSocketQos` does
-/// (`network_priority` is "prioritize stream traffic"). A kernel that refuses it is not an
+/// (`network_priority` is "prioritize stream traffic"), and `location` whether its packets are
+/// marked on the wire ([`priority::marks_media`]). A kernel that refuses it is not an
 /// error, the same as there, but `warn` hears about it, and about a receive buffer smaller than
 /// asked ([`ReceiveBuffer::short`]).
 pub fn bind_udp(
     local: SocketAddr,
     buffer_size: usize,
     qos: Qos,
+    location: StreamLocation,
     network_priority: bool,
     warn: impl Fn(&str),
 ) -> io::Result<UdpSocket> {
-    let (socket, buffer) = bind_udp_sized(local, buffer_size, qos, network_priority, &warn)?;
+    let (socket, buffer) =
+        bind_udp_sized(local, buffer_size, qos, location, network_priority, &warn)?;
     if let Some(buffer) = buffer.filter(ReceiveBuffer::short) {
         warn(&buffer.describe(&format!("{qos:?}")));
     }
@@ -390,6 +491,7 @@ pub fn bind_udp_sized(
     local: SocketAddr,
     buffer_size: usize,
     qos: Qos,
+    location: StreamLocation,
     network_priority: bool,
     warn: impl Fn(&str),
 ) -> io::Result<(UdpSocket, Option<ReceiveBuffer>)> {
@@ -401,7 +503,9 @@ pub fn bind_udp_sized(
     )?;
     socket.bind(&address.into())?;
     // Before the priority: on Linux, IP_TOS resets SO_PRIORITY.
-    if let Err(e) = priority::mark_media_socket(&socket, qos, address.is_ipv6()) {
+    if priority::marks_media(location)
+        && let Err(e) = priority::mark_media_socket(&socket, qos, address.is_ipv6())
+    {
         // Once per process: a network or OS that refuses it refuses it for every socket.
         if !TOS_REFUSED.swap(true, Ordering::Relaxed) {
             warn(&format!(
@@ -541,9 +645,10 @@ impl NextSocket {
         self.set.notify_all();
     }
 
-    /// Try the queued datagrams first. Only an empty socket pays for poll, and a
-    /// rebind wins even if the old host never stops sending. A move returns zero
-    /// so the caller can take the replacement before handling a real timeout.
+    /// Drain queued datagrams before polling. On Linux, skip the empty probe when
+    /// isolated arrivals have needed poll. A rebind wins even if the old host never
+    /// stops sending. A move returns zero so the caller can take the replacement
+    /// before handling a real timeout.
     pub fn receive(
         &self,
         batch: &mut BatchReceiver,
@@ -553,9 +658,19 @@ impl NextSocket {
         if self.pending.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let count = batch.receive(socket)?;
-        if count != 0 || timeout.is_zero() {
-            return Ok(count);
+        #[cfg(target_os = "linux")]
+        let poll_first = std::mem::take(&mut batch.polled) && batch.isolated(socket);
+        #[cfg(not(target_os = "linux"))]
+        let poll_first = false;
+        if !poll_first || timeout.is_zero() {
+            let count = batch.receive(socket)?;
+            if count != 0 || timeout.is_zero() {
+                return Ok(count);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            batch.polled = true;
         }
         let (reader, _) = self
             .wake

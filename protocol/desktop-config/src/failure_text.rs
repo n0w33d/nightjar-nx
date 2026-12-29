@@ -1,14 +1,16 @@
 //! What a stream that failed or ended tells the player: what happened, and what to do about it. The
 //! same sentences as Nightjar Android's (`NvConnectionLaunch.launchFailure`, `GameStatusText`), so
 //! the translations are shared. The desktop's stream engine and the webOS app both speak from here;
-//! the engine's own words go to the log.
+//! the engine's own words go to the log. Also what makes the Wi-Fi pause in a rhythm, for the stream
+//! doctor's card and its report.
 
 use nightjar_policy::connect_text::{
     LaunchFailureKind, StartupFailureKind, TerminationTextKey, classify_launch_failure,
     classify_startup_failure, classify_termination, format_error_code,
 };
+use nightjar_policy::doctor_v2::Platform;
 use nightjar_policy::hosts::DEFAULT_HTTP_PORT;
-use nightjar_policy::http::{GuestNotice, guest_notice};
+use nightjar_policy::http::{GuestNotice, guest_ended, guest_notice};
 use nightjar_policy::recovery::transport_termination;
 
 use crate::strings::{en, tr, trf};
@@ -18,6 +20,31 @@ use crate::strings::{en, tr, trf};
 pub const ANOTHER_PC_ANSWERS: &str = en(
     "Another PC or program answers at this PC’s address. If this PC was set up again, remove it and add it again.",
 );
+
+/// The access point leaves its channel every `returns_ms`, for about `pause_ms` at a time
+/// (`nightjar_policy::channel_scan`).
+pub fn router_scan(returns_ms: u32, pause_ms: u32) -> String {
+    trf(
+        "About every {} s the Wi-Fi pauses several times, for about {} ms each time. That is usually the router looking at other channels. A fixed Wi-Fi channel in its settings may stop this.",
+        &[&(returns_ms.saturating_add(500) / 1_000), &pause_ms],
+    )
+}
+
+/// What makes this device look for other Wi-Fi networks less often.
+pub fn stop_scans(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacOs | Platform::Ios => tr(
+            "On this device: turn off AirDrop and Handoff while you stream. They use the same Wi-Fi radio.",
+        ),
+        // Android has its own app and texts.
+        Platform::Linux | Platform::Android => tr(
+            "On this device: set the router’s BSSID in the Wi-Fi connection’s settings. The system then stops looking for other networks.",
+        ),
+        Platform::Windows => tr(
+            "On this device: lower the Wi-Fi adapter’s Roaming Aggressiveness in Device Manager, and close the list of Wi-Fi networks while you stream.",
+        ),
+    }
+}
 
 /// The ports of the stream's own connections, as moonlight-common-c names them for a stage
 /// (`LiGetPortFlagsFromStage`, without the UDP RTSP port only an old host uses), counted from the PC's HTTP port.
@@ -61,6 +88,14 @@ pub fn no_video_text(http_port: u16) -> String {
     with_ports(
         tr("The PC answered, but no video arrived. A firewall is probably blocking the stream."),
         &ports(http_port, &[("UDP", 47998), ("UDP", 48000)]),
+    )
+}
+
+/// Goes with [`no_video_text`] when the start relied on an earlier jumbo packet test. The pass is
+/// used up, so the next start tests again.
+pub fn jumbo_untested_text() -> &'static str {
+    tr(
+        "Jumbo frames passed a network test here before, so this start skipped it. Start the stream again and Nightjar tests the network first.",
     )
 }
 
@@ -137,18 +172,34 @@ pub fn guest_text(message: &str) -> Option<&'static str> {
     })
 }
 
+/// Why a reconnect ends before it asks the PC to resume: the PC says (`RustHostLastFailure`) that
+/// the player or the game ended this guest's place while the connection was lost. Only an
+/// `automatic` one ends; a person who presses may ask to join again, as the PC's settings say.
+pub fn guest_stays_out(automatic: bool, reason: Option<&str>) -> Option<&'static str> {
+    reason
+        .filter(|reason| automatic && guest_ended(reason))
+        .and_then(guest_text)
+}
+
 /// A launch or resume the PC refused with a status `code` and its own `message`.
 pub fn refused_text(code: i32, message: &str) -> String {
+    launch_refusal(code, message).1
+}
+
+/// Keep the reason beside the localized explanation. The launcher must not infer the
+/// next action from a translated sentence or from the PC's free-form diagnostics.
+pub fn launch_refusal(code: i32, message: &str) -> (LaunchFailureKind, String) {
     let message = message.trim();
+    let kind = classify_launch_failure(false, code, message);
     // A guest's refusal is a person's answer: no error number, and no settings of a PC that may
     // be a friend's.
     if let Some(text) = guest_text(message) {
-        return text.to_owned();
+        return (kind, text.to_owned());
     }
-    match classify_launch_failure(false, code, message) {
+    let text = match kind {
         LaunchFailureKind::PermissionDenied { has_reason } => {
             let denied = tr(
-                "The PC denied this request. In the PC’s web UI, enable this device and allow viewing or launching apps.",
+                "The PC didn’t allow this device to start the stream. Check this device’s permissions on the PC.",
             );
             if has_reason {
                 format!("{denied}\n\n{message}")
@@ -156,26 +207,37 @@ pub fn refused_text(code: i32, message: &str) -> String {
                 denied.to_owned()
             }
         }
-        LaunchFailureKind::HostMessage { code } => trf(
-            "The PC could not start this stream: {} (error {})",
-            &[&message, &code],
+        LaunchFailureKind::HostMessage { .. } | LaunchFailureKind::AppMissing => format!(
+            "{}\n\n{}",
+            if kind == LaunchFailureKind::AppMissing {
+                tr("This game is no longer in the PC’s library.")
+            } else {
+                tr("The PC could not start this stream.")
+            },
+            trf("The PC reported: {} (error {})", &[&message, &code]),
         ),
         LaunchFailureKind::HostError { code } => host_error_text(code),
         LaunchFailureKind::LocalOverride => app_did_not_start_text().to_owned(),
-    }
+    };
+    (kind, text)
 }
 
 fn host_error_text(code: i32) -> String {
-    trf(
-        "The PC could not start this stream (error {}). Check the status in the PC’s web UI, refresh the app list and try again.",
-        &[&code],
+    format!(
+        "{}\n\n{}",
+        tr("The PC could not start this stream."),
+        trf("Check the streaming app on the PC (error {}).", &[&code]),
     )
 }
 
 fn not_started_text(code: i32) -> String {
-    trf(
-        "The stream could not start (error {}). Try again. If it keeps happening, update Nightjar and the PC’s streaming app.",
-        &[&format_error_code(code)],
+    format!(
+        "{}\n\n{}",
+        tr("The stream could not start."),
+        trf(
+            "Check that Nightjar and the PC’s streaming app are up to date (error {}).",
+            &[&format_error_code(code)],
+        ),
     )
 }
 
@@ -202,10 +264,7 @@ pub fn stage_failed_text(
             ),
             &stage_ports(stage, http_port),
         ),
-        StartupFailureKind::VideoStart => tr(
-            "Video could not start on this device. Choose a lower resolution or another video codec in the settings, then try again.",
-        )
-        .to_owned(),
+        StartupFailureKind::VideoStart => tr("Video could not start on this device.").to_owned(),
         StartupFailureKind::AudioStart => {
             tr("Audio could not start on this device. Check its sound output, then try again.")
                 .to_owned()
@@ -234,13 +293,13 @@ pub fn termination_text(code: i32, http_port: u16) -> Option<String> {
             no_video_text(http_port)
         }
         TerminationTextKey::NoVideoFrame => {
-            en("Video arrived, but no complete picture. Lower the bitrate or use a faster network, then try again.").into()
+            en("No complete picture arrived from the PC.").into()
         }
         TerminationTextKey::UnexpectedEarly => {
             en("The PC ended the stream before the first picture. The game may have closed; start it again.").into()
         }
         TerminationTextKey::ProtectedContent => en("The PC is showing protected video, which can’t be streamed. Close it on the PC, then start the stream again.").into(),
-        TerminationTextKey::FrameConversion => en("Video encoding failed on the PC.\nTurn off HDR or change the resolution.").into(),
+        TerminationTextKey::FrameConversion => en("The PC couldn’t prepare the video.").into(),
         TerminationTextKey::HostGone | TerminationTextKey::Disconnected => {
             // Android has no disconnected case and falls back to its generic text with the
             // code; desktop keeps the explicit words (the follow-up is Android's case).
@@ -250,15 +309,15 @@ pub fn termination_text(code: i32, http_port: u16) -> Option<String> {
             // The renderer's own failure reason is not in this code-only text's reach on
             // desktop (Android reads it from its renderer); the code itself is.
             let other = format_error_code(code);
-            trf("The video renderer failed on this device (error {}).", &[&other])
+            format!("{}\n\n{}", tr("Nightjar couldn’t show the video on this device."), trf("Video display error ({}).", &[&other]))
         }
         TerminationTextKey::Decoder => {
             let other = format_error_code(code);
-            trf("The video decoder failed on this device (error {}).", &[&other])
+            format!("{}\n\n{}", tr("Nightjar couldn’t show the video on this device."), trf("Video decoding error ({}).", &[&other]))
         }
         TerminationTextKey::Unexpected(_) => {
             let other = format_error_code(code);
-            trf("The PC ended the stream with an error ({}). Check the PC’s screen and its streaming app, then connect again.", &[&other])
+            format!("{}\n\n{}", tr("The PC ended the stream unexpectedly."), trf("Check the streaming app on the PC ({}).", &[&other]))
         }
     })
 }
@@ -308,9 +367,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_person_brings_a_removed_guest_back() {
+        let removed = Some("The player removed you from the game");
+        let text = guest_stays_out(true, removed).expect("a reconnect ends");
+        assert!(text.starts_with("The person playing removed you"), "{text}");
+        for ended in [
+            "The player does not let you join this game",
+            "Your time as a guest in this game ended",
+            "The game you joined ended",
+        ] {
+            assert!(guest_stays_out(true, Some(ended)).is_some(), "{ended}");
+        }
+        assert_eq!(guest_stays_out(false, removed), None);
+        // Anything else is no reason to stay out, a lost connection least of all.
+        for other in [
+            None,
+            Some(""),
+            Some(rubylight_protocol::control::DEVICE_LOST),
+            Some("Encoder failed"),
+        ] {
+            assert_eq!(guest_stays_out(true, other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_game_names_the_problem_before_the_diagnostics() {
+        let (kind, missing) = launch_refusal(404, "application not found");
+        assert_eq!(kind, LaunchFailureKind::AppMissing);
+        let (summary, detail) = missing.split_once("\n\n").unwrap();
+        assert_eq!(summary, "This game is no longer in the PC’s library.");
+        assert!(detail.contains("404") && detail.contains("application not found"));
+    }
+
+    #[test]
     fn any_other_refusal_keeps_its_advice_and_the_pcs_words() {
         let denied = refused_text(403, "Device disabled");
-        assert!(denied.contains("web UI") && denied.ends_with("Device disabled"));
+        assert!(denied.contains("permissions on the PC") && denied.ends_with("Device disabled"));
         let ended = with_host_reason("It ended.".into(), Some("Encoder failed"));
         assert!(ended.starts_with("It ended.") && ended.contains("Encoder failed"));
     }

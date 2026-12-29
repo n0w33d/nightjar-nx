@@ -18,6 +18,15 @@ fn a_longer_notice_shows_longer_within_limits() {
 }
 
 #[test]
+fn private_networks_translate_validation_and_lifecycle_but_keep_provider_details() {
+    with_lang(Lang::De, || {
+        assert!(tr("Enter a managed 16-digit ZeroTier network ID").contains("16-stellige"));
+        assert!(tr("Play over the internet is off").contains("ausgeschaltet"));
+        assert_eq!(tr("SDK 4711"), "SDK 4711");
+    });
+}
+
+#[test]
 fn english_is_the_literal_and_german_is_looked_up() {
     assert_eq!(translate(Lang::En, "Add PC"), "Add PC");
     assert_eq!(translate(Lang::De, "Add PC"), "PC hinzufügen");
@@ -296,7 +305,8 @@ fn split_args(after: &str) -> Vec<&str> {
 
 /// Helpers that translate their text arguments themselves, and how many of the arguments
 /// after the prefix are text: call sites pass the English literal.
-const HELPERS: [(&str, usize); 14] = [
+const HELPERS: [(&str, usize); 15] = [
+    ("plain_button(", 1),
     ("quiet_button(", 1),
     ("danger_button(", 1),
     ("rows.section(", 1),
@@ -387,8 +397,10 @@ fn marked() -> &'static [Marked] {
                     }
                     for arg in helper_args(code, prefix, start).into_iter().take(count) {
                         let arg = arg.trim();
+                        // A row without a name gives an empty one, which says nothing.
                         if arg.starts_with('"')
                             && let Some((text, _)) = literal(arg)
+                            && !text.is_empty()
                         {
                             found.push(Marked {
                                 file,
@@ -480,11 +492,15 @@ const SAME_IN_ENGLISH: &[&str] = &[
     "Nightjar {}",
     "{} %",
     "Ctrl",
+    "Num Lock",
+    "Print Screen",
+    "Scroll Lock",
     "Shift",
     "Ctrl+F",
     "V-Sync",
     "{} ms",
     "{} fps",
+    "{} Mbps",
     "{} nits",
     "OK",
     "Share / Misc",
@@ -512,7 +528,6 @@ const SAME_IN_ENGLISH: &[&str] = &[
     "Headset",
     "Overlay",
     "Frame pacing",
-    "Input-only",
     "Mouse",
     "Display ({} Hz)",
     "X / West",
@@ -574,6 +589,21 @@ const SAME_IN_ENGLISH: &[&str] = &[
     "DualSense (USB/IP)",
     "Switch 2 Pro (USB/IP)",
     "DualShock 4 (ViGEmBus)",
+    "Cover {}",
+    // The stream overlay's units and loanwords, as Android's translations keep them.
+    "{} ms RTT",
+    "Host:",
+    "Client",
+    "warm",
+    "{} W",
+    "{} px/s",
+    " · software",
+    "{} capture",
+    "encoder {}%",
+    "PC CPU",
+    "PC GPU",
+    "PC GPU {}",
+    "{}-bit",
 ];
 
 #[test]
@@ -773,10 +803,11 @@ fn no_shown_text_says_experimental_in_any_language() {
             found.join("\n")
         );
     }
-    let shown = |file: &str, text: &str| all_marked.iter().any(|m| m.file == file && m.text == text);
+    let shown =
+        |file: &str, text: &str| all_marked.iter().any(|m| m.file == file && m.text == text);
     for (file, text) in [
-        ("app/control_center/pages.rs", "Send image to PC"),
-        ("app/control_center/pages.rs", "Copy PC image here"),
+        ("stream_menu.rs", "Send image to PC"),
+        ("stream_menu.rs", "Copy PC image here"),
         ("ui/pages.rs", "Shared folders"),
         ("ui/settings/video_sections.rs", "4:4:4 full color"),
         ("ui/pages.rs", "Co-op"),
@@ -1037,7 +1068,10 @@ fn untranslated_sentences(source: &str) -> Vec<(usize, String)> {
 #[test]
 fn the_webos_app_says_nothing_in_english_only() {
     let mut found = Vec::new();
-    for (file, source) in MARKED_ONLY.into_iter().filter(|(file, _)| file.starts_with("webos/")) {
+    for (file, source) in MARKED_ONLY
+        .into_iter()
+        .filter(|(file, _)| file.starts_with("webos/"))
+    {
         for (line, text) in untranslated_sentences(source) {
             if !TV_IN_ENGLISH.contains(&text.as_str()) {
                 found.push(format!("{file}:{line}: {text:?}"));
@@ -1158,8 +1192,14 @@ fn match_arm_texts_in_radeon_go_through_en() {
 #[test]
 fn a_translated_text_is_not_used_bare() {
     // The catch-all: whatever call it is in, a literal that has a German entry and is not in
-    // tr(), trf(), en() or a helper's text argument would show in English. The stream
-    // overlay's labels stay English and are not read here.
+    // tr(), trf(), en() or a helper's text argument would show in English. This
+    // includes the live Debug overlay. Only the copy for reports stays English.
+    for file in ["stream/stats.rs", "stream/overlay.rs", "performance.rs"] {
+        assert!(
+            SOURCES.iter().any(|(name, _)| *name == file),
+            "{file} must be checked for bare labels"
+        );
+    }
     let table = lookup(Lang::De);
     let at: std::collections::HashSet<(&str, usize)> =
         marked().iter().map(|m| (m.file, m.at)).collect();
@@ -1173,9 +1213,8 @@ fn a_translated_text_is_not_used_bare() {
                 continue;
             }
             // Neither does a pattern of a match, nor the name of a folder in a path.
-            let after = literal(&lexed.code[*start..]).map_or("", |(_, end)| {
-                lexed.code[*start + end..].trim_start()
-            });
+            let after = literal(&lexed.code[*start..])
+                .map_or("", |(_, end)| lexed.code[*start + end..].trim_start());
             if after.starts_with("=>")
                 || (after.starts_with('|') && !after.starts_with("||"))
                 || before.ends_with("folder.join(")

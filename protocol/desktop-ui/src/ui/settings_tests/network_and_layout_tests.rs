@@ -94,6 +94,14 @@ fn settings_screenshots() {
             f.l.settings_view.query = "teleport".into();
             shoot(&mut f, "settings-search-nothing");
             f.l.settings_view.query.clear();
+            // Customized only: the changed settings of every section, and with none changed.
+            f.l.settings_view.set_customized_only(true);
+            shoot(&mut f, "settings-customized");
+            let changed = std::mem::take(&mut f.l.settings);
+            f.l.settings_view.set_customized_only(true);
+            shoot(&mut f, "settings-customized-nothing");
+            f.l.settings = changed;
+            f.l.settings_view.set_customized_only(false);
             f.l.settings_view.section = "App";
             f.l.settings_view.confirm_reset = true;
             f.l.settings_view.to_top = true;
@@ -129,7 +137,7 @@ fn settings_screenshots() {
             f.l.settings_view.section = "Display & image";
             f.l.settings_view.to_top = true;
             f.settle();
-            click_value(&mut f, "Frame pacing", "Lowest latency");
+            click_value(&mut f, "Frame pacing", "Low latency");
             shoot(&mut f, "settings-frame-pacing-list");
             // About: the version, the source link and the credits, top and end.
             let mut f = fresh();
@@ -160,7 +168,7 @@ fn settings_screenshots() {
                 f.l.settings_view.section = "Streaming";
                 f.l.settings_view.to_top = true;
                 shoot(&mut f, &format!("settings-connection-test-{count}"));
-                f.l.settings_view.section = "Advanced";
+                f.l.settings_view.section = "Expert";
                 f.l.settings_view.to_top = true;
                 shoot(&mut f, &format!("settings-frame-pace-{count}"));
             }
@@ -543,10 +551,10 @@ fn keyboard_follows_text_fields_is_a_controls_setting_on_by_default() {
     )));
 }
 
-/// A row that does nothing with another setting's value, or on this computer, says why under its
-/// label, as Android's tags do; it says nothing where it works.
+/// Mouse speed does nothing with Desktop pointer and says so; it stays, since the stream's shortcut
+/// changes the mode and a trackpad on iOS uses it in every mode.
 #[test]
-fn rows_that_do_nothing_here_say_why() {
+fn rows_follow_the_mouse_mode() {
     use crate::config::MouseMode;
     let mut f = settings_with(Settings {
         mouse_mode: MouseMode::Absolute,
@@ -555,7 +563,7 @@ fn rows_that_do_nothing_here_say_why() {
     open_folds(&mut f);
     in_section(&mut f, "Mouse & keyboard");
     assert!(
-        shows(&f, "Not used with Desktop pointer"),
+        shows(&f, "Mouse speed") && shows(&f, "Not used with Desktop pointer"),
         "Mouse speed: {:?}",
         f.drawn
     );
@@ -567,30 +575,26 @@ fn rows_that_do_nothing_here_say_why() {
     f.l.screen_keyboard = true;
     f.l.settings.mouse_mode = MouseMode::Capture;
     f.settle();
-    assert!(!shows(&f, "Not used with"), "{:?}", f.drawn);
-    // Automatic sends relative movement while a game holds the pointer: Mouse speed counts.
-    f.l.settings.mouse_mode = MouseMode::Automatic;
-    f.settle();
-    assert!(!shows(&f, "Not used with Automatic"), "{:?}", f.drawn);
-    f.l.settings.mouse_mode = MouseMode::Capture;
-    f.settle();
-    // Local cursor draws in the Desktop pointer and Automatic modes.
-    in_section(&mut f, "Debug");
     assert!(
-        shows(&f, "Not used with Captured"),
-        "Local cursor: {:?}",
-        f.drawn
-    );
-    f.l.settings.mouse_mode = MouseMode::Absolute;
-    f.settle();
-    assert!(!shows(&f, "Not used with Captured"), "{:?}", f.drawn);
-    f.l.settings.mouse_mode = MouseMode::Automatic;
-    f.settle();
-    assert!(
-        !shows(&f, "Not used with Automatic") && !shows(&f, "Not used with Captured"),
+        shows(&f, "Mouse speed") && !shows(&f, "Not used with Desktop pointer"),
         "{:?}",
         f.drawn
     );
+    // Automatic sends relative movement while a game holds the pointer: Mouse speed counts.
+    f.l.settings.mouse_mode = MouseMode::Automatic;
+    f.settle();
+    assert!(shows(&f, "Mouse speed"), "{:?}", f.drawn);
+    f.l.settings.mouse_mode = MouseMode::Capture;
+    f.settle();
+    // Local cursor draws in every mode.
+    in_section(&mut f, "Debug");
+    assert!(shows(&f, "Local cursor"), "{:?}", f.drawn);
+    f.l.settings.mouse_mode = MouseMode::Absolute;
+    f.settle();
+    assert!(shows(&f, "Local cursor"), "{:?}", f.drawn);
+    f.l.settings.mouse_mode = MouseMode::Automatic;
+    f.settle();
+    assert!(shows(&f, "Local cursor"), "{:?}", f.drawn);
 }
 
 /// The rows that were two switches each are one choice, and a value saved by an earlier version

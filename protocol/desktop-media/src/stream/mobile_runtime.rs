@@ -95,6 +95,8 @@ pub fn adjust_video_rect(
     safe_insets_pt: SafeInsets,
     pixel_density: f32,
     safe_area_fit: bool,
+    // "Video at the top": the picture keeps to the safe area's upper edge.
+    top: bool,
     pic_x_permille: i32,
     pic_y_permille: i32,
     zoom_scale: f32,
@@ -121,7 +123,7 @@ pub fn adjust_video_rect(
             rect.w = nw;
             rect.h = nh;
             rect.x = sl + (avail_w - nw) * 0.5;
-            rect.y = st + (avail_h - nh) * 0.5;
+            rect.y = st + if top { 0.0 } else { (avail_h - nh) * 0.5 };
         }
     }
 
@@ -158,17 +160,10 @@ pub fn adjust_video_rect(
     rect
 }
 
-/// Applies mobile cellular/metered bitrate capping when `mobile_bitrate_kbps > 0`.
-pub fn cap_mobile_bitrate(
-    requested_kbps: u32,
-    mobile_cap_kbps: u32,
-    is_mobile_or_metered: bool,
-) -> u32 {
-    if is_mobile_or_metered && mobile_cap_kbps > 0 {
-        requested_kbps.min(mobile_cap_kbps)
-    } else {
-        requested_kbps
-    }
+/// Whether the phone itself plays the game's rumble: the setting is on and none of the connected
+/// controllers (`pads`: whether each can rumble) plays it.
+pub fn device_rumbles(fallback: bool, mut pads: impl Iterator<Item = bool>) -> bool {
+    fallback && !pads.any(|rumbles| rumbles)
 }
 
 /// The device's motion as a controller held in front of its picture reports it, whichever way
@@ -184,6 +179,8 @@ fn as_controller_motion(motion: crate::ios_bridge::DeviceMotion) -> ([f32; 3], [
 /// Per-stream mobile touch, virtual gamepad, and audio-to-haptics state.
 pub struct MobileRuntime {
     pub touch_sm: TouchStateMachine,
+    /// What a slow finger moved the pointer by less than a whole step: it goes with the next move.
+    touch_move_rest: (f32, f32),
     pub pad_runtime: OnScreenPadRuntime,
     pub pad_layout_landscape: PadLayout,
     pub pad_layout_portrait: PadLayout,
@@ -197,6 +194,8 @@ pub struct MobileRuntime {
     pub zoom_scale: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    /// iPhone and iPad: the picture is on a connected monitor, and this screen is its touchpad.
+    pub on_monitor: bool,
     /// Last rendered (adjusted) video rect and render output size written by `render_flip`.
     pub last_video_rect: Option<(SDL_FRect, (i32, i32))>,
     /// Last egui zoom factor synced from `overlay.rs` so OSC hit-testing matches drawing 1:1.
@@ -211,11 +210,15 @@ pub struct MobileRuntime {
     pub controls_pane: Option<SafeInsets>,
     /// iPhone Duo: since when the stream is without the focus (`Streaming::keep_focus_on_duo`).
     pub unfocused_since: Option<std::time::Instant>,
+    /// The screen is turned all the way up for HDR (`Streaming::follow_monitor`).
+    pub brightness_boosted: bool,
     /// When the app last came back to the front (`Streaming::reconnect_plan`).
     pub resumed_at: Option<std::time::Instant>,
     /// Reusable scratch buffer for `TouchStateMachine` output actions (zero alloc per motion).
     pub touch_actions_scratch: Vec<TouchAction>,
     pub pending_gestures: Vec<FingerTapAction>,
+    /// Where the last finger tap was, in window points, for its right click (Windows and Linux).
+    pub tapped_at: Option<(f32, f32)>,
     pub pcm_ring: Arc<SpscPcmRing>,
     pub audio_haptics_dsp: AudioHapticsDsp,
     pub rumble_mixer: RumblePriorityMixer,
@@ -225,6 +228,8 @@ pub struct MobileRuntime {
     pub ios_audio_mic_state: Option<(bool, bool)>,
     pub last_tick_ms: u64,
     pub last_motion_ms: u64,
+    /// The PC has a reading of the device's gyro that no zero has ended yet.
+    device_turning: bool,
     pub last_audio_route_gen: u64,
     /// Most recent active physical controller bitmask observed on this stream, preserved when
     /// `raise_all_keys` flushes the virtual pad without a direct `&Gamepads` handle.
@@ -241,6 +246,7 @@ impl MobileRuntime {
     pub fn new() -> Self {
         Self {
             touch_sm: TouchStateMachine::new(),
+            touch_move_rest: (0.0, 0.0),
             pad_runtime: OnScreenPadRuntime::new(),
             pad_layout_landscape: PadLayout::default_landscape(),
             pad_layout_portrait: PadLayout::default_portrait(),
@@ -253,6 +259,7 @@ impl MobileRuntime {
             zoom_scale: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
+            on_monitor: false,
             last_video_rect: None,
             ui_zoom_factor: 1.0,
             cached_safe_insets: SafeInsets::default(),
@@ -260,9 +267,11 @@ impl MobileRuntime {
             turn_lock: super::orientation::TurnLock::default(),
             controls_pane: None,
             unfocused_since: None,
+            brightness_boosted: false,
             resumed_at: None,
             touch_actions_scratch: Vec::new(),
             pending_gestures: Vec::new(),
+            tapped_at: None,
             pcm_ring: Arc::new(SpscPcmRing::new()),
             audio_haptics_dsp: AudioHapticsDsp::new(48_000, AudioHapticsConfig::default()),
             rumble_mixer: RumblePriorityMixer::new(),
@@ -271,6 +280,7 @@ impl MobileRuntime {
             ios_audio_mic_state: None,
             last_tick_ms: 0,
             last_motion_ms: 0,
+            device_turning: false,
             last_audio_route_gen: crate::ios_bridge::audio_route_generation(),
             last_active_pads_mask: 0,
         }
@@ -363,6 +373,22 @@ impl MobileRuntime {
         safe: SafeInsets,
         settings: &Settings,
     ) -> SDL_FRect {
+        if self.on_monitor {
+            // The cutout, the fold, the keyboard and the picture's place are the device's own.
+            return adjust_video_rect(
+                super::viewport(picture, area, settings.video_scaling, false),
+                area,
+                SafeInsets::default(),
+                1.0,
+                false,
+                false,
+                0,
+                0,
+                self.zoom_scale,
+                self.pan_x,
+                self.pan_y,
+            );
+        }
         let above = self.picture_above_fold(picture, area, density);
         let base = above.unwrap_or_else(|| {
             super::viewport(
@@ -384,6 +410,7 @@ impl MobileRuntime {
             safe,
             density,
             fit,
+            settings.align_video_top,
             settings.picture_position_x,
             settings.picture_position_y,
             self.zoom_scale,
@@ -418,6 +445,25 @@ impl MobileRuntime {
         (2.0 * vp.x + vp.w - x, 2.0 * vp.y + vp.h - y)
     }
 
+    /// Where the picture lies on this screen for a Pencil or an absolute mouse, of its place `rect`
+    /// in the picture's output `area`: on a monitor the whole screen (`surface`, in pixels) stands
+    /// for the whole monitor.
+    pub(super) fn picture_on_surface(
+        &self,
+        (rect, area): (SDL_FRect, (i32, i32)),
+        surface: (i32, i32),
+    ) -> (SDL_FRect, (i32, i32)) {
+        if !self.on_monitor {
+            return (rect, area);
+        }
+        let (x, y, w, h) = nightjar_policy::monitor_output::on_surface(
+            (rect.x, rect.y, rect.w, rect.h),
+            area,
+            (surface.0 as f32, surface.1 as f32),
+        );
+        (SDL_FRect { x, y, w, h }, surface)
+    }
+
     /// Builds a normalized [`VideoViewport`] from the cached adjusted video rectangle, falling back
     /// to `fallback` or the full window if no frame has been rendered yet.
     pub fn video_viewport(
@@ -446,10 +492,18 @@ impl MobileRuntime {
         }
     }
 
-    pub fn touch_config(settings: &Settings, host_supports_multi_touch: bool) -> TouchConfig {
+    pub fn touch_config(
+        &self,
+        settings: &Settings,
+        host_supports_multi_touch: bool,
+    ) -> TouchConfig {
         TouchConfig {
-            mode: settings.touch_mode,
-            sensitivity: (settings.mouse_speed as f32 / 100.0).clamp(0.25, 3.0),
+            mode: if self.on_monitor {
+                nightjar_policy::monitor_output::touch_mode(settings.touch_mode)
+            } else {
+                settings.touch_mode
+            },
+            sensitivity: nightjar_policy::touch_modes::touch_sensitivity(settings.mouse_speed),
             pinch_to_zoom: settings.pinch_to_zoom,
             three_finger_tap: settings.three_finger_tap,
             four_finger_tap: settings.four_finger_tap,
@@ -479,6 +533,12 @@ impl MobileRuntime {
         }
     }
 
+    /// Lets go of every finger and button (e.g. on background / menu open).
+    pub(super) fn reset_touch(&mut self, out: &mut Vec<TouchAction>) {
+        self.touch_sm.reset_contacts(out);
+        self.touch_move_rest = (0.0, 0.0);
+    }
+
     /// Dispatches a list of [`TouchAction`] values into the Moonlight [`InputQueue`].
     pub fn apply_touch_actions(
         &mut self,
@@ -489,10 +549,10 @@ impl MobileRuntime {
         for &action in actions {
             match action {
                 TouchAction::RelativeMouse { dx, dy } => {
-                    let ix = dx.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                    let iy = dy.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                    if ix != 0 || iy != 0 {
-                        let _ = q.send_mouse_move(ix, iy);
+                    if let Some((x, y)) =
+                        super::direct_motion::scale(&mut self.touch_move_rest, dx, dy, 1.0)
+                    {
+                        let _ = q.send_mouse_move(x, y);
                     }
                 }
                 TouchAction::AbsoluteMouse { nx, ny } => {
@@ -511,16 +571,7 @@ impl MobileRuntime {
                     let _ = q.send_mouse_button(code, pressed);
                 }
                 TouchAction::Scroll { dx, dy } => {
-                    if dy.abs() > 1e-4 {
-                        let _ = q.send_high_res_scroll(
-                            (dy * 120.0).round().clamp(-32767.0, 32767.0) as i16,
-                        );
-                    }
-                    if dx.abs() > 1e-4 {
-                        let _ = q.send_high_res_hscroll(
-                            (dx * 120.0).round().clamp(-32767.0, 32767.0) as i16,
-                        );
-                    }
+                    let _ = q.send_wheel_turn(f64::from(dx), f64::from(dy));
                 }
                 TouchAction::ZoomPan {
                     scale,
@@ -697,6 +748,7 @@ impl MobileRuntime {
     }
 
     /// Advances momentum, Audio-to-Haptics DSP -> CoreHaptics / controllers, and CoreMotion gyro fallback.
+    /// `device_gyro`: the device's gyro plays, for a controller without one and outside the menu.
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
@@ -705,7 +757,7 @@ impl MobileRuntime {
         viewport: VideoViewport,
         ref_size: (i16, i16),
         host_supports_multi_touch: bool,
-        physical_pad_has_gyro: bool,
+        device_gyro: bool,
         rumble_allowed: bool,
         pads: &crate::gamepad::Gamepads,
         q: &mut InputQueue,
@@ -719,7 +771,7 @@ impl MobileRuntime {
         self.last_active_pads_mask = pads.active_mask();
 
         // 1. Touch momentum and pending tap release pulses (reusing scratch buffer).
-        let cfg = Self::touch_config(settings, host_supports_multi_touch);
+        let cfg = self.touch_config(settings, host_supports_multi_touch);
         let mut actions = std::mem::take(&mut self.touch_actions_scratch);
         actions.clear();
         self.touch_sm
@@ -823,13 +875,15 @@ impl MobileRuntime {
         }
 
         // 3. CoreMotion device gyro/accel fallback for grips without motion sensors.
-        if settings.gamepad_motion_fallback
-            && settings.controller_motion
-            && !physical_pad_has_gyro
-            && now_ms.saturating_sub(self.last_motion_ms) >= 10
-        {
+        if !(device_gyro && settings.gamepad_motion_fallback && settings.controller_motion) {
+            if std::mem::take(&mut self.device_turning) {
+                // The game would go on turning with the last reading.
+                let _ = q.send_controller_motion(0, motion_type::GYRO, 0.0, 0.0, 0.0);
+            }
+        } else if now_ms.saturating_sub(self.last_motion_ms) >= 10 {
             self.last_motion_ms = now_ms;
             if let Some(motion) = crate::ios_bridge::read_device_motion() {
+                self.device_turning = true;
                 let (gyro, accel) = as_controller_motion(motion);
                 let _ = q.send_controller_motion(0, motion_type::GYRO, gyro[0], gyro[1], gyro[2]);
                 let _ =
@@ -852,6 +906,50 @@ impl MobileRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Control Center opens while the phone itself steers: one zero ends the turn.
+    #[test]
+    fn the_phones_gyro_comes_to_rest_with_the_menu() {
+        let mut mobile = MobileRuntime::new();
+        let pads = crate::gamepad::Gamepads::default();
+        let mut q = InputQueue::new(&nightjar_core::control::HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            feature_flags: 0x03,
+            ..Default::default()
+        });
+        let empty = q.len();
+        let mut tick = |mobile: &mut MobileRuntime, now_ms, device_gyro| {
+            mobile.tick(
+                now_ms,
+                &Settings {
+                    gamepad_motion_fallback: true,
+                    ..Default::default()
+                },
+                VideoViewport::default(),
+                (1920, 1080),
+                false,
+                device_gyro,
+                true,
+                &pads,
+                &mut q,
+            );
+            q.len()
+        };
+        mobile.device_turning = true;
+        assert_eq!(tick(&mut mobile, 100, true), empty, "still playing");
+        assert_eq!(tick(&mut mobile, 120, false), empty + 1);
+        assert_eq!(tick(&mut mobile, 140, false), empty + 1, "said once");
+    }
+
+    /// "when no rumble-capable controller is connected": a controller without motors leaves the
+    /// rumble to the phone.
+    #[test]
+    fn the_phone_rumbles_unless_a_controller_can() {
+        assert!(device_rumbles(true, [].into_iter()));
+        assert!(device_rumbles(true, [false, false].into_iter()));
+        assert!(!device_rumbles(true, [false, true].into_iter()));
+        assert!(!device_rumbles(false, [].into_iter()));
+    }
 
     #[test]
     fn half_open_touch_matches_the_picture_before_and_after_a_redraw() {
@@ -903,6 +1001,40 @@ mod tests {
     }
 
     #[test]
+    fn safe_area_fit_keeps_the_picture_at_the_top_when_asked() {
+        let base = SDL_FRect {
+            x: 0.0,
+            y: 0.0,
+            w: 2048.0,
+            h: 1152.0,
+        };
+        let safe = SafeInsets {
+            top: 12.0,
+            bottom: 10.0,
+            left: 0.0,
+            right: 0.0,
+        };
+        let y = |top| {
+            adjust_video_rect(
+                base,
+                (2048, 1536),
+                safe,
+                2.0,
+                true,
+                top,
+                0,
+                0,
+                1.0,
+                0.0,
+                0.0,
+            )
+            .y
+        };
+        assert_eq!(y(true), 24.0);
+        assert_eq!(y(false), 24.0 + (1536.0 - 44.0 - 1152.0) / 2.0);
+    }
+
+    #[test]
     fn adjust_video_rect_applies_safe_area_offset_and_zoom() {
         let base = SDL_FRect {
             x: 0.0,
@@ -916,7 +1048,19 @@ mod tests {
             left: 59.0,
             right: 59.0,
         };
-        let fitted = adjust_video_rect(base, (2532, 1170), safe, 3.0, true, 0, 0, 1.0, 0.0, 0.0);
+        let fitted = adjust_video_rect(
+            base,
+            (2532, 1170),
+            safe,
+            3.0,
+            true,
+            false,
+            0,
+            0,
+            1.0,
+            0.0,
+            0.0,
+        );
         assert!(fitted.x >= 59.0 * 3.0 - 0.5);
         assert!(fitted.w <= 2532.0 - 118.0 * 3.0 + 1.0);
 
@@ -925,6 +1069,7 @@ mod tests {
             (2532, 1170),
             SafeInsets::default(),
             3.0,
+            false,
             false,
             0,
             0,
@@ -955,12 +1100,67 @@ mod tests {
         ));
     }
 
+    fn rubylight_queue() -> InputQueue {
+        let mut q = InputQueue::new(&nightjar_core::control::HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            ..Default::default()
+        });
+        // The packet that opens every stream's input.
+        q.drain(std::time::Instant::now(), false, &mut Vec::new());
+        q
+    }
+
+    /// What the PC gets for touch movement of `(dx, dy)`, one entry per packet.
+    fn moves_sent(
+        mobile: &mut MobileRuntime,
+        q: &mut InputQueue,
+        d: &[(f32, f32)],
+    ) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        for &(dx, dy) in d {
+            mobile.apply_touch_actions(&[TouchAction::RelativeMouse { dx, dy }], (1920, 1080), q);
+            q.drain(std::time::Instant::now(), false, &mut packets);
+        }
+        packets.into_iter().map(|p| p.data).collect()
+    }
+
+    /// At 25 percent mouse speed one point of a slow finger is a quarter of a step.
     #[test]
-    fn mobile_bitrate_cap_applies_only_on_mobile_or_metered() {
-        assert_eq!(cap_mobile_bitrate(60_000, 15_000, true), 15_000);
-        assert_eq!(cap_mobile_bitrate(60_000, 15_000, false), 60_000);
-        assert_eq!(cap_mobile_bitrate(10_000, 15_000, true), 10_000);
-        assert_eq!(cap_mobile_bitrate(60_000, 0, true), 60_000);
+    fn slow_touch_movement_adds_up() {
+        use nightjar_core::input::packets::InputEvent::MouseMove;
+        let mut mobile = MobileRuntime::new();
+        let mut q = rubylight_queue();
+        let step = |dx, dy| MouseMove { dx, dy }.encode(true);
+        let sent = moves_sent(&mut mobile, &mut q, &[(0.25, -0.5); 40]);
+        // Every second event completes a step upwards, every fourth one to the right.
+        assert_eq!(sent.len(), 20);
+        for pair in sent.chunks(2) {
+            assert_eq!(pair, [step(0, -1), step(1, -1)]);
+        }
+        // Back and forth ends where it began.
+        assert!(moves_sent(&mut mobile, &mut q, &[(0.75, 0.0), (-0.75, 0.0)].repeat(4)).is_empty());
+        // What was left over does not move the pointer after the menu or another app was open.
+        assert!(moves_sent(&mut mobile, &mut q, &[(0.75, 0.75)]).is_empty());
+        mobile.reset_touch(&mut Vec::new());
+        assert!(moves_sent(&mut mobile, &mut q, &[(0.5, 0.5)]).is_empty());
+    }
+
+    /// Two fingers that move slowly scroll as far as ones that move the same way fast.
+    #[test]
+    fn slow_two_finger_scrolling_adds_up() {
+        use nightjar_core::input::packets::InputEvent::Scroll;
+        let mut mobile = MobileRuntime::new();
+        let mut q = rubylight_queue();
+        let mut packets = Vec::new();
+        // A tenth of a point per event, as `TouchStateMachine` scales it: 25 points in all.
+        for _ in 0..250 {
+            let action = TouchAction::Scroll { dx: 0.0, dy: 0.004 };
+            mobile.apply_touch_actions(&[action], (1920, 1080), &mut q);
+            q.drain(std::time::Instant::now(), false, &mut packets);
+        }
+        let step = Scroll { amount: 1 }.encode(true);
+        assert_eq!(packets.len(), 120, "one click of the wheel");
+        assert!(packets.iter().all(|p| p.data == step));
     }
 
     #[test]

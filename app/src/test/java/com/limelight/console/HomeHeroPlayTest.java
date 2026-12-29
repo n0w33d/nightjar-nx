@@ -6,6 +6,7 @@ import static com.limelight.nativeapi.NativeApiFixtures.nativeHost;
 import static com.limelight.nativeapi.NativeApiFixtures.ok;
 import static com.limelight.nativeapi.NativeApiFixtures.session;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -28,6 +29,7 @@ import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.http.TestHosts;
 
 import org.junit.After;
 import org.junit.Before;
@@ -184,6 +186,73 @@ public class HomeHeroPlayTest {
         assertTrue(home.ended.isEmpty());
     }
 
+    private static HostCapabilities target(String run) {
+        return TestHosts.caps("<root status_code=\"200\"><RustHostVersion>3.0.0</RustHostVersion>"
+                + "<PairStatus>1</PairStatus><GameQuitTarget>" + run + "</GameQuitTarget></root>");
+    }
+
+    @Test
+    public void quitDoesNotFollowTheSameTitleThroughReplacementOrReturn() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel.GameCard card = HomeModel.of(snapshot, Collections.singleton("tower")).continuePlaying.get(0);
+        HomeGameActions actions = ReflectionHelpers.getField(home, "gameActions");
+        String first = "11.b4ee41d4-887d-4c70-8b78-ff9b54b7af35.0";
+        for (String now : new String[] {"11.30e6ba23-1050-46c1-8c28-994183afe3e0.0",
+                "11.b4ee41d4-887d-4c70-8b78-ff9b54b7af35.1", "none"}) {
+            tower.caps = target(first);
+            actions.quitHero(card);
+            tower.caps = target(now);
+            prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(now, home.ended.isEmpty());
+            assertEquals(home.getString(R.string.library_replace_changed),
+                    org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
+        }
+        tower.caps = target(first);
+        actions.quitHero(card);
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(Collections.singletonList("Portal"), home.ended);
+        assertEquals(first, home.endedOn.caps.gameQuitTarget().checked());
+    }
+
+    @Test
+    public void anAbsentOrDifferentAppsTargetNeverQuitsFromHome() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel.GameCard card = HomeModel.of(snapshot, Collections.singleton("tower")).continuePlaying.get(0);
+        for (String invalid : new String[] {"none", "12.b4ee41d4-887d-4c70-8b78-ff9b54b7af35.0"}) {
+            tower.caps = target(invalid);
+            ReflectionHelpers.<HomeGameActions>getField(home, "gameActions").quitHero(card);
+            prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(invalid, home.ended.isEmpty());
+        }
+    }
+
+    /** A long press on a card, also of an entry that is no game. */
+    @Test
+    public void anotherPictureIsChosenFromACardsMenu() throws Exception {
+        read("", true);
+        ReflectionHelpers.setField(home, "repository", rig.repository);
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel.GameCard card = HomeModel.of(snapshot, Collections.singleton("tower")).continuePlaying.get(0);
+        ReflectionHelpers.<HomeGameActions>getField(home, "gameActions").askFavourite(card);
+        shadowOf(Looper.getMainLooper()).idle();
+        android.widget.ListView menu = prompt().getListView();
+        int at = 0;
+        while (at < menu.getCount() && !home.getString(R.string.picture_choose).contentEquals(menu.getItemAtPosition(at).toString())) at++;
+        assertTrue("it is in the menu", at < menu.getCount());
+        menu.performItemClick(null, at, menu.getItemIdAtPosition(at));
+        shadowOf(Looper.getMainLooper()).idle();
+        android.app.Dialog sheet = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+        assertTrue("the sheet", sheet instanceof com.limelight.ui.ActionSheet && sheet.isShowing());
+        sheet.dismiss();
+    }
+
     /** Portal runs for another device: the PC's own reports name no game to this one, before or after. */
     private void askToQuitAnotherDevicesPortal() throws Exception {
         tower.caps = NativeApiFixtures.NATIVE_CAPS;
@@ -195,7 +264,7 @@ public class HomeHeroPlayTest {
                 snapshot.host("tower").sources.get(0), 1, false, false, Collections.singletonList("tower"), null);
         assertEquals("Portal", card.source.title);
         ConsoleHomeAdapter.Listener listener = ReflectionHelpers.callInstanceMethod(home, "cardListener");
-        assertTrue("its button says Play", listener.runsForOtherDevice(card));
+        assertFalse("its button says Play", listener.resumes(card));
         ReflectionHelpers.<HomeGameActions>getField(home, "gameActions").quitHero(card);
         assertEquals(home.getString(R.string.applist_quit_other_device_confirm),
                 String.valueOf(prompt().<android.widget.TextView>findViewById(android.R.id.message).getText()));

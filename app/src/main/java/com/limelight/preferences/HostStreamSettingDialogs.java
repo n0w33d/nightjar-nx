@@ -23,6 +23,7 @@ import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.ui.GlassSlider;
 import com.limelight.ui.StepSlider;
 import com.limelight.utils.UiHelper;
 
@@ -174,6 +175,22 @@ final class HostStreamSettingDialogs {
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
+    static void showFrameGeneration(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
+        FrameGenerationChoice own = activity.overrides.frameGeneration;
+        List<FrameGenerationChoice> values = FrameGenerationChoice.offered(activity, own);
+        String[] names = activity.getResources().getStringArray(R.array.frame_generation_choice_names);
+        CharSequence[] items = new CharSequence[values.size() + 1];
+        items[0] = inheritOption(activity, HostStreamProfile.Field.FRAME_GENERATION,
+                names[activity.global.frameGeneration.ordinal()]);
+        for (int i = 0; i < values.size(); i++) items[i + 1] = names[values.get(i).ordinal()];
+        new NavigationDialogBuilder(activity).setTitle(R.string.title_frame_generation)
+                .setSingleChoiceItems(choices(activity, items), own == null ? 0 : values.indexOf(own) + 1, (dialog, which) -> {
+                    activity.overrides.frameGeneration = which == 0 ? null : values.get(which - 1);
+                    fragment.updateSummaries();
+                    dialog.dismiss();
+                }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
     static void showDisplayScale(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
         int[] values = PreferenceConfiguration.VIRTUAL_DISPLAY_DPI_VALUES;
         CharSequence[] items = new CharSequence[values.length + 1];
@@ -251,7 +268,7 @@ final class HostStreamSettingDialogs {
         PreferenceConfiguration config = activity.effective();
         LinearLayout form = form(activity);
         TextView value = new TextView(activity);
-        Slider slider = new Slider(activity);
+        Slider slider = new GlassSlider(activity);
         slider.setId(R.id.host_profile_sharpness);
         MaterialCheckBox allPcs = sameAsAll(activity, form, HostStreamProfile.Field.SHARPNESS,
                 activity.getString(R.string.upscaling_sharpness_value,
@@ -399,6 +416,7 @@ final class HostStreamSettingDialogs {
         MaterialCheckBox inherit;
         boolean refresh = key.equals("refresh_custom");
         boolean bitrate = key.equals("bitrate");
+        int mostKbps = config.maxBitrateKbps();
         if (refresh) {
             value = HostStreamProfile.formatRefreshRate(refreshRate(config));
             inherit = null; // The rate list already has the inherit choice.
@@ -406,7 +424,7 @@ final class HostStreamSettingDialogs {
         } else if (bitrate) {
             value = HostStreamProfile.formatBitrateMbps(config.bitrate);
             // Automatic bitrate follows the draft's frame rate and resolution even before Save.
-            int inherited = global.automaticBitrate ? config.automaticBitrateKbps() : global.bitrate;
+            int inherited = Math.min(mostKbps, global.automaticBitrate ? config.automaticBitrateKbps() : global.bitrate);
             inheritedValue = HostStreamProfile.formatBitrateMbps(inherited);
             inherit = sameAsAll(activity, form, HostStreamProfile.Field.BITRATE,
                     inheritedValue + " Mbps", own.bitrate == null);
@@ -445,7 +463,9 @@ final class HostStreamSettingDialogs {
                 if (refresh) {
                     own.refreshRateX100 = HostStreamProfile.parseRefreshRate(field.getText().toString());
                 } else if (bitrate) {
-                    own.bitrate = clear ? null : HostStreamProfile.parseBitrateMbps(field.getText().toString());
+                    Integer kbps = clear ? null : (Integer) HostStreamProfile.parseBitrateMbps(field.getText().toString(), mostKbps);
+                    // A higher bitrate chosen for PyroWave stays while the number shown for this codec is left as it is.
+                    if (clear || own.bitrate == null || kbps != config.bitrate) own.bitrate = kbps;
                 } else if (clear) {
                     own.renderScale = null;
                 } else {
@@ -456,8 +476,8 @@ final class HostStreamSettingDialogs {
                 fragment.updateSummaries();
                 dialog.dismiss();
             } catch (IllegalArgumentException e) {
-                showError(field, activity.getString(refresh ?
-                        R.string.host_profile_invalid_refresh : R.string.host_profile_invalid_bitrate));
+                showError(field, refresh ? activity.getString(R.string.host_profile_invalid_refresh) :
+                        activity.getString(R.string.host_profile_invalid_bitrate, mostKbps / 1000));
             }
         });
     }

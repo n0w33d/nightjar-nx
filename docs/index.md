@@ -4,7 +4,7 @@
 
 Install Nightjar on the device you play from. It works with any Moonlight-compatible PC, including Sunshine, Apollo, Vibepollo, Rubylight and NVIDIA GameStream. Check [platform requirements](../README.md#requirements) for phones, handhelds, TVs and computers.
 
-The **PC** runs the game and the **host** software. **This device** runs Nightjar. Menu paths use the labels in the app, such as **Settings → Streaming → Recover interrupted streams**. Features depend on what each host offers and permits. Desktop instructions generally cover Windows, Linux and macOS. See [macOS differences](../protocol/desktop/README.md#macos).
+The **PC** runs the game and the **host** software. **This device** runs Nightjar. Menu paths use the labels in the app, such as **Settings → Streaming → Auto-reconnect**. Features depend on what each host offers and permits. Desktop instructions generally cover Windows, Linux and macOS. See [macOS differences](../protocol/desktop/README.md#macos).
 
 <a id="user-guide"></a>
 
@@ -25,10 +25,10 @@ The [quick start](quick-start.md) walks you through adding a PC, pairing and sta
 | --- | --- |
 | Find my way around Home, a game's page and the PC's options | [Home and the session menu](console.md) |
 | Stream isolated Windows apps in Work mode | [Games and Work](console.md#games-and-work) |
-| Sync per-game profiles, settings and cover art across devices (Host Hub Sync) | [Features](features.md#library) · [Host feature support](PARITY-MATRIX.md) |
-| Use the 4-tab Control Center during a stream, or leave a game | [The Control Center](controls.md#the-control-center) · [Leaving a game](controls.md#leaving-a-game) |
+| Take my settings, PCs and profiles to another device | Save a backup: [Android](settings.md#app) · [Windows, Linux and Mac](settings.md#app-1) |
+| Use the Control Center during a stream, or leave a game | [The Control Center](controls.md#the-control-center) · [Leaving a game](controls.md#leaving-a-game) |
 | Wake or put the PC to sleep, or install a host update with one tap | [Wake a sleeping PC](pairing.md#wake-a-sleeping-pc) · [The PC's power and host updates](console.md#the-pcs-power-and-host-updates) |
-| Pause the game on the PC, or save a clip of the last moments | [Quick Suspend](console.md#quick-suspend) · [Instant Replay](console.md#instant-replay) |
+| Pause the game on the PC, or save a clip of the last moments | [Pause a game](console.md#quick-suspend) · [Instant Replay](console.md#instant-replay) |
 | Keep the PC's desktop hidden while a game starts | [The launch curtain](console.md#the-launch-curtain) |
 | Switch captured PC monitors live during a stream (`Ctrl+Alt+Shift+F1`–`F12`) | [Features](features.md#picture) · [Host feature support](PARITY-MATRIX.md) |
 | Start games from Beacon, ES-DE, Daijisho, Pegasus or the TV's home screen | [Launcher integrations](FRONTENDS.md) |
@@ -63,9 +63,10 @@ The [quick start](quick-start.md) walks you through adding a PC, pairing and sta
 | Choose a codec, HDR, a refresh rate or an upscaler | [Video and latency](video-and-latency.md) |
 | Load a custom Vulkan GPU driver on Snapdragon Adreno or ARM Mali / MediaTek | [Custom GPU drivers](video-and-latency.md#custom-gpu-drivers) |
 | Keep audio playing on the PC's speakers too for specific games | [Sound](video-and-latency.md#sound) · [Features](features.md#sound) |
-| Keep the picture clear of a camera cutout or curved edges | [Video size](video-and-latency.md#video-size) · [Picture position](video-and-latency.md#picture-position) |
+| Keep the picture clear of a camera cutout or curved edges | [Video scaling](video-and-latency.md#video-scaling) · [Picture position](video-and-latency.md#picture-position) |
 | Keep a VRR screen on the game's rhythm | [Real VRR](real-vrr.md) |
 | See camera turns on the next refresh with Frame Warp 2 (3D projection) | [Frame Warp](video-and-latency.md#frame-warp) |
+| Make 60 fps move more smoothly on a faster screen | [Frame generation](video-and-latency.md#frame-generation-on-this-device) |
 | Let Nightjar pick resolution, frame rate and bitrate | [Recovery and automatic quality](recovery-and-quality.md) |
 | Find out why the stream stuttered | [Stream health](stream-health.md) |
 
@@ -87,6 +88,7 @@ The [quick start](quick-start.md) walks you through adding a PC, pairing and sta
 | Page | Contents |
 | --- | --- |
 | [Troubleshooting](TROUBLESHOOTING.md) | Symptoms, causes and fixes, and how to share a problem report |
+| [AI troubleshooting](https://github.com/RamazanKara/Rubylight/blob/main/docs/ai-troubleshooting.md) | Let your AI assistant read a stream's measurements and suggest a setting, on a computer |
 | [Stream health](stream-health.md) | Reading the Stream Doctor (**Why did my stream stutter?**): the cause, one-tap fixes with undo and upscaler advice |
 | [FAQ](faq.md) | Short answers to common questions |
 
@@ -120,13 +122,14 @@ Design notes, measurements and audits for contributors. They describe internals 
 | Note | Subject |
 | --- | --- |
 | [Early decode](early-decode.md), [mouse pace](mouse-pace.md) | Desktop presentation timing, and input sent at the mouse's pace |
+| [Split screen](split-screen.md) | Two PCs' streams in one window: how each side draws into its half of one present, and the shared rules |
 | [PyroWave GPU decoding](pyrowave-decode.md), [PyroWave decode stages](pyrowave-decode-stages.md) | The desktop PyroWave decoder and its measured stages |
 | [Measurements](measurements.md) | The figures behind Real VRR, frame pacing and PyroWave decoding, with their conditions |
 | [MetalFX on macOS](macos-metalfx.md) | The macOS spatial upscaler and its verification |
+| [Apple display timing](apple-display-timing.md) | When a picture is presented on macOS, iOS and tvOS, and how to check it on a device |
 | [Refresh rate switching](expected-refresh-switch.md), [HDR on Android displays](expected-hdr10.md) | How the Android app requests refresh rates and HDR, and reports refusals |
 | [HDR on the GPU renderer straight to the display](kms-gpu-hdr.md) | Linux without a desktop session: HDR on video planes, the GPU renderer's HDR through Mesa's `VK_KHR_display`, and the Mesa crash that keeps it off |
 | [Client roaming](protocol/client-roaming.md), [host cursor shapes](protocol/cursor-shape.md), [Frame Warp](protocol/frame-warp.md), [motion cover](protocol/motion-cover.md) | Protocol extensions proposed for Moonlight-compatible hosts |
-| [Android audit, October 2026](android-audit-2026-10.md) | Audit findings and their resolution |
 | [Rename history](RENAME.md) | The renames to Nightjar, and the identifiers that keep their old names |
 | [Demo mode](demo/README.md) | The offline demo fixtures used for screenshots and the promotional video |
 

@@ -18,6 +18,7 @@ import com.limelight.binding.input.driver.AbstractController;
 import com.limelight.binding.input.driver.UsbDriverService;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarInputJni;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.lang.reflect.InvocationTargetException;
@@ -112,6 +113,14 @@ final class ControllerDeviceClassifier {
      * stick or NES-style pad with only a hat and face buttons has no X/Y sticks and still counts;
      * a TV remote that advertises {@code SOURCE_GAMEPAD} without face buttons does not.
      */
+    /**
+     * Whether a device is a player's pad: a gamepad with sticks, or an external one without. Built-in or
+     * virtual devices that merely advertise gamepad keys (#29, #30) are not, until they send gamepad input.
+     */
+    static boolean isPlayerPad(InputDevice device) {
+        return device != null && isGamepadDevice(device) && (hasJoystickAxes(device) || isExternal(device));
+    }
+
     static boolean isGamepadDevice(InputDevice device) {
         return device != null && (hasJoystickAxes(device) || hasRealGamepadButtons(device));
     }
@@ -217,7 +226,8 @@ final class ControllerDeviceClassifier {
         InputManager im = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
         for (int id : im.getInputDeviceIds()) {
             InputDevice dev = im.getInputDevice(id);
-            if (dev == null) {
+            // In split screen, the other side's pads are not this stream's.
+            if (dev == null || !ControllerHandler.padsOfThisProcess.test(id)) {
                 continue;
             }
             if (hasJoystickAxes(dev)) {
@@ -598,6 +608,21 @@ final class ControllerDeviceClassifier {
         return ControllerHandler.looksLikeHandheldControls(device.getName(), device.getVendorId(), gamepads == 1, attachedUsb);
     }
 
+    /** What the controller plays with in the stream's PC and game. */
+    void loadMaps(ControllerHandler.UsbDeviceContext context) {
+        ControllerMapLayers.Maps maps = ControllerMapLayers.forStream(handler.activityContext, handler.mapScope,
+                ControllerButtonMap.deviceKey(context.vendorId, context.productId, null));
+        context.buttonMap = maps.buttons;
+        context.axisMap = maps.axes;
+    }
+
+    void loadMaps(ControllerHandler.InputDeviceContext context) {
+        ControllerMapLayers.Maps maps = ControllerMapLayers.forStream(handler.activityContext, handler.mapScope,
+                ControllerButtonMap.deviceKey(context.vendorId, context.productId, context.name));
+        context.buttonMap = maps.buttons;
+        context.axisMap = maps.axes;
+    }
+
     ControllerHandler.UsbDeviceContext createUsbDeviceContextForDevice(AbstractController device) {
         ControllerHandler.UsbDeviceContext context = handler.new UsbDeviceContext();
 
@@ -607,10 +632,7 @@ final class ControllerDeviceClassifier {
 
         context.vendorId = device.getVendorId();
         context.productId = device.getProductId();
-        context.buttonMap = ControllerButtonMap.load(handler.activityContext,
-                ControllerButtonMap.deviceKey(context.vendorId, context.productId, null));
-        context.axisMap = ControllerAxisMap.load(handler.activityContext,
-                ControllerButtonMap.deviceKey(context.vendorId, context.productId, null));
+        loadMaps(context);
         context.stickCalibration = GamepadStickCalibration.load(handler.activityContext,
                 context.vendorId, context.productId, null, null);
         context.gyroMapping = GyroMappingPreferences.transformerForModel(handler.activityContext,
@@ -641,10 +663,7 @@ final class ControllerDeviceClassifier {
         context.vendorId = dev.getVendorId();
         context.productId = dev.getProductId();
         context.joyCon = JoyConMapping.DeviceState.create(context.vendorId, context.productId, true);
-        context.buttonMap = ControllerButtonMap.load(handler.activityContext,
-                ControllerButtonMap.deviceKey(context.vendorId, context.productId, devName));
-        context.axisMap = ControllerAxisMap.load(handler.activityContext,
-                ControllerButtonMap.deviceKey(context.vendorId, context.productId, devName));
+        loadMaps(context);
         context.stickCalibration = GamepadStickCalibration.load(handler.activityContext,
                 context.vendorId, context.productId, devName, dev.getDescriptor());
 

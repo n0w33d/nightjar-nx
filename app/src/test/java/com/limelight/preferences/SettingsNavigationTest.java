@@ -108,6 +108,12 @@ public class SettingsNavigationTest {
         assertFalse(plain.hasExtra(StreamSettings.EXTRA_SECTION));
         assertFalse(plain.hasExtra(StreamSettings.EXTRA_FOCUS_KEY));
         assertNull(StreamSettings.sectionOfKey(context, "no_such_setting"));
+        for (String legacy : new String[] {"lower_bitrate", "automatic_bitrate"}) {
+            android.content.Intent migrated = StreamSettings.intent(context, null, legacy);
+            assertEquals("video", migrated.getStringExtra(StreamSettings.EXTRA_SECTION));
+            assertEquals("seekbar_bitrate_kbps", migrated.getStringExtra(StreamSettings.EXTRA_FOCUS_KEY));
+        }
+        assertEquals("advanced", StreamSettings.sectionOfKey(context, "video_format"));
     }
 
     @Test
@@ -126,7 +132,7 @@ public class SettingsNavigationTest {
                     screen.getFragmentManager().findFragmentById(R.id.stream_settings);
             assertEquals("audio", fragment.getArguments().getString("section"));
             assertEquals(screen.getString(R.string.settings_section_audio),
-                    ((com.google.android.material.appbar.MaterialToolbar) screen.findViewById(R.id.settings_toolbar)).getTitle().toString());
+                    screen.getTitle().toString());
             android.widget.ListView list = (android.widget.ListView) fragment.getView().findViewById(android.R.id.list);
             assertEquals("list_audio_config", ((Preference) list.getSelectedItem()).getKey());
         } finally { controller.pause().stop().destroy(); }
@@ -142,7 +148,7 @@ public class SettingsNavigationTest {
             settle(controller.get());
             assertEquals("essentials", controller.get().section);
             assertNotNull(((StreamSettings.SettingsFragment) SettingsStructureTest.shown(controller.get()))
-                    .getPreferenceScreen().findPreference("list_resolution"));
+                    .getPreferenceScreen().findPreference("simple_screen"));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -193,7 +199,7 @@ public class SettingsNavigationTest {
             settle(screen);
             assertEquals("", search.getQuery().toString());
             assertEquals(screen.getString(R.string.settings_section_video),
-                    ((com.google.android.material.appbar.MaterialToolbar) screen.findViewById(R.id.settings_toolbar)).getTitle().toString());
+                    screen.getTitle().toString());
             screen.getOnBackPressedDispatcher().onBackPressed();
             settle(screen);
             assertEquals("bitrate", search.getQuery().toString());
@@ -201,7 +207,7 @@ public class SettingsNavigationTest {
             settle(screen);
             assertEquals("", search.getQuery().toString());
             assertEquals(screen.getString(R.string.settings_section_input),
-                    ((com.google.android.material.appbar.MaterialToolbar) screen.findViewById(R.id.settings_toolbar)).getTitle().toString());
+                    screen.getTitle().toString());
             assertFalse(screen.isFinishing());
         } finally {
             controller.pause().stop().destroy();
@@ -252,7 +258,7 @@ public class SettingsNavigationTest {
             }
             settle(screen);
 
-            for (String section : new String[] {"video", "display", "controller", "input", "simple"}) {
+            for (String section : new String[] {"video", "display", "controller", "input", "essentials"}) {
                 screen.showSection(section);
                 settle(screen);
                 StreamSettings.SettingsFragment current = (StreamSettings.SettingsFragment)

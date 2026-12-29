@@ -7,6 +7,10 @@ use super::native_api::PREFIX;
 use super::native_api::audio::{Audio, AudioWrite};
 use super::native_api::capabilities::Capabilities;
 use super::native_api::error::ErrorBody;
+use super::native_api::frame_generation::{
+    BASE_FPS, FrameGenerationRequest, FrameGenerationStatus,
+};
+use super::native_api::library::{UpdateReply, UpdateRequest};
 use super::native_api::monitor_switch::{StreamDisplaysResponse, SwitchDisplayRequest};
 use super::native_api::privacy_curtain::{
     PrivacyCurtainMode, PrivacyCurtainStatus, PrivacyCurtainToggleRequest,
@@ -28,6 +32,7 @@ pub use nightjar_policy::http::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "native_dvr.rs"]
@@ -40,8 +45,18 @@ struct MicrophoneBusy {
     microphone_busy: bool,
 }
 
-/// A library of a few hundred games is well under this.
-const MAX_LIBRARY_BYTES: usize = 4 * 1024 * 1024;
+/// A game takes about 450 bytes: this is a library of tens of thousands.
+const MAX_LIBRARY_BYTES: usize = 16 * 1024 * 1024;
+/// The longest `ETag` that is kept and sent back.
+const MAX_ETAG_BYTES: usize = 256;
+
+/// A library as a PC sent it, with the path it was asked at and the `ETag` that names it.
+#[derive(Clone)]
+pub(super) struct KeptLibrary {
+    path: &'static str,
+    etag: String,
+    library: Arc<NativeLibrary>,
+}
 pub(super) const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// Ending a session or a driver write waits for the host to finish; the host's own
 /// `session_busy` and `temporarily_unavailable` answer sooner.
@@ -79,6 +94,19 @@ impl HostClient {
         limit: usize,
         read: Duration,
     ) -> Result<T, Error> {
+        let (response, path) = self.native_response(path, &[], body, limit, read)?;
+        decode(response, &path)
+    }
+
+    /// The answer as it came, with the path it was asked at.
+    fn native_response(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        limit: usize,
+        read: Duration,
+    ) -> Result<(transport::Response, String), Error> {
         // A query of the call's own goes before the identity's: one `?` in all.
         let (path, query) = split_query(path);
         let path = format!("{}/{path}", PREFIX.trim_start_matches('/'));
@@ -94,8 +122,10 @@ impl HostClient {
             },
             body_limit: limit,
         };
-        let response = transport::send(&request, &self.cancel, body.map(Body::json))?;
-        decode(response, &path)
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.map(Body::json);
+        let response = transport::send_request(method, &request, &self.cancel, headers, body)?;
+        Ok((response, path))
     }
 
     /// What the host's native API offers this device. 404 means the host has none.
@@ -116,14 +146,38 @@ impl HostClient {
     }
 
     /// The host's library, optionally including unadded store games when `include_unadded` is true
-    /// (`GET /api/native/v1/library?include=unadded`).
+    /// (`GET /api/native/v1/library?include=unadded`). A PC that names its answers (`ETag`) sends
+    /// one this client holds only once.
     pub fn library_with_unadded(&self, include_unadded: bool) -> Result<NativeLibrary, Error> {
         let path = if include_unadded {
             "library?include=unadded"
         } else {
             "library"
         };
-        self.native(path, None, MAX_LIBRARY_BYTES, READ_TIMEOUT)
+        let kept = self.state.lock().unwrap().library.clone();
+        let kept = kept.filter(|kept| kept.path == path);
+        let known = kept.as_ref().map(|kept| ("If-None-Match", &*kept.etag));
+        let (response, url) = self.native_response(
+            path,
+            known.as_slice(),
+            None,
+            MAX_LIBRARY_BYTES,
+            READ_TIMEOUT,
+        )?;
+        if let (304, Some(kept)) = (response.status, &kept) {
+            return Ok(NativeLibrary::clone(&kept.library));
+        }
+        let etag = response
+            .header("ETag")
+            .filter(|etag| !etag.is_empty() && etag.len() <= MAX_ETAG_BYTES)
+            .map(str::to_owned);
+        let library: NativeLibrary = decode(response, &url)?;
+        self.state.lock().unwrap().library = etag.map(|etag| KeptLibrary {
+            path,
+            etag,
+            library: Arc::new(library.clone()),
+        });
+        Ok(library)
     }
 
     /// Adds an unadded store game (`game_id`, e.g. `"gog:c"`) to the host's library
@@ -138,6 +192,22 @@ impl HostClient {
             ACTION_READ_TIMEOUT,
         )?;
         parse_added(&value, game_id).map_err(Error::Malformed)
+    }
+
+    /// Asks the game's store on the PC to update it, without a stream
+    /// (`POST /api/native/v1/library/update`). Only with `Feature::GameUpdates`. The library says
+    /// when the store has taken it up.
+    pub fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error> {
+        let body = serde_json::to_vec(&UpdateRequest {
+            install_id: install_id.to_owned(),
+        })
+        .map_err(|e| Error::InvalidArgument(format!("game update: {e}")))?;
+        self.native(
+            "library/update",
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
+        )
     }
 
     /// The session and the actions this device may run.
@@ -174,6 +244,33 @@ impl HostClient {
     /// Runs `Disconnect`, `End` or `CloseGame` and returns the session afterwards. `Resume`
     /// is [`HostClient::resume`]: it starts the stream, which this API never carries.
     pub fn session_action(&self, action: ActionId) -> Result<Session, Error> {
+        self.session_action_for(action, None)
+    }
+
+    /// Keep a delayed Quit or restore bound to the game the player saw. Older hosts
+    /// ignore unexpected fields on the original action, so use a separate path.
+    pub fn session_action_for(
+        &self,
+        action: ActionId,
+        target: Option<&rubylight_native_api::session::GameTarget>,
+    ) -> Result<Session, Error> {
+        if let Some(target) = target {
+            let path = match action {
+                ActionId::CloseGame => "session/quit-game",
+                ActionId::End if !target.separate => "session/restore-pc",
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "Action cannot target this game".into(),
+                    ));
+                }
+            };
+            if !target.is_valid() {
+                return Err(Error::InvalidArgument("Invalid game target".into()));
+            }
+            let body = serde_json::to_vec(target)
+                .map_err(|e| Error::InvalidArgument(format!("game target: {e}")))?;
+            return self.native(path, Some(&body), MAX_JSON_BYTES, ACTION_READ_TIMEOUT);
+        }
         let path = match action {
             ActionId::Disconnect => "session/disconnect",
             ActionId::End => "session/end",
@@ -230,6 +327,42 @@ impl HostClient {
             .map_err(|e| Error::InvalidArgument(format!("privacy curtain: {e}")))?;
         self.native(
             "session/privacy-curtain",
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
+        )
+    }
+
+    /// Reads the generated frames of the game this device streams
+    /// (`GET /session/frame-generation`). Only when the capabilities list
+    /// `session.frame_generation`.
+    pub fn frame_generation(&self) -> Result<FrameGenerationStatus, Error> {
+        self.native(
+            "session/frame-generation",
+            None,
+            MAX_JSON_BYTES,
+            READ_TIMEOUT,
+        )
+    }
+
+    /// Turns the game's generated frames on or off and sets the frame rate the PC holds the game
+    /// at, none for half (`POST /session/frame-generation`). Only when the capabilities list
+    /// `session.frame_generation`; requires Launch applications and Host control.
+    pub fn set_frame_generation(
+        &self,
+        request: &FrameGenerationRequest,
+    ) -> Result<FrameGenerationStatus, Error> {
+        if request.base_fps.is_some_and(|fps| !BASE_FPS.contains(&fps)) {
+            return Err(Error::InvalidArgument(format!(
+                "the game's frame rate must be {} to {}",
+                BASE_FPS.start(),
+                BASE_FPS.end()
+            )));
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|e| Error::InvalidArgument(format!("frame generation: {e}")))?;
+        self.native(
+            "session/frame-generation",
             Some(&body),
             MAX_JSON_BYTES,
             ACTION_READ_TIMEOUT,

@@ -10,7 +10,9 @@ import android.widget.Toast;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.ui.StreamMessages;
+import com.limelight.binding.input.driver.AbstractXboxController;
 import com.limelight.binding.input.driver.DualSenseController;
+import com.limelight.binding.input.driver.UsbDriverService;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarInputJni;
 
@@ -80,6 +82,7 @@ final class ControllerSlotRouter {
     }
 
     void onInputDeviceAdded(int deviceId) {
+        if (!ControllerHandler.padsOfThisProcess.test(deviceId)) return;
         InputDevice device = handler.inputManager.getInputDevice(deviceId);
         if (!handler.stopped) handler.classifier.logControllerCandidate(device);
         if (handler.connectionStarted && !handler.stopped && handler.conn.canSendControllerInput()) {
@@ -105,15 +108,17 @@ final class ControllerSlotRouter {
                 joyConPeer.reservedControllerNumber = true;
                 context.reservedControllerNumber = false;
             }
+            boolean reannouncePeer = joyConPeer != null && joyConPeer.assignedControllerNumber && !handler.stopped &&
+                    handler.inputDeviceContexts.containsKey(joyConPeer.id);
             // Out of the map first, so a built-in device no longer holds player 1 in the mask.
-            handler.inputDeviceContexts.remove(deviceId);
+            handler.lifecycle.detachController(deviceId, context,
+                    reannouncePeer && joyConPeer.inputDevice != null ? joyConPeer : null);
             handler.gamepad.clearTouchDevice(deviceId);
             invalidateActiveMask();
-            releaseControllerNumber(context);
+            releaseControllerNumber(context, reannouncePeer);
             context.destroy();
             handler.motion.resumeOnscreenMotion();
-            if (joyConPeer != null && joyConPeer.assignedControllerNumber && !handler.stopped &&
-                    handler.inputDeviceContexts.containsKey(joyConPeer.id)) {
+            if (reannouncePeer) {
                 // Refresh arrival identity/capabilities BEFORE sending the surviving half's live
                 // input state so switching back to a solo Joy-Con does not clear held controls.
                 if (joyConPeer.inputDevice != null) {
@@ -149,7 +154,6 @@ final class ControllerSlotRouter {
         // Migrate the existing context into this new one by moving any stateful elements
         ControllerHandler.InputDeviceContext newContext = handler.createInputDeviceContextForDevice(device);
         newContext.migrateContext(existingContext);
-        handler.inputDeviceContexts.put(deviceId, newContext);
         invalidateActiveMask();
     }
 
@@ -229,6 +233,10 @@ final class ControllerSlotRouter {
     }
 
     void releaseControllerNumber(ControllerHandler.GenericControllerContext context) {
+        releaseControllerNumber(context, false);
+    }
+
+    private void releaseControllerNumber(ControllerHandler.GenericControllerContext context, boolean reannouncePeer) {
         assignmentsInFlight.incrementAndGet();
         topologyGen.incrementAndGet();
         try {
@@ -263,11 +271,16 @@ final class ControllerSlotRouter {
             if ((released & (1 << 16)) != 0) {
                 // A cleared slot can retire a pre-launch prepared pad even before arrival.
                 // A new active shared slot waits for its capabilities, without retrying on removal.
-                handler.conn.sendControllerInput(context.controllerNumber, activeControllerMask,
-                        (short) 0,
-                        (byte) 0, (byte) 0,
-                        (short) 0, (short) 0,
-                        (short) 0, (short) 0);
+                if (stillAssigned && (activeControllerMask & (1 << context.controllerNumber)) != 0) {
+                    // A surviving Joy-Con sends its held state just after its new arrival.
+                    if (!reannouncePeer) handler.gamepad.sendInputLeftOnSlot(context);
+                } else {
+                    handler.conn.sendControllerInput(context.controllerNumber, activeControllerMask,
+                            (short) 0,
+                            (byte) 0, (byte) 0,
+                            (short) 0, (short) 0,
+                            (short) 0, (short) 0);
+                }
             }
             if ((released & (1 << 17)) != 0) {
                 handler.controllerSlotsWithInput.set(context.controllerNumber, 0);
@@ -546,9 +559,12 @@ final class ControllerSlotRouter {
         for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.values()) {
             if (!context.external && context.assignedControllerNumber && context.controllerNumber == slot) {
                 context.sendControllerArrival();
+                // A pad of another type begins with nothing held.
+                handler.sendControllerInputPacket(context);
                 return;
             }
         }
+        if (slot == 0 && handler.prefConfig.reportDeviceBattery) announceOnscreenPadAgain();
     }
 
     boolean hasBuiltInPlayerOne() {
@@ -602,12 +618,8 @@ final class ControllerSlotRouter {
 
     void sendOnscreenPadArrival() {
         short caps = onscreenPadCapabilities();
-        handler.conn.sendControllerArrivalEvent((byte) 0, handler.getActiveControllerMask(), onscreenPadType(),
-                onscreenPadButtons(), caps);
-        if ((caps & MoonBridge.LI_CCAP_BATTERY_STATE) != 0) {
-            handler.backgroundThreadHandler.removeCallbacks(handler.defaultContext.batteryStateUpdateRunnable);
-            handler.backgroundThreadHandler.post(handler.defaultContext.batteryStateUpdateRunnable);
-        }
+        handler.lifecycle.announceWithBattery(handler.defaultContext, handler.getActiveControllerMask(),
+                onscreenPadType(), onscreenPadButtons(), caps, (caps & MoonBridge.LI_CCAP_BATTERY_STATE) != 0);
     }
 
     /** Device motion capabilities available to the on-screen pad when fallback is on and no physical pad uses them (#235). */
@@ -736,19 +748,23 @@ final class ControllerSlotRouter {
         do {
             int attachedDualSenses = handler.prefConfig.usbDualSenseHaptics ? countAttachedDualSenses() : 0;
             int attachedSc26 = countAttachedSteamControllers();
+            int attachedXbox = countXboxPadsOfTheUsbDriver();
             synchronized (handler) {
                 if (handler.stopped || !handler.conn.canSendControllerInput()) return "";
                 int handedOverDualSense = 0;
                 int handedOverSc26 = 0;
+                int handedOverXbox = 0;
                 for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
                     if (ControllerDeviceClassifier.isDualSense(context.vendorId, context.productId)) handedOverDualSense++;
                     if (com.limelight.binding.input.driver.SteamController2026Driver.isSc26Device(
                             context.vendorId, context.productId)
                             && !com.limelight.binding.input.driver.SteamController2026Driver.isPuckDevice(
                                     context.vendorId, context.productId)) handedOverSc26++;
+                    if (context.device instanceof AbstractXboxController) handedOverXbox++;
                 }
-                // Wait only while an attached, permitted DualSense or SC26 has not handed over yet.
-                if (handedOverDualSense >= attachedDualSenses && handedOverSc26 >= attachedSc26) break;
+                // Wait only while an attached, permitted DualSense, SC26 or wired Xbox pad has not handed over yet.
+                if (handedOverDualSense >= attachedDualSenses && handedOverSc26 >= attachedSc26
+                        && handedOverXbox >= attachedXbox) break;
             }
             try { Thread.sleep(50); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); return ""; }
@@ -825,10 +841,11 @@ final class ControllerSlotRouter {
 
     ControllerHandler.InputDeviceContext prepareInputDevice(int deviceId) {
         InputDevice device = InputDevice.getDevice(deviceId);
-        if (!ControllerDeviceClassifier.isGamepadDevice(device) || handler.classifier.awaitingGamepadButton(device)) return null;
         // Built-in or virtual devices that merely advertise gamepad keys (#29, #30) get a
         // number when they first send gamepad input, never ahead of the real pads.
-        if (!ControllerDeviceClassifier.hasJoystickAxes(device) && !ControllerDeviceClassifier.isExternal(device)) return null;
+        if (!ControllerDeviceClassifier.isPlayerPad(device) || handler.classifier.awaitingGamepadButton(device)) return null;
+        // In split screen, a pad the other side plays with is that side's alone.
+        if (!ControllerHandler.padsOfThisProcess.test(deviceId)) return null;
         ControllerHandler.InputDeviceContext context = getOrCreateInputDeviceContext(deviceId, device);
         handler.assignControllerNumberIfNeeded(context);
         return context;
@@ -865,6 +882,22 @@ final class ControllerSlotRouter {
             // A pad still at the USB permission prompt, or whose driver failed, cannot arrive in time.
             if (DualSenseController.canClaimDevice(device) && usbManager.hasPermission(device) &&
                     !handler.failedUsbDevices.contains(device.getDeviceId())) count++;
+        }
+        return count;
+    }
+
+    /**
+     * The wired Xbox pads the stream's USB driver runs, for their vibration or by "Always use the USB driver". Android stops
+     * listing such a pad a second or more before the driver reports it, and a game that starts in between would miss it.
+     */
+    private int countXboxPadsOfTheUsbDriver() {
+        if (!handler.usbDriverBound || !handler.prefConfig.sendControllers) return 0;
+        UsbManager usbManager = (UsbManager) handler.activityContext.getSystemService(Context.USB_SERVICE);
+        if (usbManager == null) return 0;
+        int count = 0;
+        for (UsbDevice device : usbManager.getDeviceList().values()) {
+            if (usbManager.hasPermission(device) && !handler.failedUsbDevices.contains(device.getDeviceId())
+                    && UsbDriverService.takesXboxPad(handler.activityContext, device, handler.prefConfig)) count++;
         }
         return count;
     }

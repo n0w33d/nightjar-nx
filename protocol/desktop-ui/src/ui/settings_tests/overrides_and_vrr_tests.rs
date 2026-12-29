@@ -59,16 +59,26 @@ fn the_section_key_table_is_what_the_page_draws() {
         upscaling: crate::config::Upscaling::Fsr1,
         virtual_display: true,
         controller_mouse: true,
+        gamepad_radial_wheel: true,
+        usb_forwarding: true,
         microphone: true,
         overlay: true,
+        overlay_mode: crate::config::OverlayMode::Compact,
+        client_command_start: "echo hi".into(),
         client_roaming: true,
         dual_screen: true,
+        mcp_computer_use_enabled: true,
         pyrowave_decoder: crate::config::PyroWaveDecoder::Gpu,
         decoder: DecoderPreference::Software,
         ..Settings::default()
     };
     let only_here = |key: &str, vrr: bool| match key {
         "check_updates" => (crate::platform_hooks::hooks().self_update_checks)(),
+        // With PyroWave as the codec only, which hides the other decoder's row, or where the
+        // fixture's value is not the default (a Mac with an Intel processor).
+        "pyrowave_decoder" => {
+            Settings::default().pyrowave_decoder != crate::config::PyroWaveDecoder::Gpu
+        }
         // They need HDR, which hides Less color banding.
         "hdr_desktop_brightness" | "hdr_format" => false,
         // A PC's own settings, for a host that reports them (NvidiaEnhancements).
@@ -76,16 +86,17 @@ fn the_section_key_table_is_what_the_page_draws() {
         // Only where a saved PC offers more than stock packets; the fixture PC has no serverinfo.
         "jumbo_frames" => false,
         "frame_pacing" => !vrr,
-        // Separate V-Sync, Fractional V-Sync, and Display phase lock switches, always shown with status notes where unused.
-        "vsync" => true,
-        "fractional_vsync" => true,
-        "phase_lock" => true,
-        "renderer" | "display_output" | "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
+        "fractional_vsync" => fractional_vsync_applies(&video_driver()),
+        "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
+        "renderer" | "display_output" | "amd_low_latency_decode" => cfg!(target_os = "linux"),
+        "native_decoding" => !cfg!(target_os = "macos"),
         "swap_macos_modifiers" => cfg!(any(
             target_os = "macos",
             target_os = "ios",
             target_os = "tvos"
         )),
+        "shift_wheel_vertical" | "raw_mouse" => cfg!(target_os = "macos"),
+        "siri_remote_pointer" => cfg!(target_os = "tvos"),
         "graphics_card" => graphics_card_here(),
         other if crate::ui::settings::ios::is_ios_only(other) => cfg!(target_os = "ios"),
         _ => true,
@@ -102,6 +113,22 @@ fn the_section_key_table_is_what_the_page_draws() {
             f.settle();
             let mut drawn = setting_keys(&f);
             drawn.dedup();
+            if *section == "Quick settings" {
+                assert_eq!(
+                    drawn,
+                    [
+                        "simple_smoothness",
+                        "bitrate_kbps",
+                        "simple_picture",
+                        "simple_hdr",
+                        "audio",
+                        "microphone",
+                        "controllers"
+                    ],
+                    "the projection borrows only the everyday rows"
+                );
+                continue;
+            }
             let listed: Vec<&str> = SECTION_KEYS[at]
                 .iter()
                 .map(|keys| keys[0])
@@ -112,17 +139,124 @@ fn the_section_key_table_is_what_the_page_draws() {
     }
 }
 
+#[test]
+fn webos_private_networks_only_offer_the_device_internet_switch() {
+    for internet_play in [true, false] {
+        let mut f = settings_with(Settings {
+            internet_play,
+            ..Settings::default()
+        });
+        f.l.tv = true;
+        let id = f.hosts.list[0].id;
+        f.l.edit_overrides =
+            serde_json::from_value(serde_json::json!({"internet_play": !internet_play})).unwrap();
+        for screen in [Screen::Settings, Screen::HostSettings(id)] {
+            f.l.go(screen);
+            f.l.settings_view.section = "Streaming";
+            open_folds(&mut f);
+            for query in ["", "internet"] {
+                f.l.settings_view.query = query.into();
+                f.settle();
+                assert_eq!(
+                    setting_keys(&f).contains(&"internet_play"),
+                    screen == Screen::Settings,
+                    "{screen:?}, query={query:?}, device={internet_play}"
+                );
+            }
+            f.l.settings_view.query.clear();
+        }
+    }
+}
+
+/// A PC's, game's and profile's own page shows only settings read from there, while browsing and in
+/// the search: the main settings alone keep the app's own, and Wake-on-LAN and Play over the
+/// internet matter before a game of the PC is chosen.
+#[test]
+fn a_pcs_games_and_profiles_pages_show_only_what_can_differ_there() {
+    use crate::config::{DESKTOP_OVERRIDE_KEYS, DESKTOP_SETTING_KEYS};
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    let id = f.hosts.list[0].id;
+    let profile = f.l.profiles.create("Couch", Overrides::default()).unwrap();
+    // Words the rows below are found by, with every other row they bring.
+    let words = [
+        "wake",
+        "internet",
+        "control center size",
+        "mute in background",
+        "sounds",
+        "mcp",
+        "language",
+    ];
+    for (page, wake, internet) in [
+        (Screen::Settings, true, true),
+        (Screen::HostSettings(id), true, true),
+        (Screen::ProfileSettings(profile), true, false),
+        (Screen::AppSettings(id), false, false),
+    ] {
+        f.l.go(page);
+        let mut drawn = Vec::new();
+        for section in SETTINGS_SECTIONS {
+            if page != Screen::Settings && matches!(section, "App" | "Quick settings") {
+                continue;
+            }
+            f.l.settings_view.section = section;
+            f.settle();
+            drawn.extend(setting_keys(&f));
+        }
+        for query in words {
+            f.l.settings_view.query = query.into();
+            f.settle();
+            drawn.extend(setting_keys(&f));
+        }
+        f.l.settings_view.query.clear();
+        if page != Screen::Settings {
+            for key in &drawn {
+                assert!(
+                    DESKTOP_OVERRIDE_KEYS.contains(key) || !DESKTOP_SETTING_KEYS.contains(key),
+                    "{page:?} shows {key}, which only the main settings hold"
+                );
+            }
+        }
+        for (key, there) in [
+            ("wake_on_lan", wake),
+            ("internet_play", internet),
+            ("control_center_scale", page == Screen::Settings),
+            ("mute_on_focus_loss", true),
+        ] {
+            assert_eq!(drawn.contains(&key), there, "{page:?}: {key}");
+        }
+    }
+}
+
+/// Each decoder's row stands there with the codecs it decodes; 10-bit SDR isn't PyroWave's.
+#[test]
+fn pyrowave_brings_its_own_decoder_and_takes_10_bit_sdr_along() {
+    for (codec, pyrowave) in [
+        (crate::config::CodecPreference::Auto, false),
+        (crate::config::CodecPreference::PyroWave, true),
+    ] {
+        let mut f = settings_with(Settings {
+            codec,
+            ..Settings::default()
+        });
+        open_folds(&mut f);
+        in_section(&mut f, "Debug");
+        let debug = setting_keys(&f);
+        assert_eq!(debug.contains(&"pyrowave_decoder"), pyrowave, "{debug:?}");
+        assert_eq!(debug.contains(&"decoder"), !pyrowave, "{debug:?}");
+        in_section(&mut f, "Expert");
+        let video = setting_keys(&f);
+        assert_eq!(video.contains(&"sdr_10bit"), !pyrowave, "{video:?}");
+    }
+}
+
 /// The settings for developers and diagnosis sit in Debug, the last section, and in no other, on
 /// the main settings and a PC's own; the search still finds them there. Advanced holds the
 /// global renderer / display output / API key settings; Video position stays in Display & image.
 #[test]
 fn the_developer_rows_and_diagnostics_are_in_debug() {
-    const DEBUG: [&str; 4] = [
-        "error_correction",
-        "pyrowave_decoder",
-        "decoder",
-        "cursor_shapes",
-    ];
+    const DEBUG: [&str; 3] = ["error_correction", "decoder", "cursor_shapes"];
     assert_eq!(SETTINGS_SECTIONS.last(), Some(&"Debug"));
     let wanted = DEBUG.to_vec();
     let mut f = settings_with(Settings::default());
@@ -131,7 +265,7 @@ fn the_developer_rows_and_diagnostics_are_in_debug() {
     for screen in [Screen::Settings, Screen::HostSettings(id)] {
         f.l.go(screen);
         for section in SETTINGS_SECTIONS {
-            if screen != Screen::Settings && matches!(section, "App" | "Recommended" | "Advanced") {
+            if screen != Screen::Settings && matches!(section, "App" | "Quick settings") {
                 continue;
             }
             f.l.settings_view.section = section;
@@ -155,21 +289,27 @@ fn the_developer_rows_and_diagnostics_are_in_debug() {
                 section == "Display & image",
                 "{screen:?} {section}: {drawn:?}"
             );
-            if section == "Advanced" {
+            if section == "Expert" {
+                assert!(drawn.contains(&"codec") && drawn.contains(&"sdr_10bit"));
                 // The renderer, display output and SteamOS dock recovery are Linux's choices for the whole app.
                 assert_eq!(
                     drawn.contains(&"renderer"),
-                    cfg!(target_os = "linux"),
+                    cfg!(target_os = "linux") && screen == Screen::Settings,
                     "{drawn:?}"
                 );
                 assert_eq!(
                     drawn.contains(&"display_output"),
-                    cfg!(target_os = "linux"),
+                    cfg!(target_os = "linux") && screen == Screen::Settings,
+                    "{drawn:?}"
+                );
+                assert_eq!(
+                    drawn.contains(&"amd_low_latency_decode"),
+                    cfg!(target_os = "linux") && screen == Screen::Settings,
                     "{drawn:?}"
                 );
                 assert_eq!(
                     drawn.contains(&"steamos_dock_vrr_recovery"),
-                    cfg!(target_os = "linux"),
+                    cfg!(target_os = "linux") && screen == Screen::Settings,
                     "{drawn:?}"
                 );
                 assert!(!drawn.contains(&"cursor_shapes"), "{screen:?}: {drawn:?}");
@@ -320,6 +460,29 @@ fn the_vrr_rows_follow_their_own_gates() {
         "{:?}",
         windowed.drawn
     );
+    // Nothing is held for Ultra low latency there either, so Fractional V-Sync is left out.
+    #[cfg(not(target_vendor = "apple"))]
+    for (vrr, window_mode) in [
+        (true, crate::config::WindowMode::Windowed),
+        (false, crate::config::WindowMode::Borderless),
+    ] {
+        let ultra = display(
+            Settings {
+                vrr,
+                window_mode,
+                vsync: true,
+                fps: 60,
+                frame_pacing: crate::config::FramePacing::Ultra,
+                ..Settings::default()
+            },
+            true,
+        );
+        assert!(
+            shows(&ultra, vsync) && !shows(&ultra, "Fractional V-Sync"),
+            "VRR {vrr}: {:?}",
+            ultra.drawn
+        );
+    }
     if crate::ui::settings::vrr_tear_free_applies() {
         let mut f = display(Settings::default(), true);
         assert!(
@@ -358,6 +521,7 @@ fn sharper_colored_text_is_one_choice_hidden_under_pyrowave() {
         prefer_yuv444: true,
         ..Settings::default()
     });
+    in_section(&mut f, "Expert");
     open_folds(&mut f);
     assert!(
         row_words(&f, "4:4:4 full color").contains(&"On") && shows(&f, "10-bit SDR color"),
@@ -414,6 +578,7 @@ fn a_pcs_own_value_on_a_hidden_row_comes_back_with_its_row() {
         Some(serde_json::from_str(r#"{"codec":"PyroWave","prefer_yuv444":true}"#).unwrap());
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
+    f.l.settings_view.section = "Expert";
     f.settle();
     let row_reset = |f: &Frames, row: &str| {
         let prefix = format!("Reset {row} to its default,");
@@ -469,7 +634,7 @@ fn left_never_lands_on_another_rows_reset() {
             ..Settings::default()
         },
     ];
-    for width in [1280.0, 900.0] {
+    for width in [1280.0, 960.0] {
         for (case, settings) in changed.iter().enumerate() {
             for step in 0..8 {
                 let mut f = settings_with(settings.clone());
@@ -608,7 +773,7 @@ fn a_pcs_value_without_a_row_counts_and_clears() {
         "{:?}",
         f.drawn
     );
-    click_text(&mut f, "Reset overrides");
+    click_text(&mut f, "Use defaults");
     click_text(&mut f, "Clear all");
     assert!(
         f.l.edit_overrides.is_empty() && shows(&f, "Using main settings"),
@@ -694,14 +859,16 @@ fn the_controller_rows_open_their_page_and_controllers_is_one_choice() {
     f.settle();
     assert!(
         shows(&f, "Controller Studio")
-            && shows(&f, "Stick dead zone")
-            && shows(&f, "Trigger dead zone")
+            && !shows(&f, "Stick dead zone")
+            && !shows(&f, "Trigger dead zone")
             && shows(&f, "Vibration"),
         "its main rows: {:?}",
         f.drawn
     );
     for (button, test) in [("Button remapping", false), ("Test", true)] {
-        f.l.controller_test = !test;
+        if !test {
+            f.l.controller_test.start();
+        }
         // The button, right of the row's label.
         let at = f
             .placed
@@ -718,13 +885,15 @@ fn the_controller_rows_open_their_page_and_controllers_is_one_choice() {
             "{button}: {} commands",
             commands.len()
         );
-        assert_eq!(f.l.controller_test, test, "{button}");
+        assert_eq!(f.l.controller_test.running(), test, "{button}");
         f.l.go(Screen::Settings);
         f.settle();
     }
     open_folds(&mut f);
     assert!(
-        shows(&f, "Nintendo button layout") && shows(&f, "Stick dead zone"),
+        shows(&f, "Nintendo button layout")
+            && shows(&f, "Stick dead zone")
+            && shows(&f, "Trigger dead zone"),
         "{:?}",
         f.drawn
     );
@@ -740,10 +909,72 @@ fn the_controller_rows_open_their_page_and_controllers_is_one_choice() {
     assert!(
         !shows(&f, "Nintendo button layout")
             && !shows(&f, "Stick dead zone")
+            && !shows(&f, "Trigger dead zone")
             && shows(&f, "Controllers"),
         "{:?}",
         f.drawn
     );
+}
+
+/// Every controller shortcut sits in one group, drawn in the order Android's group has its rows,
+/// and no key that says what buttons do is left outside it (nightjar#452).
+#[test]
+fn every_controller_shortcut_is_in_one_group_as_on_android() {
+    let xml = include_str!("../../../../../app/src/main/res/xml/preferences.xml");
+    let group = xml
+        .split("android:key=\"category_controller_shortcuts\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</PreferenceCategory>").next())
+        .expect("Android's group");
+    let mut expected: Vec<&str> = group
+        .split("android:key=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(|android| {
+            // One setting holds the four buttons, a row for each.
+            if android.starts_with("list_stream_menu_button_") {
+                return "stream_menu_buttons";
+            }
+            ANDROID_KEYS
+                .iter()
+                .find(|(_, key)| *key == android)
+                .map_or_else(|| panic!("no desktop row for {android}"), |(row, _)| row)
+        })
+        .collect();
+    let mut f = Frames::new(record("PC", true, false), Reach::Online);
+    f.size = vec2(1280.0, 12000.0);
+    f.l.settings.gamepad_radial_wheel = true;
+    f.l.go(Screen::Settings);
+    f.l.settings_view.section = "Controller";
+    open_folds(&mut f);
+    let drawn: Vec<&str> = f.l.settings_view.drawn.iter().map(|(id, _)| *id).collect();
+    let start = drawn
+        .iter()
+        .position(|id| *id == expected[0])
+        .expect("the group is drawn");
+    assert_eq!(
+        drawn[start..(start + expected.len()).min(drawn.len())],
+        expected[..],
+        "{drawn:?}"
+    );
+    // How to open the Control Center stands there without pointing at anything, once.
+    let how = f.drawn.iter().filter(|t| t.starts_with("By default: "));
+    assert_eq!(how.count(), 1, "{:?}", f.drawn);
+    expected.push("back_as_guide");
+    for key in crate::config::DESKTOP_SETTING_KEYS.iter().filter(|key| {
+        [
+            "combo",
+            "guide_hold",
+            "back_",
+            "radial_wheel",
+            "stream_menu",
+            "controller_mouse",
+        ]
+        .iter()
+        .any(|word| key.contains(word))
+    }) {
+        assert!(expected.contains(key), "{key} is outside the group");
+    }
 }
 
 /// The controller editor shows today's controller settings under their own keys with their own
@@ -764,31 +995,35 @@ fn the_controller_editor_keeps_every_key_and_default() {
         [
             "controllers",
             "multi_controller",
-            "deadzone",
-            "trigger_deadzone",
+            "siri_remote_pointer",
             "disable_rumble",
             "rumble_feel",
-            "emulated_controller",
-            "stick_outer_deadzone",
-            "controller_motion",
-            "swap_face_buttons",
+            "gamepad_menu_combo",
+            "guide_hold_ms",
+            "back_opens_menu",
+            "back_as_guide",
             "gamepad_quit_combo",
             "controller_mouse",
             "analog_scrolling",
             "mouse_fixed_step",
             "mouse_emulation_sensitivity",
             "gamepad_radial_wheel",
+            "radial_wheel_slots",
+            "stream_menu_buttons",
+            "emulated_controller",
+            "deadzone",
+            "stick_outer_deadzone",
+            "trigger_deadzone",
+            "controller_motion",
+            "gyro_button",
+            "swap_face_buttons",
             "gamepad_touchpad_as_mouse",
             "background_controllers",
             "disable_ui_gamepad",
-            "gamepad_menu_combo",
             "control_center_scale",
-            "guide_hold_ms",
-            "back_opens_menu",
-            "back_as_guide",
-            "stream_menu_buttons",
             "controller_audio",
-            "usb_forwarding"
+            "usb_forwarding",
+            "usb_auto_forwarding"
         ]
     );
     let d = Settings::default();
@@ -810,6 +1045,7 @@ fn the_controller_editor_keeps_every_key_and_default() {
             && !d.swap_face_buttons
             && !d.mouse_fixed_step
             && !d.gamepad_radial_wheel
+            && d.radial_wheel_slots.is_empty()
             && !d.gamepad_touchpad_as_mouse
     );
     assert!(
@@ -819,12 +1055,14 @@ fn the_controller_editor_keeps_every_key_and_default() {
             && !d.back_as_guide
             && !d.controller_audio
             && !d.usb_forwarding
+            && d.usb_auto_forwarding
     );
     assert_eq!(d.rumble_feel, nightjar_policy::rumble::RumbleFeel::Standard);
     assert_eq!(
-        d.gamepad_quit_combo,
-        crate::config::GamepadQuitCombo::StartSelectLbRb
+        d.gyro_button,
+        nightjar_policy::controller::gyro_button::GyroButton::Always
     );
+    assert_eq!(d.gamepad_quit_combo, crate::config::GamepadQuitCombo::Off);
     assert_eq!(
         d.gamepad_menu_combo,
         crate::config::GamepadMenuCombo::StartSelect,
@@ -835,8 +1073,9 @@ fn the_controller_editor_keeps_every_key_and_default() {
     // Controller is its own top-level section with its main rows above the fold; Mouse & keyboard has no controller_editor jump row.
     assert!(
         main_row("mouse_mode")
-            && main_row("deadzone")
-            && main_row("trigger_deadzone")
+            && main_row("disable_rumble")
+            && !main_row("deadzone")
+            && !main_row("trigger_deadzone")
             && main_row("controllers")
             && !main_row("swap_face_buttons")
     );
@@ -864,10 +1103,25 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     open_folds(&mut f);
     assert!(!shows(&f, "Minimize to system tray"), "{:?}", f.drawn);
 
-    f.l.settings_view.section = "Video";
+    f.l.settings_view.section = "Expert";
     f.settle();
     open_folds(&mut f);
     assert!(!shows(&f, "Native decoders"), "{:?}", f.drawn);
+
+    // No other app on the device can reach Nightjar to control it.
+    f.l.settings_view.section = "Expert";
+    f.settle();
+    open_folds(&mut f);
+    assert!(!shows(&f, "Enable MCP computer use"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Let an AI assistant find stream problems"),
+        "{:?}",
+        f.drawn
+    );
+    assert!(!shows(&f, "SteamGridDB API key"), "{:?}", f.drawn);
+    f.l.game_info_keys.steamgriddb = "configured".into();
+    f.settle();
+    assert!(shows(&f, "SteamGridDB API key"), "{:?}", f.drawn);
 }
 
 /// When Nightjar opens is one choice for Home and the start screen; A chosen game is listed once a
@@ -956,7 +1210,7 @@ fn the_controller_buttons_page_has_one_test_switch_and_no_repeated_hints() {
         ),
         egui::PointerButton::Primary,
     );
-    assert!(f.l.controller_test);
+    assert!(f.l.controller_test.running());
 }
 
 /// Never survives every Recommended choice but Save data, which turns Nightjar's own lowering on;
@@ -1079,14 +1333,14 @@ fn lower_bitrate_open_screenshot() {
     let at = f
         .placed
         .iter()
-        .find(|(t, ..)| t == "PC default")
+        .find(|(t, ..)| t == "Auto")
         .expect("the row's value")
         .1
         .center();
     f.click_at(at, egui::PointerButton::Primary);
     f.settle();
     assert!(
-        f.placed.iter().any(|(t, ..)| t == "Off (fixed bitrate)"),
+        f.placed.iter().any(|(t, ..)| t == "Manual"),
         "the list is open"
     );
     assert!(
@@ -1098,7 +1352,7 @@ fn lower_bitrate_open_screenshot() {
     f.shoot(&dir, "settings-lower-bitrate-open-1920x1080");
 }
 
-/// The exit shortcut reset (or loaded) onto the Control Center's combo: one combination never does
+/// The exit shortcut set (or loaded) onto the Control Center's combo: one combination never does
 /// both, so the Control Center goes back to its default, Start+Select, which no exit shortcut is.
 #[test]
 fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
@@ -1115,7 +1369,7 @@ fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
         GamepadMenuCombo::StartSelectLbRb,
         "no clash, kept"
     );
-    f.l.settings.gamepad_quit_combo = GamepadQuitCombo::default();
+    f.l.settings.gamepad_quit_combo = GamepadQuitCombo::StartSelectLbRb;
     f.settle();
     assert_eq!(
         f.l.settings.gamepad_menu_combo,
@@ -1124,7 +1378,7 @@ fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
     assert_eq!(
         f.l.settings.gamepad_quit_combo,
         GamepadQuitCombo::StartSelectLbRb,
-        "the exit shortcut keeps its reset"
+        "the exit shortcut keeps its choice"
     );
 }
 
@@ -1199,6 +1453,22 @@ fn desktop_menu_and_quit_combo_pickers_exclude_each_other() {
 }
 
 #[test]
+fn the_game_controller_section_offers_automatic_usb_only_with_forwarding() {
+    for enabled in [false, true] {
+        let mut f = settings_with(Settings {
+            usb_forwarding: enabled,
+            ..Settings::default()
+        });
+        let host = &f.hosts.list[0];
+        f.l.open_app_settings(host.id, host, game(1000));
+        open_folds(&mut f);
+        in_section(&mut f, "Controller");
+        assert!(shows(&f, "USB forwarding"));
+        assert_eq!(shows(&f, "Automatic USB forwarding"), enabled);
+    }
+}
+
+#[test]
 fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip() {
     let base_xml = "<root status_code=\"200\"><uniqueid>uid</uniqueid><state>SUNSHINE_SERVER_FREE</state><PairStatus>1</PairStatus><RustHostVersion>3.0.0</RustHostVersion></root>";
     let cap_xml = base_xml.replace(
@@ -1265,6 +1535,16 @@ fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip()
         "{:?}",
         f.drawn
     );
+    // It is past the end of the list, which scrolls.
+    let over = f
+        .placed
+        .iter()
+        .rev()
+        .find(|(t, ..)| t == "Steam Controller")
+        .expect("in the list")
+        .1
+        .center();
+    wheel(&mut f, over, -2000.0);
     click_last(&mut f, "DualSense (USB/IP)");
     assert_eq!(f.l.edit_settings.emulated_controller, "usbip_ds5");
     assert!(f.l.edit_overrides.has(&["emulated_controller"]));

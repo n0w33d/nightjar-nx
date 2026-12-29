@@ -21,7 +21,7 @@ import com.limelight.preferences.PreferenceConfiguration;
 final class MediaCodecFramePresenter {
     private final MediaCodecDecoderRenderer r;
 
-    // Lowest latency and Balanced: a buffer too many in the display's queue (nightjar#7).
+    // Low latency and Balanced: a buffer too many in the display's queue (nightjar#7).
     final DisplayQueueWatch displayQueue = new DisplayQueueWatch();
     // Reconnect zero-debt flush, Smoothest mismatched-refresh residency guard, and C2 queue guard.
     final PacingCadenceGuard cadenceGuard = new PacingCadenceGuard();
@@ -152,7 +152,7 @@ final class MediaCodecFramePresenter {
 
     void resolveStreamOverrides() {
         String immediateOverride = MediaCodecHelper.debugProperty("immediate_release");
-        int releaseMode = r.prefs != null ? r.prefs.lowLatencyReleaseMode
+        int releaseMode = r.prefs != null ? r.prefs.releaseMode()
                 : PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
         boolean prefImmediate = releaseMode == PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE;
         boolean prefFastVsync = releaseMode == PreferenceConfiguration.LOW_LATENCY_RELEASE_FAST_VSYNC;
@@ -166,7 +166,7 @@ final class MediaCodecFramePresenter {
     }
 
     private boolean tracksReleaseDiagnostic() {
-        int requested = r.prefs != null ? r.prefs.lowLatencyReleaseMode
+        int requested = r.prefs != null ? r.prefs.releaseMode()
                 : PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
         return requested != PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD
                 || (streamOverridesResolved && (cachedImmediateReleaseActive || cachedFastVsyncEnabled));
@@ -181,12 +181,12 @@ final class MediaCodecFramePresenter {
     }
 
     /**
-     * Diagnostic summary of requested vs effective lowest-latency release method, or empty when
+     * Diagnostic summary of requested vs effective low-latency release method, or empty when
      * Standard mode is active with no debug override. Uses the decision recorded during playback
      * so teardown (e.g. audio cleanup clearing {@link AvSyncOffset}) cannot hide runtime blocks.
      */
     String describeReleaseMethod() {
-        int requested = r.prefs != null ? r.prefs.lowLatencyReleaseMode
+        int requested = r.prefs != null ? r.prefs.releaseMode()
                 : PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
         boolean overrideImmediate = streamOverridesResolved && cachedImmediateReleaseActive
                 && requested != PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE;
@@ -250,7 +250,7 @@ final class MediaCodecFramePresenter {
         if (r.prefs.vrr) return "VRR";
         if (r.vulkanRenderer != null) return "Vulkan";
         if (r.upscaler != null) return "upscaling";
-        if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) return "not lowest latency";
+        if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) return "not low latency";
         if (overrideImmediate) {
             if (r.hostFrameTimes) return "PC frame times";
             if (AvSyncOffset.appliedOffsetMs() != 0) return "Bluetooth A/V offset";
@@ -312,7 +312,7 @@ final class MediaCodecFramePresenter {
             if (tracksReleaseDiagnostic()) {
                 recordObservedRelease(RELEASE_STATE_INACTIVE, "Vulkan");
             }
-            // The Vulkan pacer owns all timed output. In Lowest latency avoid sending a
+            // The Vulkan pacer owns all timed output. In Low latency avoid sending a
             // burst through the image reader only to discard all but its last image there.
             if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY &&
                     !r.hostFrameTimes && !r.prefs.vrr) {
@@ -334,9 +334,9 @@ final class MediaCodecFramePresenter {
             } else {
                 r.balancedOnVsync++;
                 if (tracksReleaseDiagnostic()) {
-                    recordObservedRelease(RELEASE_STATE_INACTIVE, "not lowest latency");
+                    recordObservedRelease(RELEASE_STATE_INACTIVE, "not low latency");
                 }
-                queueOutputForDisplay(outIndex, ptsUs);
+                if (!releaseInGameRhythm(outIndex, ptsUs)) queueOutputForDisplay(outIndex, ptsUs);
             }
         }
         // Confirm deferred MediaTek full-range fallback only after releasing/queuing the current
@@ -348,15 +348,25 @@ final class MediaCodecFramePresenter {
         return outIndex;
     }
 
+    /** What the last full look at the output format was for: a new decoder or upscaler gets one of its own. */
+    private MediaCodec checkedDecoder;
+    private GlesUpscaler checkedUpscaler;
+
     void onOutputFormatChanged() {
         onOutputFormatChanged(r.videoDecoder.getOutputFormat());
     }
 
     void onOutputFormatChanged(MediaFormat format) {
-        LimeLog.info("Output format changed");
+        MediaFormat last = r.outputFormat;
+        boolean sameOutput = checkedDecoder == r.videoDecoder && checkedUpscaler == r.upscaler;
         r.outputFormat = format;
-        LimeLog.info("New output format: " + r.outputFormat);
         MediaCodecHdrControl.checkOutputHdr10Plus(r, format);
+        // MediaTek's TV decoders announce each picture's HDR10+ data as a new format, up to 60 times a second.
+        if (sameOutput && MediaCodecHdrControl.onlyHdr10PlusDiffers(last, format)) return;
+        checkedDecoder = r.videoDecoder;
+        checkedUpscaler = r.upscaler;
+        LimeLog.info("Output format changed");
+        LimeLog.info("New output format: " + r.outputFormat);
         r.vulkanHelper.checkUpscalingOutputFormat();
         checkFullRangeOutputFormat(true, null);
         r.reconfigure.updateShownSize();
@@ -472,7 +482,9 @@ final class MediaCodecFramePresenter {
     /** The output at index just left the decoder: its timing, and the climb watch of erratum 23. */
     void noteDecoderOutput(int index, long ptsUs, long outputNs) {
         r.recovery.noteOutput(ptsUs);
+        r.reconfigure.noteOutput(ptsUs);
         r.vulkanHelper.recordFrameWarpPts(index, ptsUs);
+        r.writtenTimes.gaveOut(index, outputNs);
         long decodeNs = r.frameLatencyStats.onDecoderOutput(index, ptsUs, outputNs);
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
         if (safetyNet == null) return;
@@ -547,6 +559,26 @@ final class MediaCodecFramePresenter {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Balanced on a screen faster than the stream: a picture of a steady slower game goes out at once with the time of
+     * its refresh ({@link MediaCodecVsyncPacer#beatDisplayNs}). False: it waits for the vsync callback.
+     */
+    private boolean releaseInGameRhythm(int index, long ptsUs) {
+        long releaseNs = r.nowNs();
+        long displayAtNs = r.vsyncPacer.beatDisplayNs(ptsUs, releaseNs);
+        if (displayAtNs == 0) return false;
+        dropOutputsQueuedForDisplay();
+        if (displayQueueDropDue(releaseNs)) {
+            dropForDisplayQueue(index, releaseNs);
+        } else {
+            countRenderRelease(index, releaseNs, r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs), displayAtNs);
+            releaseOutputFrame(index, displayAtNs);
+            r.noteFrameRendered();
+        }
+        r.frameLatencyStats.onArtemisDecodeCounted(ptsUs);
+        return true;
     }
 
     int releaseNewestOutput(int outIndex, long ptsUs, BufferInfo info, long outputDrainStartNs) {
@@ -684,7 +716,7 @@ final class MediaCodecFramePresenter {
                 resolveStreamOverrides();
             }
             if (tracksReleaseDiagnostic()) {
-                int requested = r.prefs != null ? r.prefs.lowLatencyReleaseMode
+                int requested = r.prefs != null ? r.prefs.releaseMode()
                         : PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
                 if (requested == PreferenceConfiguration.LOW_LATENCY_RELEASE_HOST_TIMING
                         && r.hostFrameTimes && !r.prefs.vrr && r.upscaler == null && r.vulkanRenderer == null) {
@@ -703,7 +735,7 @@ final class MediaCodecFramePresenter {
             boolean directLowestLatency = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY
                     && !r.hostFrameTimes && !r.prefs.vrr && r.upscaler == null && r.vulkanRenderer == null;
             // Opt-in GPU Raw immediate release (or debug.nightjar.immediate_release=zero|bool|off)
-            // applies only to direct Lowest latency without a Bluetooth A/V sync offset, and takes
+            // applies only to direct Low latency without a Bluetooth A/V sync offset, and takes
             // precedence over Fast V-Sync so it never silently bypasses other pacing or A/V policies.
             int appliedAvOffsetMs = AvSyncOffset.appliedOffsetMs();
             boolean immediateActive = directLowestLatency && cachedImmediateReleaseActive
@@ -745,7 +777,7 @@ final class MediaCodecFramePresenter {
                 nanoPacerActive = false;
             }
             if (tracksReleaseDiagnostic()) {
-                int requested = r.prefs != null ? r.prefs.lowLatencyReleaseMode
+                int requested = r.prefs != null ? r.prefs.releaseMode()
                         : PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
                 if (immediateActive) {
                     recordObservedRelease(requested == PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE
@@ -760,7 +792,7 @@ final class MediaCodecFramePresenter {
                             : r.vulkanRenderer != null ? "Vulkan"
                             : r.upscaler != null ? "upscaling"
                             : r.prefs != null && r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MIN_LATENCY
-                                    ? "not lowest latency"
+                                    ? "not low latency"
                             : r.hostFrameTimes ? "PC frame times"
                             : (cachedImmediateReleaseActive && appliedAvOffsetMs != 0) ? "Bluetooth A/V offset"
                             : (requested == PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE && !cachedImmediateReleaseActive)
@@ -783,6 +815,7 @@ final class MediaCodecFramePresenter {
             long displayAtNs;
             long handoffAtNs;
             if (immediateActive || fastVsyncPaced) {
+                if (r.prefs.ultraLowLatency) r.vsyncPacer.watchShownAtOnce(releaseNs);
                 displayAtNs = releaseNs;
                 handoffAtNs = releaseNs;
             } else if (r.hostFrameTimes && (exceedsRefresh ||
@@ -797,6 +830,9 @@ final class MediaCodecFramePresenter {
                 // reporting 60 Hz UI mode, nightjar#231): release immediately instead of quantizing to 60 Hz.
                 displayAtNs = releaseNs;
                 handoffAtNs = releaseNs;
+            } else if (!displayQueueDrop && !fastVsyncActive &&
+                    (displayAtNs = r.vsyncPacer.beatDisplayNs(lastPtsUs, releaseNs)) != 0) {
+                handoffAtNs = r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                     r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                 displayAtNs = r.vsyncPacer.smoothDisplayNs(releaseNs);
@@ -805,8 +841,8 @@ final class MediaCodecFramePresenter {
                 displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.planRefreshSlot(releaseNs);
                 handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else {
-                displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.latencyDisplayNs(releaseNs, caughtUp);
-                handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
+                displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.directDisplayNs(lastPtsUs, releaseNs, caughtUp);
+                handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.directHandoffNs(releaseNs, displayAtNs);
             }
             if (displayQueueDrop) {
                 dropForDisplayQueue(lastIndex, releaseNs);
@@ -819,7 +855,7 @@ final class MediaCodecFramePresenter {
                 releaseOutputFrame(lastIndex, displayAtNs);
                 // A codec handoff may block past the latch. Report the time the frame was
                 // ready to submit, before that wait, just as on the Choreographer path.
-                if (!exceedsRefresh && !fastVsyncPaced) r.vsyncPacer.reportPhaseSlack(releaseNs);
+                if (!exceedsRefresh && !fastVsyncPaced) r.vsyncPacer.reportPhaseSlack(releaseNs, 0);
             }
         }
         // Artemis counts the frame it presents. Its decode time ended when the
@@ -896,7 +932,9 @@ final class MediaCodecFramePresenter {
     void dropForDisplayQueue(int index, long nowNs) {
         r.frameLatencyStats.onOutputDropped(index, "display_queue", nowNs, reportsRenderTimes());
         r.videoDecoder.releaseOutputBuffer(index, false);
-        resetSlotsAfterDrop();
+        // Smoothest planned this output already. Its refresh stays empty, so the queue moves up by one, and the
+        // reserve the next outputs count on stays.
+        if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) resetSlotsAfterDrop();
     }
 
     private void resetSlotsAfterDrop() {
@@ -913,6 +951,7 @@ final class MediaCodecFramePresenter {
             int stale;
             synchronized (r.outputBufferQueue) {
                 stale = r.outputBufferQueue.poll();
+                if (stale != IntRing.EMPTY) r.bunches.emptied();
             }
             if (stale == IntRing.EMPTY) return;
             r.frameLatencyStats.onOutputDropped(stale, "pace_switch", r.nowNs(), reportsRenderTimes());
@@ -921,22 +960,45 @@ final class MediaCodecFramePresenter {
     }
 
     void queueOutputForDisplay(int lastIndex, long lastPtsUs) {
-        // Discard the oldest buffer if we've exceeded our limit (producer side, since consumer may lag).
-        int queueLimit = 1;
-        int droppedIndex;
+        // Discard the oldest buffers if we've exceeded our limit (producer side, since consumer may lag).
+        int droppedIndex = IntRing.EMPTY, secondDroppedIndex = IntRing.EMPTY;
+        boolean inBunches, wasInBunches, mayWait = r.bunchesEnabled && r.outputBufferQueueLimit > 1;
         synchronized (r.outputBufferQueue) {
-            droppedIndex = r.outputBufferQueue.size() >= queueLimit ?
-                    r.outputBufferQueue.poll() : IntRing.EMPTY;
+            wasInBunches = r.bunches.inBunches();
+            int room = r.bunches.queued(r.nowNs(),
+                    r.vsyncPacer.cachedFrameIntervalNs(r.streamFrameRateMilliHz));
+            inBunches = r.bunches.inBunches();
+            // A decoder with few outputs keeps one place, whatever the line does.
+            int queueLimit = mayWait ? room : 1;
+            int waiting = r.outputBufferQueue.size();
+            if (waiting >= queueLimit) droppedIndex = r.outputBufferQueue.poll();
+            // The second place closed while two waited: the newest output goes on alone.
+            if (waiting > queueLimit) secondDroppedIndex = r.outputBufferQueue.poll();
             r.outputBufferQueue.add(lastIndex);
+        }
+        if (inBunches != wasInBunches) {
+            LimeLog.info(inBunches ? "Pictures come in bunches: Balanced " +
+                    (mayWait ? "lets a second one wait" : "still keeps only the newest") :
+                    "Pictures come evenly again");
+            if (mayWait && !inBunches) r.vsyncPacer.restartTurns();
         }
         // Publish replacement before releasing old output so the display callback finds it immediately.
         if (droppedIndex != IntRing.EMPTY) {
-            r.frameLatencyStats.onOutputDropped(droppedIndex, "replaced", r.nowNs(), reportsRenderTimes());
-            r.videoDecoder.releaseOutputBuffer(droppedIndex, false);
+            try {
+                dropReplaced(droppedIndex);
+            } finally {
+                // Neither is in a list any more: one the decoder doesn't get back now is lost to it.
+                if (secondDroppedIndex != IntRing.EMPTY) dropReplaced(secondDroppedIndex);
+            }
         } else {
             // Artemis counts a queued frame unless queuing it dropped an older one.
             r.frameLatencyStats.onArtemisDecodeCounted(lastPtsUs);
         }
+    }
+
+    private void dropReplaced(int index) {
+        r.frameLatencyStats.onOutputDropped(index, "replaced", r.nowNs(), reportsRenderTimes());
+        r.videoDecoder.releaseOutputBuffer(index, false);
     }
 
     boolean reportsRenderTimes() {
@@ -985,6 +1047,7 @@ final class MediaCodecFramePresenter {
     };
 
     private void releaseOutputFrameImmediate(int index, boolean zeroTimestamp) {
+        r.writtenTimes.handedOver(index, r.nowNs(), 0, r.latencyHandler);
         if (zeroTimestamp) {
             // Opt-in GPU Raw immediate release: bypasses future vsync timestamp gating.
             r.videoDecoder.releaseOutputBuffer(index, 0L);
@@ -1000,16 +1063,20 @@ final class MediaCodecFramePresenter {
         } else if (current == null && presentationTimeNs == 0L) {
             // Passing 0L to releaseOutputBuffer(int, long) stamps an epoch-0 timestamp, which
             // suppresses OnFrameRenderedListener and pacing on Qualcomm C2 (Rubylight #176).
+            r.writtenTimes.handedOver(index, r.nowNs(), 0, r.latencyHandler);
             r.videoDecoder.releaseOutputBuffer(index, true);
         } else {
             // Bluetooth A/V sync: the stream-latched constant shift of the shown frame's presentation
             // timestamp (0 on wired routes and whenever no latency is measured, so unchanged then).
             // Every pacing mode's planned time, and the latency/in-flight accounting of it, stays as
             // computed; only SurfaceFlinger presentation moves, by the same amount for every frame.
-            // The epoch-0 branch above is reached before this, so that fallback is never shifted.
-            long shiftedNs = AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
+            // The epoch-0 branch above is reached before this, so that fallback is never shifted. Ultra low
+            // latency isn't either: its pictures don't wait for the sound.
+            long shiftedNs = r.prefs.ultraLowLatency ? presentationTimeNs :
+                    AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
+            if (current == null) r.writtenTimes.handedOver(index, r.nowNs(), shiftedNs, r.latencyHandler);
             r.videoDecoder.releaseOutputBuffer(index, current == null ? shiftedNs :
-                    current.drawsFrameWarp() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
+                    current.needsPts() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
                             current.releaseFrame(shiftedNs));
         }
     }

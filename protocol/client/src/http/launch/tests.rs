@@ -2,6 +2,44 @@ use super::super::capabilities::{Availability, Family, Reason};
 use super::super::serverinfo::{ServerInfo, tests::RUBYLIGHT};
 use super::*;
 
+#[test]
+fn targeted_quit_is_negotiated_and_separate_streams_keep_their_own_scope() {
+    let identity = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+    for resume in [true, false] {
+        let reply = |target: &str, advertised: bool| {
+            let key = if resume { "resume" } else { "gamesession" };
+            let xml = format!(r#"<root status_code="200"><{key}>1</{key}>{target}</root>"#);
+            parse_launch_for(&xml, resume, advertised).unwrap().unwrap()
+        };
+        let field = format!("<GameQuitTarget>{identity}</GameQuitTarget>");
+        let accepted = reply(&field, true);
+        assert!(accepted.targeted_quit);
+        assert_eq!(accepted.game_target.unwrap().to_string(), identity);
+        for omitted in [
+            "",
+            "<GameQuitTarget>bad</GameQuitTarget>",
+            "<GameQuitTarget>separate</GameQuitTarget>",
+            "<GameQuitTarget>42.bad.stream</GameQuitTarget>",
+        ] {
+            let denied = reply(omitted, true);
+            assert!(denied.targeted_quit && denied.game_target.is_none());
+        }
+        let stream =
+            "<GameQuitTarget>42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream</GameQuitTarget>";
+        let separate = reply(stream, true);
+        assert!(separate.targeted_quit);
+        let target = separate.game_target.unwrap();
+        assert!(target.separate);
+        assert_eq!(target.generation, "30e6ba23-1050-46c1-8c28-994183afe3e0");
+        let refused = format!(
+            r#"<root status_code="200"><gamesession>0</gamesession><resume>0</resume>{stream}</root>"#
+        );
+        assert!(parse_launch_for(&refused, resume, true).unwrap().is_none());
+        let old = reply(&field, false);
+        assert!(!old.targeted_quit && old.game_target.is_none());
+    }
+}
+
 fn rubylight() -> HostCapabilities {
     rubylight_host(true)
 }
@@ -240,6 +278,49 @@ fn launch_curtain_is_asked_only_of_a_host_that_offers_it_for_a_picture() {
 }
 
 #[test]
+fn headphone_surround_is_chosen_only_on_a_host_that_offers_it() {
+    let native: super::super::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"RL","version":"8.0.2","unique_id":"rl"},"features":["audio.headphone_surround"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let xml =
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let host = ServerInfo::parse(xml, 47989).unwrap().capabilities;
+    let offered = host.with_native(&native);
+    for (on, value) in [(true, "on"), (false, "off")] {
+        let asked = LaunchRequest {
+            headphone_surround: Some(on),
+            ..request()
+        };
+        let query = asked.query(&offered, false);
+        let parameter = format!("&audioHeadphoneSurround={value}");
+        assert_eq!(query.matches(&parameter).count(), 1);
+        assert_eq!(
+            query.replace(&parameter, ""),
+            request().query(&offered, false)
+        );
+        // Not asked of the same PC before it said what it offers.
+        assert_eq!(asked.query(&host, false), request().query(&host, false));
+        // Remote Input and Remote Monitor leave the PC's sound alone.
+        for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+            let launch = LaunchRequest {
+                role,
+                ..asked.clone()
+            };
+            assert!(!launch.query(&offered, false).contains("HeadphoneSurround"));
+        }
+        for caps in [rubylight(), HostCapabilities::UNKNOWN] {
+            assert_eq!(asked.query(&caps, false), request().query(&caps, false));
+        }
+    }
+    assert!(
+        !request()
+            .query(&offered, false)
+            .contains("HeadphoneSurround")
+    );
+}
+
+#[test]
 fn motion_cover_is_asked_only_by_a_picture_stream_of_a_host_that_offers_it() {
     let xml = RUBYLIGHT.replace(
         "</root>",
@@ -300,6 +381,83 @@ fn party_audio_is_asked_when_serverinfo_advertises_version_even_without_native_c
         assert_eq!(asked.query(&caps, false), request().query(&caps, false));
     }
     assert!(!request().query(&offered, false).contains("rlPartyAudio"));
+}
+
+#[test]
+fn a_foldables_other_screen_is_named_only_to_a_host_that_offers_it() {
+    let offering = |version: &str| {
+        let field = format!("<ScreenChangeVersion>{version}</ScreenChangeVersion></root>");
+        let xml = RUBYLIGHT.replace("</root>", &field);
+        ServerInfo::parse(&xml, 47989).unwrap().capabilities
+    };
+    let offered = offering("1");
+    let plain = LaunchRequest {
+        width: 1972,
+        height: 1248,
+        virtual_display: false,
+        virtual_display_scale: 100,
+        host_display: HostDisplay::HostDefault,
+        ..request()
+    };
+    let asked = LaunchRequest {
+        other_screen: Some((2448, 1848)),
+        ..plain.clone()
+    };
+    assert_eq!(
+        asked.query(&offered, false),
+        plain.query(&offered, false).replace(
+            "&corever=1",
+            "&rlScreenChange=1&rlOtherScreen=2448x1848&corever=1"
+        )
+    );
+    // Started on the inner screen, the cover is the other one.
+    let inside = LaunchRequest {
+        width: 2448,
+        height: 1848,
+        other_screen: Some((1972, 1248)),
+        ..plain.clone()
+    };
+    assert!(
+        inside
+            .query(&offered, false)
+            .contains("&rlScreenChange=1&rlOtherScreen=1972x1248&")
+    );
+
+    // Byte for byte today's query: a host without the offer, one with a version this client does
+    // not speak, any other host, and an offer without a second screen.
+    let hosts = [
+        rubylight(),
+        offering("0"),
+        offering("2"),
+        offering("yes"),
+        HostCapabilities::UNKNOWN,
+    ];
+    for caps in &hosts {
+        assert_eq!(asked.query(caps, false), plain.query(caps, false));
+    }
+    assert!(!plain.query(&offered, false).contains("rlScreenChange"));
+    assert!(!plain.query(&offered, false).contains("rlOtherScreen"));
+
+    // And with the offer, whatever keeps the PC's display from having the stream's size, and
+    // sizes that are no pair.
+    let same = |change: &dyn Fn(&mut LaunchRequest)| {
+        let (mut with, mut without) = (asked.clone(), plain.clone());
+        change(&mut with);
+        change(&mut without);
+        without.other_screen = None;
+        assert_eq!(with.query(&offered, false), without.query(&offered, false));
+    };
+    same(&|r| r.role = AppRole::InputOnly);
+    same(&|r| r.role = AppRole::RemoteMonitor);
+    same(&|r| {
+        r.virtual_display = true;
+        r.virtual_display_scale = 150;
+    });
+    same(&|r| (r.width, r.height) = (1248, 1972));
+    same(&|r| (r.width, r.height) = (2448, 1848));
+    same(&|r| (r.width, r.height) = (70_000, 1248));
+    same(&|r| r.other_screen = Some((2447, 1848)));
+    same(&|r| r.other_screen = Some((0, 0)));
 }
 
 #[test]
@@ -443,6 +601,26 @@ fn rate_changes_are_asked_for_at_launch_only_when_wanted() {
 }
 
 #[test]
+fn numbered_input_is_asked_only_of_a_host_that_takes_it() {
+    let host = |version: &str| {
+        let field = format!("<InputRepeatVersion>{version}</InputRepeatVersion></root>");
+        let xml = RUBYLIGHT.replace("</root>", &field);
+        ServerInfo::parse(&xml, 47989).unwrap().capabilities
+    };
+    for older in [HostCapabilities::UNKNOWN, rubylight(), host("0")] {
+        assert!(!request().query(&older, false).contains("rlInputRepeat"));
+    }
+    let asked = |role| {
+        let launch = LaunchRequest { role, ..request() };
+        launch
+            .query(&host("1"), false)
+            .contains("&rlInputRepeat=1&")
+    };
+    assert!(asked(AppRole::Stream) && asked(AppRole::InputOnly));
+    assert!(!asked(AppRole::RemoteMonitor), "a picture has no input");
+}
+
+#[test]
 fn only_a_rubylight_host_hears_whether_the_launch_confirms_the_replace() {
     let confirmed = LaunchRequest {
         confirm_replace: true,
@@ -462,6 +640,33 @@ fn only_a_rubylight_host_hears_whether_the_launch_confirms_the_replace() {
     assert_ne!(caps.family(), Family::Rubylight);
     assert_eq!(confirmed.query(&caps, false), request().query(&caps, false));
     assert!(!request().query(&caps, false).contains(CONFIRM_REPLACE));
+}
+
+#[test]
+fn only_an_app_that_can_start_the_game_again_asks_about_a_session_switch() {
+    let asks = LaunchRequest {
+        session_switch: true,
+        ..request()
+    };
+    let plain = request().query(&rubylight(), false);
+    assert!(!plain.contains("rlSessionSwitch"), "{plain}");
+    assert_eq!(
+        asks.query(&rubylight(), false),
+        plain.replace("&corever=1", "&rlSessionSwitch=1&corever=1")
+    );
+    for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+        let launch = LaunchRequest {
+            role,
+            ..asks.clone()
+        };
+        assert!(
+            !launch
+                .query(&rubylight(), false)
+                .contains("rlSessionSwitch")
+        );
+    }
+    let caps = HostCapabilities::UNKNOWN;
+    assert_eq!(asks.query(&caps, false), request().query(&caps, false));
 }
 
 #[test]
@@ -545,6 +750,13 @@ fn roles_and_gamestream_quirks() {
         mic.query(&rubylight(), false)
             .contains("&input_only=1&rlMicOnly=1&mode=")
     );
+    let speakers = LaunchRequest {
+        speakers_only: true,
+        ..input.clone()
+    };
+    let q = speakers.query(&rubylight(), false);
+    assert!(q.contains("&input_only=1&rlSpeakersOnly=1&mode="));
+    assert!(!q.contains("rlMicOnly") && !q.contains("remote_monitor"));
     let small = LaunchRequest {
         small_stream_input_only: true,
         ..input
@@ -567,6 +779,9 @@ fn launch_replies() {
     assert_eq!(
         parse_launch_reply(ok, false).unwrap(),
         Some(Launched {
+            game_target: None,
+            targeted_quit: false,
+            stream_address: None,
             rtsp_session_url: Some("rtspenc://10.0.0.2:48010".into()),
             warning: None,
         })
@@ -775,4 +990,66 @@ fn gamepad_override_parameter_is_capability_gated_and_validated() {
             "{value:?}"
         );
     }
+}
+
+#[test]
+fn a_refusal_has_a_reason_only_where_the_host_names_one_this_client_knows() {
+    let answer = |verb: &str, extra: &str| {
+        let reply = format!(
+            r#"<root status_code="503" status_message="Somebody else is signed in"><{verb}>0</{verb}>{extra}</root>"#
+        );
+        parse_launch_reply(&reply, verb == "resume").unwrap_err()
+    };
+    for verb in ["gamesession", "resume"] {
+        let named = answer(verb, "<launchRefusal>other_account</launchRefusal>");
+        assert!(
+            matches!(&named, Error::OtherAccount { code: 503, message } if message == "Somebody else is signed in"),
+            "{verb}: {named:?}"
+        );
+        // An older host names nothing, whatever its words say; a newer one may name another reason.
+        for extra in [
+            "",
+            "<launchRefusal/>",
+            "<launchRefusal>tomorrow</launchRefusal>",
+        ] {
+            let plain = answer(verb, extra);
+            assert!(
+                matches!(&plain, Error::Status { code: 503, message } if message == "Somebody else is signed in"),
+                "{verb} {extra}: {plain:?}"
+            );
+            assert_eq!(
+                (plain.to_string(), plain.http_status()),
+                (named.to_string(), named.http_status())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_paused_launch_never_falls_through_to_an_ordinary_launch() {
+    let native: super::super::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"RL","version":"8.1.6","unique_id":"rl"},"features":["session.quick_suspend","session.pause_and_play"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let xml =
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml")
+            .replace(
+                "</root>",
+                "<QuickSuspendVersion>1</QuickSuspendVersion></root>",
+            );
+    let offered = ServerInfo::parse(&xml, 47989)
+        .unwrap()
+        .capabilities
+        .with_native(&native);
+    let mut launch = request();
+    assert_eq!(launch.route("launch", &offered).unwrap(), "launch");
+    launch.pause_and_play = Some("6b023ddd-1064-4d6c-9224-4d6b41007e82".to_owned());
+    assert_eq!(launch.route("launch", &offered).unwrap(), "launch-paused");
+    assert!(launch.route("resume", &offered).is_err());
+    assert!(launch.route("launch", &HostCapabilities::UNKNOWN).is_err());
+    launch.confirm_replace = true;
+    assert!(launch.route("launch", &offered).is_err());
+    launch.confirm_replace = false;
+    launch.pause_and_play = Some("".to_owned());
+    assert!(launch.route("launch", &offered).is_err());
 }

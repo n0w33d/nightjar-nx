@@ -1,8 +1,8 @@
-//! Settings rows for Advanced and Debug sections.
+//! Settings rows for Expert and Debug sections.
 
 use super::*;
 
-/// Safe MCP client configuration JSON copied by the 1-click setup card in Settings → Advanced.
+/// Safe MCP client configuration JSON copied by the 1-click setup card in Settings → Expert.
 /// Never includes `--dev`, tokens, or secrets.
 pub const MCP_CLIENT_CONFIG_JSON: &str =
     r#"{"mcpServers":{"rubylight":{"command":"rubylight-mcp","args":["--target","auto"]}}}"#;
@@ -15,17 +15,19 @@ pub(super) fn draw_advanced_sections(
     ctx: &mut SectionsCtx<'_, '_>,
 ) {
     let layered = ctx.layered;
+    rows.section(ui, en("Expert"));
+    super::video_sections::draw_codec_row(ui, s, rows, ctx);
+    let local_tools = !layered && !rows.tv;
     let links = &mut *ctx.links;
     let pace_pcs = ctx.pace_pcs;
     let test_pc = &mut *ctx.test_pc;
     let game_info_keys = &mut *ctx.game_info_keys;
     let mut open_page = ctx.open_page;
     let gpu_decoder_error = ctx.gpu_decoder_error.as_ref();
-    rows.section(ui, en("Advanced"));
     // Windows PCs with two GPUs, for the whole app, not a PC or a profile.
     #[cfg(windows)]
     if let Some((power_saving_name, high_performance_name)) =
-        (crate::platform_hooks::hooks().gpu_pair)().filter(|_| !layered)
+        (crate::platform_hooks::hooks().gpu_pair)().filter(|_| local_tools)
     {
         setting_row(
             ui,
@@ -45,40 +47,56 @@ pub(super) fn draw_advanced_sections(
                         format!("{} ({})", tr(choice.label()), high_performance_name)
                     }
                 };
-                Combo::from_id_salt("graphics_card")
-                    .selected_text(name(s.graphics_card))
-                    .show_ui(ui, |ui| {
-                        for choice in GraphicsCard::ALL {
-                            ui.selectable_value(&mut s.graphics_card, choice, name(choice));
-                        }
-                    })
-                    .response
+                widgets::choice(
+                    ui,
+                    "graphics_card",
+                    &mut s.graphics_card,
+                    GraphicsCard::ALL,
+                    name,
+                )
             },
         );
     }
     // Linux only (Windows draws with Direct3D 11), and for the whole app, not a PC or a profile.
-    if cfg!(target_os = "linux") && !layered {
+    if cfg!(target_os = "linux") && local_tools {
         setting_row(
             ui,
             s,
             rows,
             &["renderer"],
             "Renderer",
-            "OpenGL cannot play HDR, upscaling, PyroWave, or 4:4:4 streams. Leave on Automatic to switch to Vulkan automatically when needed. Applies on next launch.",
+            "OpenGL cannot play HDR, upscaling, PyroWave, or 4:4:4 streams. Leave on Automatic to switch to Vulkan automatically when needed. Applies once nothing is streaming.",
             |ui, s| {
-                Combo::from_id_salt("renderer")
-                    .selected_text(tr(s.renderer.label()))
-                    .show_ui(ui, |ui| {
-                        for choice in crate::config::Renderer::ALL {
-                            ui.selectable_value(&mut s.renderer, choice, tr(choice.label()));
-                        }
-                    })
-                    .response
+                widgets::choice(
+                    ui,
+                    "renderer",
+                    &mut s.renderer,
+                    crate::config::Renderer::ALL,
+                    |v| tr(v.label()),
+                )
             },
         );
     }
+    super::video_sections::draw_color_rows(ui, s, rows);
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["native_decoding"],
+        "Native decoders",
+        "Automatic picks the decoder that works best here (native VA-API on Linux with the OpenGL renderer after a check, otherwise FFmpeg). On tries native decoders without checking. If the picture stutters or looks wrong, choose Off for the next stream.",
+        |ui, s| {
+            widgets::choice(
+                ui,
+                "native_decoding",
+                &mut s.native_decoding,
+                crate::config::NativeDecoding::ALL,
+                |v| tr(v.label()),
+            )
+        },
+    );
     // Linux only, for the whole app: a console or kiosk box draws straight to the display (`kms`).
-    if cfg!(target_os = "linux") && !layered {
+    if cfg!(target_os = "linux") && local_tools {
         setting_row(
             ui,
             s,
@@ -87,16 +105,33 @@ pub(super) fn draw_advanced_sections(
             "Display output",
             "Choose desktop window or direct display output (KMS) when no desktop session is running. Applies on next launch.",
             |ui, s| {
-                Combo::from_id_salt("display_output")
-                    .selected_text(tr(s.display_output.label()))
-                    .show_ui(ui, |ui| {
-                        for choice in crate::config::DisplayOutput::ALL {
-                            ui.selectable_value(&mut s.display_output, choice, tr(choice.label()));
-                        }
-                    })
-                    .response
+                widgets::choice(
+                    ui,
+                    "display_output",
+                    &mut s.display_output,
+                    crate::config::DisplayOutput::ALL,
+                    |v| tr(v.label()),
+                )
             },
         );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["amd_low_latency_decode"],
+            "AMD low-latency decode",
+            "Shortens AMD video decoding slightly, but uses more GPU power and drains battery faster. Automatic keeps it off on devices with a battery and on for desktops; applies on next launch.",
+            |ui, s| {
+                widgets::choice(
+                    ui,
+                    "amd_low_latency_decode",
+                    &mut s.amd_low_latency_decode,
+                    crate::config::AmdLowLatencyDecode::ALL,
+                    |v| tr(v.label()),
+                )
+            },
+        );
+        // A PC, game or profile can turn VRR on, and its page doesn't have this row.
         rows.unused(s.vrr, || {
             trf("Not used without {}", &[&tr("Variable refresh rate")])
         });
@@ -112,7 +147,26 @@ pub(super) fn draw_advanced_sections(
     }
     // Desktop-only MCP computer-use safety controls, disabled by default and never overridable
     // per PC, game, or profile.
-    if !layered {
+    if local_tools {
+        rows.group(en("AI troubleshooting"));
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["mcp_troubleshooting_enabled"],
+            en("Let an AI assistant find stream problems"),
+            en(
+                "An assistant on this device may ask to read stream measurements, settings, and the log, with the names and addresses Nightjar knows removed. You allow each access for one hour, and settings change only when you apply a suggestion. Off by default.",
+            ),
+            |ui, s| toggle(ui, &mut s.mcp_troubleshooting_enabled),
+        );
+        let drew_assist_toggle = rows
+            .drawn
+            .iter()
+            .any(|(key, _)| *key == "mcp_troubleshooting_enabled");
+        if s.mcp_troubleshooting_enabled && drew_assist_toggle {
+            super::assist_card::draw(ui, ctx.assist, ctx.mcp_bridge_status, commands);
+        }
         rows.group(en("MCP Computer Use"));
         if s.mcp_computer_use_enabled {
             rows.note(
@@ -120,7 +174,7 @@ pub(super) fn draw_advanced_sections(
                 *WARN,
             );
         }
-        setting_row(
+        let drew_mcp_toggle = setting_row(
             ui,
             s,
             rows,
@@ -130,16 +184,13 @@ pub(super) fn draw_advanced_sections(
                 "Allow a local MCP client to capture stream frames and send input to this session. Off by default; turn on only while actively supervising an agent.",
             ),
             |ui, s| toggle(ui, &mut s.mcp_computer_use_enabled),
-        );
+        )
+        .is_some();
         let mcp_on = s.mcp_computer_use_enabled;
-        let drew_mcp_toggle = rows
-            .drawn
-            .iter()
-            .any(|(key, _)| *key == "mcp_computer_use_enabled");
         if mcp_on && drew_mcp_toggle {
             draw_mcp_setup_card(ui, ctx.mcp_bridge_status, &mut ctx.toast, commands);
         }
-        rows.unused(mcp_on, || {
+        rows.applies(mcp_on, || {
             trf("Not used without {}", &[&tr("Enable MCP computer use")])
         });
         setting_row(
@@ -151,12 +202,9 @@ pub(super) fn draw_advanced_sections(
             en(
                 "Ask for explicit approval before an MCP agent can send input to a session. Leave on unless running in a dedicated isolated sandbox.",
             ),
-            |ui, s| {
-                ui.add_enabled_ui(mcp_on, |ui| toggle(ui, &mut s.mcp_require_session_approval))
-                    .inner
-            },
+            |ui, s| toggle(ui, &mut s.mcp_require_session_approval),
         );
-        rows.unused(mcp_on, || {
+        rows.applies(mcp_on, || {
             trf("Not used without {}", &[&tr("Enable MCP computer use")])
         });
         setting_row(
@@ -169,21 +217,18 @@ pub(super) fn draw_advanced_sections(
                 "Pause agent input after you move the mouse or press a key (500 to 60000 ms). Higher values give you more time before control can resume.",
             ),
             |ui, s| {
-                ui.add_enabled_ui(mcp_on, |ui| {
-                    slider(
-                        ui,
-                        &mut s.mcp_human_takeover_cooldown_ms,
-                        500..=60_000,
-                        500.0,
-                        |v| format!("{v} ms"),
-                        |rail| rail,
-                        |field| field.suffix(" ms"),
-                    )
-                })
-                .inner
+                slider(
+                    ui,
+                    &mut s.mcp_human_takeover_cooldown_ms,
+                    500..=60_000,
+                    500.0,
+                    |v| format!("{v} ms"),
+                    |rail| rail,
+                    |field| field.suffix(" ms"),
+                )
             },
         );
-        rows.unused(mcp_on, || {
+        rows.applies(mcp_on, || {
             trf("Not used without {}", &[&tr("Enable MCP computer use")])
         });
         setting_row(
@@ -196,98 +241,100 @@ pub(super) fn draw_advanced_sections(
                 "Cap how many mouse or keyboard actions an MCP agent can send each second (1 to 60). Lower values make runaway scripts easier to interrupt.",
             ),
             |ui, s| {
-                ui.add_enabled_ui(mcp_on, |ui| {
-                    slider(
-                        ui,
-                        &mut s.mcp_max_actions_per_sec,
-                        1..=60,
-                        1.0,
-                        |v| format!("{v}/s"),
-                        |rail| rail,
-                        |field| field.suffix("/s"),
-                    )
-                })
-                .inner
-            },
-        );
-        rows.unused(mcp_on, || {
-            trf("Not used without {}", &[&tr("Enable MCP computer use")])
-        });
-        setting_row(
-            ui,
-            s,
-            rows,
-            &["mcp_spectator_virtual_display"],
-            en("Use spectator virtual display"),
-            en(
-                "Prefer an isolated virtual display when an MCP agent takes control of a session. Leave on to keep your main desktop separate from agent input.",
-            ),
-            |ui, s| {
-                ui.add_enabled_ui(mcp_on, |ui| {
-                    toggle(ui, &mut s.mcp_spectator_virtual_display)
-                })
-                .inner
+                slider(
+                    ui,
+                    &mut s.mcp_max_actions_per_sec,
+                    1..=60,
+                    1.0,
+                    |v| format!("{v}/s"),
+                    |rail| rail,
+                    |field| field.suffix("/s"),
+                )
             },
         );
     }
-    // The player's own keys for SteamGridDB and IGDB, for the whole app: kept apart from the
-    // settings (`crate::game_info`), taken in when a field is left.
-    if !layered {
-        rows.group(en("Artwork and game info"));
-        let mut left = false;
-        let mut key_field = |ui: &mut Ui, value: &mut String| {
+    // Only list a provider the player asked for or already uses. Keep even the last
+    // cleared field until it loses focus, so removing an account is saved too.
+    if local_tools {
+        let art = Id::unique("game info artwork key");
+        let id = Id::unique("game info client id");
+        let secret = Id::unique("game info client secret");
+        let in_use = |key| ui.memory(|m| m.has_focus(key) || m.had_focus_last_frame(key));
+        let keep_art = game_info_keys.art() || in_use(art);
+        let keep_id = !game_info_keys.igdb_client_id.trim().is_empty() || in_use(id);
+        let keep_secret = !game_info_keys.igdb_client_secret.trim().is_empty() || in_use(secret);
+        let show_art = ctx.show_steamgriddb || keep_art;
+        let show_info = ctx.show_igdb || keep_id || keep_secret;
+        if show_art || show_info {
+            rows.group(en("Artwork and game info"));
+        }
+        let mut save = false;
+        let mut key_field = |ui: &mut Ui, field: Id, value: &mut String, secret: bool| {
             let response = ui
                 .scope(|ui| {
                     ui.visuals_mut().widgets.inactive.bg_stroke =
                         Stroke::new(1.0, *OUTLINE_VARIANT);
                     ui.add(
                         egui::TextEdit::singleline(value)
-                            .desired_width(280.0)
+                            .id(field)
+                            .password(secret)
+                            .desired_width(ui.available_width().min(280.0))
                             .char_limit(200)
                             .font(regular(text::BODY))
                             .hint_text(tr("Not set")),
                     )
                 })
                 .inner;
-            left |= response.lost_focus();
+            // Clearing a key is an opt-out even if the row disappears on Back.
+            save |= response.lost_focus() || (response.changed() && value.trim().is_empty());
             response
         };
-        rows.action("steamgriddb_key");
-        setting_row(
-            ui,
-            s,
-            rows,
-            &[],
-            "SteamGridDB API key",
-            "Fetch missing cover art from SteamGridDB (sends game names). Leave empty to use only covers from your PC.",
-            |ui, _| key_field(ui, &mut game_info_keys.steamgriddb),
-        );
-        rows.action("igdb_client_id");
-        setting_row(
-            ui,
-            s,
-            rows,
-            &[],
-            "IGDB client ID",
-            "Fetch genres, themes, and playtimes from IGDB using a Twitch developer app (sends game names).",
-            |ui, _| key_field(ui, &mut game_info_keys.igdb_client_id),
-        );
-        rows.action("igdb_client_secret");
-        // Game facts need both: the secret does nothing until the client ID is set.
-        rows.applies(!game_info_keys.igdb_client_id.trim().is_empty(), || {
-            trf("Not used without {}", &[&tr("IGDB client ID")])
-        });
-        rows.held = !game_info_keys.igdb_client_secret.trim().is_empty();
-        setting_row(
-            ui,
-            s,
-            rows,
-            &[],
-            "IGDB client secret",
-            "Client secret paired with your IGDB client ID above.",
-            |ui, _| key_field(ui, &mut game_info_keys.igdb_client_secret),
-        );
-        if left {
+        if show_art {
+            rows.action("steamgriddb_key");
+            rows.held = keep_art;
+            setting_row(
+                ui,
+                s,
+                rows,
+                &[],
+                "SteamGridDB API key",
+                "Fetch missing cover art from SteamGridDB (sends game names). Leave empty to use only covers from your PC.",
+                |ui, _| {
+                    let field = key_field(ui, art, &mut game_info_keys.steamgriddb, true);
+                    links.push((COVER_KEY_LINK, field.clone()));
+                    field
+                },
+            );
+        }
+        if show_info {
+            rows.action("igdb_client_id");
+            rows.held = keep_id;
+            setting_row(
+                ui,
+                s,
+                rows,
+                &[],
+                "IGDB client ID",
+                "Fetch genres, themes, and playtimes from IGDB using a Twitch developer app (sends game names).",
+                |ui, _| key_field(ui, id, &mut game_info_keys.igdb_client_id, false),
+            );
+            rows.action("igdb_client_secret");
+            // Game facts need both: the secret does nothing until the client ID is set.
+            rows.applies(!game_info_keys.igdb_client_id.trim().is_empty(), || {
+                trf("Not used without {}", &[&tr("IGDB client ID")])
+            });
+            rows.held = keep_secret;
+            setting_row(
+                ui,
+                s,
+                rows,
+                &[],
+                "IGDB client secret",
+                "Client secret paired with your IGDB client ID above.",
+                |ui, _| key_field(ui, secret, &mut game_info_keys.igdb_client_secret, true),
+            );
+        }
+        if save {
             let trimmed = nightjar_policy::game_info::job::Keys {
                 steamgriddb: game_info_keys.steamgriddb.trim().to_owned(),
                 igdb_client_id: game_info_keys.igdb_client_id.trim().to_owned(),
@@ -342,6 +389,9 @@ pub(super) fn draw_advanced_sections(
             "Choose GPU or CPU PyroWave decoding. GPU gives lower latency; switch to CPU if GPU decoding is unavailable.",
         )
     };
+    rows.applies(s.codec.is_pyrowave(), || {
+        trf("Not used without {}", &[&tr("PyroWave")])
+    });
     setting_row(
         ui,
         s,
@@ -350,17 +400,16 @@ pub(super) fn draw_advanced_sections(
         "PyroWave decoder",
         decoder_help,
         |ui, s| {
-            Combo::from_id_salt("pyrowave-decoder")
-                .selected_text(tr(s.pyrowave_decoder.label()))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        crate::config::PyroWaveDecoder::Cpu,
-                        crate::config::PyroWaveDecoder::Gpu,
-                    ] {
-                        ui.selectable_value(&mut s.pyrowave_decoder, mode, tr(mode.label()));
-                    }
-                })
-                .response
+            widgets::choice(
+                ui,
+                "pyrowave-decoder",
+                &mut s.pyrowave_decoder,
+                [
+                    crate::config::PyroWaveDecoder::Cpu,
+                    crate::config::PyroWaveDecoder::Gpu,
+                ],
+                |v| tr(v.label()),
+            )
         },
     );
     rows.group(en("Decoder"));
@@ -373,23 +422,18 @@ pub(super) fn draw_advanced_sections(
         "Video decoding",
         "Automatic uses hardware GPU decoding with automatic fallback. Software forces CPU decoding.",
         |ui, s| {
-            Combo::from_id_salt("decoder")
-                .selected_text(decoder_name(s.decoder))
-                .show_ui(ui, |ui| {
-                    for decoder in [DecoderPreference::Auto, DecoderPreference::Software] {
-                        ui.selectable_value(&mut s.decoder, decoder, decoder_name(decoder));
-                    }
-                })
-                .response
+            widgets::choice(
+                ui,
+                "decoder",
+                &mut s.decoder,
+                [DecoderPreference::Auto, DecoderPreference::Software],
+                decoder_name,
+            )
         },
     );
     rows.always();
     rows.group("");
-    // Automatic draws the PC's cursor here as well, and without it (or on TV) stays Captured.
-    let mouse_mode = super::tv::effective_tv_mouse_mode(rows.tv, s.mouse_mode);
-    if mouse_mode == MouseMode::Capture {
-        unused_with(rows, mouse_name(mouse_mode));
-    }
+    // In every mouse mode: Captured draws it over the picture where the PC sends its position.
     setting_row(
         ui,
         s,
@@ -486,7 +530,7 @@ pub(super) fn draw_advanced_sections(
             rows,
             &[],
             "Export latency CSV",
-            "Export the latest latency benchmark results as a CSV file.",
+            "Save the last stream’s timings as a CSV file.",
             |ui, _| {
                 let button = quiet_button(ui, "Export");
                 if button.clicked() {
@@ -500,7 +544,7 @@ pub(super) fn draw_advanced_sections(
 }
 
 /// Renders the MCP Setup Card directly under "Enable MCP computer use" when enabled:
-/// real runtime bridge status badge (Ready, Failed with actual error + Retry, or Stopped),
+/// the bridge's real state (Ready, Failed with the actual error + Retry, or Stopped),
 /// safe read-only JSON snippet, and 1-click Copy MCP config button.
 fn draw_mcp_setup_card(
     ui: &mut Ui,
@@ -508,13 +552,6 @@ fn draw_mcp_setup_card(
     toast: &mut Option<String>,
     commands: &mut Vec<Command>,
 ) {
-    let hc = high_contrast();
-    let fill = if hc { Color32::BLACK } else { *SURFACE_LOW };
-    let stroke = if hc {
-        Stroke::new(1.5, *ON_SURFACE)
-    } else {
-        Stroke::new(1.0, *OUTLINE_VARIANT)
-    };
     let (badge_color, badge_label, show_retry, error_detail) = match status {
         McpBridgeStatus::Ready => (*OK, tr(en("MCP bridge ready")), false, None),
         McpBridgeStatus::Failed(err) => (
@@ -525,73 +562,41 @@ fn draw_mcp_setup_card(
         ),
         McpBridgeStatus::Stopped => (*WARN, tr(en("MCP bridge not running")), true, None),
     };
-    ui.add_space(space::XS);
-    Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(radius::CONTROL))
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_width((ui.available_width()).max(180.0));
-            ui.horizontal_wrapped(|ui| {
-                // Status badge pill reflecting actual bridge startup state.
-                let badge_fill = if hc {
-                    Color32::BLACK
-                } else {
-                    badge_color.gamma_multiply(0.16)
-                };
-                let badge_stroke = Stroke::new(1.0, badge_color);
-                Frame::new()
-                    .fill(badge_fill)
-                    .stroke(badge_stroke)
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 3.5, badge_color);
-                            ui.label(
-                                RichText::new(badge_label)
-                                    .font(semibold(text::CAPTION))
-                                    .color(if hc { *ON_SURFACE } else { badge_color }),
-                            );
-                        });
-                    });
-                ui.add_space(space::S);
+    group_row(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // The bridge's own state, as it started or did not.
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, badge_color);
                 ui.label(
-                    RichText::new(tr(en("Paste into your MCP client’s server settings.")))
-                        .font(regular(text::CAPTION))
-                        .color(*ON_SURFACE_VARIANT),
+                    RichText::new(badge_label)
+                        .font(semibold(text::BODY))
+                        .color(ON_SURFACE),
                 );
             });
             if let Some(err) = error_detail {
-                ui.add_space(space::XS);
                 ui.label(
                     RichText::new(err)
-                        .font(regular(text::CAPTION))
-                        .color(if hc { *ON_SURFACE } else { *ERROR }),
+                        .font(regular(text::LABEL))
+                        .color(ON_SURFACE),
                 );
             }
+            ui.label(
+                RichText::new(tr(en("Paste into your MCP client’s server settings.")))
+                    .font(regular(text::LABEL))
+                    .color(ON_SURFACE_VARIANT),
+            );
             ui.add_space(space::S);
-            Frame::new()
-                .fill(if hc { Color32::BLACK } else { *SURFACE })
-                .stroke(Stroke::new(1.0, *OUTLINE_VARIANT))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(MCP_CLIENT_CONFIG_JSON)
-                                .monospace()
-                                .size(text::CAPTION)
-                                .color(*ON_SURFACE),
-                        )
-                        .wrap(),
-                    );
-                });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(MCP_CLIENT_CONFIG_JSON)
+                        .monospace()
+                        .size(text::LABEL)
+                        .color(ON_SURFACE_VARIANT),
+                )
+                .wrap(),
+            );
             ui.add_space(space::S);
             ui.horizontal(|ui| {
                 let copy = quiet_button(ui, en("Copy MCP config"));
@@ -612,7 +617,7 @@ fn draw_mcp_setup_card(
                 }
             });
         });
-    ui.add_space(space::XS);
+    });
 }
 
 #[cfg(test)]

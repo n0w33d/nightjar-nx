@@ -1,18 +1,10 @@
 use std::fs::File;
 
 use super::*;
+use crate::tests::Folder;
 
-pub(super) fn folder(name: &str) -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nj-self-update-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Windows reuses process ids: an earlier run's folder of the same name may still be there.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+pub(super) fn folder(name: &str) -> Folder {
+    Folder::new(&format!("self-update-{name}"))
 }
 
 #[test]
@@ -60,6 +52,30 @@ fn a_portable_copy_has_no_asset_and_nothing_to_run() {
         CopyKind::Portable.checks() && !CopyKind::Managed.checks(),
         "portable keeps its link; a package manager's copy stays out of it"
     );
+}
+
+/// Sideloaded copies get no update by themselves: they look for one and link to its page.
+#[test]
+fn an_iphone_ipad_or_apple_tv_says_when_there_is_a_new_version() {
+    let exe = Path::new("/var/containers/Bundle/Application/x/Nightjar.app/Nightjar");
+    for os in ["ios", "tvos"] {
+        let copy = detect_for_os(os, exe, None, None, None);
+        assert!(copy.checks(), "{os}");
+        assert_eq!(copy, CopyKind::Sideloaded(os));
+        // The name release-apple.yml gives the package.
+        assert_eq!(
+            copy.asset_name("8.0.3"),
+            Some(format!("nightjar-{os}-8.0.3-arm64.ipa"))
+        );
+        assert!(
+            Steps::for_copy(
+                &copy,
+                Arc::new(crate::update_net::Native::new("test".into()))
+            )
+            .is_none(),
+            "{os}: nothing is replaced in place"
+        );
+    }
 }
 
 #[test]
@@ -111,7 +127,7 @@ fn an_appimage_is_its_runtimes_word_and_where_this_program_runs() {
     assert_eq!(
         appimage_copy(None, None, &exe),
         CopyKind::Managed,
-        "a deb, an rpm or a Flatpak"
+        "an archive, a build or a package (package.rs)"
     );
     assert_eq!(
         appimage_copy(Some(&image), None, &exe),
@@ -315,6 +331,10 @@ fn the_setup_keeps_what_the_update_relies_on() {
         "old libraries go only after success"
     );
     assert!(iss.contains("if CurStep = ssInstall then begin\n    WasUpgrade := IsUpgradeOfThisFolder();\n    if WasUpgrade then\n      BackUpDlls();"), "the libraries [Files] replaces are kept first");
+    assert!(
+        iss.contains(r#"Subkey: "Software\Nightjar"; ValueType: string; ValueName: "InstalledBy"; ValueData: "{param:INSTALLEDBY}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: HasInstalledBy"#),
+        "a package manager's name is kept by later updates and goes with the uninstall"
+    );
     let closing = iss.split("procedure DeinitializeSetup").nth(1).unwrap();
     assert!(
         closing.find("RestoreDlls()").unwrap() < closing.find("nightjar.exe").unwrap(),
@@ -392,14 +412,14 @@ fn shell(script: &str) -> (PathBuf, Vec<String>) {
     (program.into(), vec![flag.to_owned(), script.to_owned()])
 }
 
-/// A program that keeps running for about a second, then leaves the file `marker` behind as it
+/// A program that keeps running for about three seconds, then leaves the file `marker` behind as it
 /// ends. The name has no path and no spaces: it lands in the test process's own working
 /// directory, which keeps the shell line free of any quoting.
 fn slow_shell(marker: &str) -> (PathBuf, Vec<String>) {
     let script = if cfg!(windows) {
-        format!("ping -n 2 127.0.0.1 >nul & echo done>{marker}")
+        format!("ping -n 4 127.0.0.1 >nul & echo done>{marker}")
     } else {
-        format!("sleep 1; touch {marker}")
+        format!("sleep 3; touch {marker}")
     };
     shell(&script)
 }
@@ -444,12 +464,12 @@ fn a_program_that_keeps_running_is_left_running() {
     let marker = Path::new("nj-self-update-left-running.finished");
     let _ = std::fs::remove_file(marker);
     let (program, arguments) = slow_shell("nj-self-update-left-running.finished");
-    let started = Instant::now();
     assert_eq!(
         start_watched(&program, &arguments, Duration::from_millis(200), || false),
         Ok(())
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // Not by the clock: on a busy PC the start alone can take longer than the watch.
+    assert!(!marker.exists(), "left while it still runs");
     wait_for_marker(marker);
     let _ = std::fs::remove_file(marker);
 }
@@ -468,15 +488,11 @@ fn a_setup_is_watched_until_it_holds_its_mutex() {
     let marker = Path::new("nj-self-update-setup-settled.finished");
     let _ = std::fs::remove_file(marker);
     let (program, arguments) = slow_shell("nj-self-update-setup-settled.finished");
-    let started = Instant::now();
     assert_eq!(
         start_watched(&program, &arguments, SETUP_STARTING, || true),
         Ok(())
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "it holds the mutex: it runs"
-    );
+    assert!(!marker.exists(), "it holds the mutex: it is left running");
     wait_for_marker(marker);
     let _ = std::fs::remove_file(marker);
 }
@@ -708,7 +724,7 @@ fn beside_an_appimage_the_users_setup_stays() {
 }
 
 /// One young set of files proves nothing goes early; then all of it is two hours old.
-fn old_files(name: &str) -> PathBuf {
+fn old_files(name: &str) -> Folder {
     let dir = folder(name);
     for name in [
         ".nightjar-update-1-2.part",
@@ -748,7 +764,8 @@ pub(super) fn left_in(dir: &Path) -> Vec<String> {
 
 #[test]
 fn an_attempt_is_read_once_and_only_from_github() {
-    let path = folder("attempt").join("update-pending.json");
+    let dir = folder("attempt");
+    let path = dir.join("update-pending.json");
     assert_eq!(take_attempt(&path), None);
     let attempt = Attempt {
         version: "4.8.0".into(),
@@ -789,5 +806,4 @@ fn run_setup_rejects_unsafe_asset_names_and_removes_part() {
             "part must be removed on unsafe name {bad:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

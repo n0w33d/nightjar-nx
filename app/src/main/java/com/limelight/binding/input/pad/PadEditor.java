@@ -16,6 +16,7 @@ import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.ContextCompat;
 
 import com.limelight.R;
+import com.limelight.ui.AppTheme;
 import com.limelight.ui.ActionSheet;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.StreamGlass;
@@ -59,6 +60,8 @@ final class PadEditor extends FrameLayout {
     private boolean perGame;
     private boolean autoHideDesktop;
     private final String initialGamePresetId;
+    private final boolean initialPerGame, initialForController, initialAutoHideDesktop;
+    private String droppedPresetId, droppedPresetSnapshot;
     private final String initialDraftSnapshot;
     private String pendingGamePresetId;
     private String boundPresetSnapshot;
@@ -122,14 +125,19 @@ final class PadEditor extends FrameLayout {
         // The stream's dark surfaces whatever theme the activity has, like the stream menu.
         super(new androidx.appcompat.view.ContextThemeWrapper(context, R.style.StreamTheme));
         context = getContext();
+        AppTheme.applyFace(context);
         this.controller = controller;
         this.painter = painter;
         this.draft = draft;
         this.perGame = perGame && gameAvailable;
         this.gameAvailable = gameAvailable;
         this.autoHideDesktop = controller.isAutoHideDesktop();
+        this.initialAutoHideDesktop = this.autoHideDesktop;
+        this.initialPerGame = this.perGame;
+        this.initialForController = forController && controllerName != null;
         this.initialDraftSnapshot = draft.serialize();
-        this.initialGamePresetId = gameAvailable && !forController ? controller.boundPresetForThisGame() : null;
+        // Only the binding of the layout that shows: one a quick-switched preset lies over is not this editor's to drop.
+        this.initialGamePresetId = this.perGame && !forController ? controller.boundPresetForThisGame() : null;
         this.pendingGamePresetId = this.initialGamePresetId;
         this.boundPresetSnapshot = this.initialGamePresetId != null ? this.initialDraftSnapshot : null;
         this.controllerName = controllerName;
@@ -141,6 +149,7 @@ final class PadEditor extends FrameLayout {
         panel.offerController(controllerName, this.forController);
         setClickable(true);
         panel.update();
+        skin().pictures.prepare(store(), draft, surface::invalidate);
         panel.animateEntrance();
     }
 
@@ -180,10 +189,8 @@ final class PadEditor extends FrameLayout {
 
     void setPerGame(boolean checked) {
         perGame = checked;
-        if (!checked) {
-            pendingGamePresetId = null;
-            boundPresetSnapshot = null;
-        }
+        if (!checked) dropBinding();
+        else restoreBinding();
     }
 
     boolean gameAvailable() {
@@ -314,10 +321,26 @@ final class PadEditor extends FrameLayout {
 
     void setForController(boolean checked) {
         forController = checked;
-        if (checked) {
-            pendingGamePresetId = null;
-            boundPresetSnapshot = null;
+        if (checked) dropBinding();
+        else restoreBinding();
+    }
+
+    private void dropBinding() {
+        if (pendingGamePresetId != null) {
+            droppedPresetId = pendingGamePresetId;
+            droppedPresetSnapshot = boundPresetSnapshot;
         }
+        pendingGamePresetId = null;
+        boundPresetSnapshot = null;
+    }
+
+    /** With both switches back where they were, so is the preset binding one of them took off. */
+    private void restoreBinding() {
+        if (pendingGamePresetId != null || droppedPresetId == null || perGame != initialPerGame
+                || forController() != initialForController) return;
+        pendingGamePresetId = droppedPresetId;
+        boundPresetSnapshot = droppedPresetSnapshot;
+        droppedPresetId = null;
     }
 
     PadLayout.Control selected() {
@@ -339,6 +362,14 @@ final class PadEditor extends FrameLayout {
 
     void savePanelPosition(int left, int top) {
         controller.savePanelPosition(left, top);
+    }
+
+    int[] barPosition() {
+        return controller.barPosition();
+    }
+
+    void saveBarPosition(int left, int top) {
+        controller.saveBarPosition(left, top);
     }
 
     void finishEditing(boolean save) {
@@ -452,7 +483,14 @@ final class PadEditor extends FrameLayout {
     /** Whether closing with Cancel would discard either layout edits or a staged game-preset binding change. */
     boolean hasUnsavedChanges() {
         // Undo forgets the oldest steps: with none left the layout can still differ from the saved one.
-        return canUndo() || !initialDraftSnapshot.equals(draft.serialize()) || !java.util.Objects.equals(initialGamePresetId, pendingGamePresetId());
+        return canUndo() || hasLayoutChanges() || autoHideDesktop != initialAutoHideDesktop;
+    }
+
+    /** Whether Done has anything to say about which layout is kept where. */
+    boolean hasLayoutChanges() {
+        return !initialDraftSnapshot.equals(draft.serialize()) || perGame() != initialPerGame
+                || forController() != initialForController
+                || !java.util.Objects.equals(initialGamePresetId, pendingGamePresetId());
     }
 
     private void applySnapshot(PadLayout snapshot) {
@@ -928,6 +966,69 @@ final class PadEditor extends FrameLayout {
                 .create());
     }
 
+    // Pending pictures live with the undo history. Discarding an edit must leave no picture in backups.
+    private final java.util.Map<String, String> pictures = new java.util.HashMap<>();
+
+    void applyKeyEdit(PadCustomButton target, PadCustomButton updated) {
+        if (target != selectedButton()) return;
+        recordCheckpoint();
+        // A pending picture may have arrived after the picker copied the button.
+        target.copyBindingAndLabelFrom(updated);
+        draft.resolveGroups();
+        notifyEdited();
+    }
+
+    void choosePicture() {
+        Activity activity = findActivity(getContext());
+        PadCustomButton selected = selectedButton();
+        if (activity == null || selected == null || !PadPicturePicker.allowed(activity)) return;
+        showSubDialog(new NavigationDialogBuilder(getContext())
+                .setTitle(R.string.pad_picture_choose)
+                .setMessage(R.string.pad_picture_warning)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) ->
+                        PadPicturePicker.open(activity, pictureResult(selected))).create());
+    }
+
+    java.util.function.Consumer<String> pictureResult(PadCustomButton target) {
+        int revision = ++target.pictureRevision;
+        return encoded -> {
+            if (revision == target.pictureRevision) acceptPicture(target, encoded);
+        };
+    }
+
+    void acceptPicture(PadCustomButton target, String encoded) {
+        if (target.bindingKind == PadCustomButton.BindingKind.SLIDER) return;
+        if (!isAttachedToWindow() || target != draft.customButton(target.id)) return;
+        if (encoded == null) {
+            android.widget.Toast.makeText(getContext(), R.string.pad_picture_failed, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        String id = PadPictures.id(encoded);
+        pictures.put(id, encoded);
+        if (!PadPictures.fits(store().getAll(), pictures)) {
+            pictures.remove(id);
+            android.widget.Toast.makeText(getContext(), R.string.pad_picture_full, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        recordCheckpoint();
+        target.setPicture(id);
+        skin().pictures.icons.put(id, PadPictures.decode(id, encoded));
+        changed();
+    }
+
+    PadLayout draftForSave() {
+        if (!pictures.isEmpty()) {
+            android.content.SharedPreferences.Editor edit = store().edit();
+            for (PadCustomButton button : draft.customButtons()) {
+                String encoded = pictures.get(button.picture);
+                if (encoded != null) edit.putString(PadPictures.PREFIX + button.picture, encoded);
+            }
+            edit.apply();
+        }
+        return draft;
+    }
+
     private static Activity findActivity(Context context) {
         while (context instanceof ContextWrapper) {
             if (context instanceof Activity) return (Activity) context;
@@ -983,6 +1084,7 @@ final class PadEditor extends FrameLayout {
     }
 
     void changed() {
+        skin().pictures.prepare(store(), draft, surface::invalidate);
         panel.update();
         surface.invalidate();
     }

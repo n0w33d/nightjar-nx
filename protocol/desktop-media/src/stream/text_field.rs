@@ -1,5 +1,7 @@
 //! The host's text field notices (0x553B) and the keyboard layout report (0x553E).
 //!
+//! A field reached with a mouse or a real keyboard opens no keyboard by itself.
+//!
 //! A raise starts SDL text input with the field's type where SDL can show an on-screen
 //! keyboard (a Steam Deck, a tablet), so it opens over the stream; a lower, or opening the
 //! menu, stops it. A physical keyboard is untouched: without on-screen keyboard support no text
@@ -88,6 +90,10 @@ pub struct TextField {
     key_typed: bool,
     /// [`Self::put_away`] closed the keyboard: the field the host still has does not bring it back.
     away: bool,
+    /// A mouse or a real keyboard was used last, not a finger, a pen, a controller or a remote.
+    at_desk: bool,
+    /// The field no keyboard opened for by itself: its element id, 0 when unknown.
+    refused: Option<u32>,
     /// iPhone Duo: when the host lowered the field the keyboard is still up for.
     lowered: Option<(Props, Instant)>,
     #[cfg(any(target_os = "ios", test))]
@@ -144,12 +150,32 @@ fn secure(props: Props) -> bool {
 const REFOCUS: Duration = Duration::from_millis(1200);
 
 impl TextField {
+    /// The Siri Remote is a mouse for the whole enabled session, including while
+    /// an overlay pauses capture. A manual keyboard can still follow field changes.
     #[cfg(any(not(target_os = "ios"), test))]
-    pub fn notice(&mut self, notice: &TextInputNotice) {
+    pub fn notice_from_host(
+        &mut self,
+        notice: &TextInputNotice,
+        playing: bool,
+        remote_pointer: bool,
+    ) {
+        if remote_pointer && self.focused.is_none() && notice.kind != NoticeKind::Lower {
+            self.refused = Some(notice.element);
+            return;
+        }
+        self.notice(notice, playing);
+    }
+
+    /// `playing`: a controller is in use for the game, see [`Self::keeps_closed`].
+    #[cfg(any(not(target_os = "ios"), test))]
+    pub fn notice(&mut self, notice: &TextInputNotice, playing: bool) {
         if self.away && notice.kind == NoticeKind::Update {
             return;
         }
         self.away = false;
+        if self.keeps_closed(notice, playing) {
+            return;
+        }
         match notice.kind {
             NoticeKind::Lower => {
                 eprintln!("nightjar: text field: lower");
@@ -166,6 +192,42 @@ impl TextField {
                 self.lowered = None;
             }
         }
+    }
+
+    /// What the player used last: `by_hand` for a finger, a pen, a controller or a remote, not for a
+    /// mouse or a real keyboard. A key while the system's keyboard is up may be that keyboard's own,
+    /// so it says nothing.
+    pub fn used(&mut self, by_hand: bool, key: bool) {
+        if !(key && self.started.is_some()) {
+            self.at_desk = !by_hand;
+        }
+    }
+
+    /// Whether `notice` may open no keyboard: the field was reached with a mouse or a keyboard, or
+    /// it would take the controller from somebody `playing`. None opens for it later either, however
+    /// that field changes; another field may open it then. A keyboard already up stays.
+    fn keeps_closed(&mut self, notice: &TextInputNotice, playing: bool) -> bool {
+        let same = notice.kind == NoticeKind::Update
+            && self
+                .refused
+                .is_some_and(|element| element == 0 || element == notice.element);
+        let new = playing || self.at_desk || same;
+        if notice.kind == NoticeKind::Lower || self.focused.is_some() || !new {
+            self.refused = None;
+            return false;
+        }
+        if !same {
+            eprintln!(
+                "nightjar: text field: no keyboard by itself{}",
+                if playing {
+                    " over a game played with a controller"
+                } else {
+                    " at a mouse and keyboard"
+                }
+            );
+            self.refused = Some(notice.element);
+        }
+        true
     }
 
     /// What SDL text input should be: the focused field's, unless the menu (egui owns text
@@ -658,27 +720,140 @@ mod tests {
     }
 
     #[test]
+    fn remote_pointer_blocks_auto_open_but_allows_manual_typing() {
+        let mut field = TextField::default();
+        let raise = notice(NoticeKind::Raise, InputType::Search);
+        let update = notice(NoticeKind::Update, InputType::Search);
+        field.notice_from_host(&raise, false, true);
+        field.notice_from_host(&update, false, true);
+        assert!(field.wanted(false, true).is_none());
+        field.notice_from_host(&update, false, false);
+        assert!(
+            !field.is_focused(),
+            "no delayed opening after switching off"
+        );
+        field.notice_from_host(&raise, false, false);
+        assert!(field.is_focused());
+        field.put_away();
+        field.notice_from_host(&raise, false, true);
+        assert!(!field.is_focused());
+        field.focus_manual();
+        field.notice_from_host(&update, false, true);
+        assert!(field.wanted(false, true).is_some());
+        field.notice_from_host(&notice(NoticeKind::Lower, InputType::Search), false, true);
+        assert!(!field.is_focused());
+    }
+
+    #[test]
     fn a_keyboard_put_away_stays_away_until_the_host_raises_a_field() {
         let mut field = TextField::default();
-        field.notice(&notice(NoticeKind::Raise, InputType::Search));
+        field.notice(&notice(NoticeKind::Raise, InputType::Search), false);
         assert!(field.wanted(false, true).is_some());
         field.put_away();
         assert!(field.wanted(false, true).is_none());
-        field.notice(&notice(NoticeKind::Update, InputType::Search));
+        field.notice(&notice(NoticeKind::Update, InputType::Search), false);
         assert!(
             field.wanted(false, true).is_none(),
             "the same field does not bring it back"
         );
-        field.notice(&notice(NoticeKind::Raise, InputType::Search));
+        field.notice(&notice(NoticeKind::Raise, InputType::Search), false);
         assert!(
             field.wanted(false, true).is_some(),
             "another tap into a field does"
         );
-        field.notice(&notice(NoticeKind::Update, InputType::Number));
+        field.notice(&notice(NoticeKind::Update, InputType::Number), false);
         assert_eq!(
             field.focused.map(|p| p.kind.0),
             Some(SDL_TEXTINPUT_TYPE_NUMBER.0)
         );
+    }
+
+    #[test]
+    fn no_keyboard_opens_over_a_game_and_none_comes_late() {
+        let in_element = |kind, element| TextInputNotice {
+            element,
+            ..notice(kind, InputType::Text)
+        };
+        // An older PC names no field: 0.
+        for element in [0, 7] {
+            let mut field = TextField::default();
+            field.notice(&in_element(NoticeKind::Raise, element), true);
+            assert!(!field.is_focused() && field.wanted(false, true).is_none());
+            // The player has stopped, and the field moves or changes.
+            for _ in 0..2 {
+                field.notice(&in_element(NoticeKind::Update, element), false);
+                assert!(!field.is_focused(), "late, for a field from back then");
+            }
+            field.notice(&in_element(NoticeKind::Lower, 0), false);
+            assert!(!field.is_focused());
+            field.notice(&in_element(NoticeKind::Raise, element), false);
+            assert!(field.is_focused(), "the focus came to it anew");
+        }
+        let mut field = TextField::default();
+        field.notice(&in_element(NoticeKind::Raise, 7), true);
+        field.notice(&in_element(NoticeKind::Update, 8), false);
+        assert!(field.is_focused(), "another field, with nobody playing");
+        // One that is up follows its field, whatever the controller does.
+        field.notice(&notice(NoticeKind::Update, InputType::Number), true);
+        assert_eq!(
+            field.focused.map(|p| p.kind.0),
+            Some(SDL_TEXTINPUT_TYPE_NUMBER.0)
+        );
+    }
+
+    #[test]
+    fn a_keyboard_opens_by_itself_only_for_a_field_reached_by_hand() {
+        let raise = |element| TextInputNotice {
+            element,
+            ..notice(NoticeKind::Raise, InputType::Text)
+        };
+        // (by hand, key): a mouse click and typing, then a finger and a controller.
+        for (by_hand, key, opens) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let mut field = TextField::default();
+            field.used(by_hand, key);
+            field.notice(&raise(7), false);
+            assert_eq!(
+                field.wanted(false, true).is_some(),
+                opens,
+                "{by_hand} {key}"
+            );
+            // Another device in hand brings nothing up for a field from back then.
+            field.used(true, false);
+            field.notice(
+                &TextInputNotice {
+                    kind: NoticeKind::Update,
+                    ..raise(7)
+                },
+                false,
+            );
+            assert_eq!(field.is_focused(), opens);
+            field.notice(&raise(8), false);
+            assert!(field.is_focused(), "a field reached anew by hand");
+            // One that is up follows its field, whatever is used.
+            field.used(false, false);
+            field.notice(&raise(9), false);
+            assert!(field.is_focused());
+        }
+    }
+
+    #[test]
+    fn the_keys_of_the_keyboard_that_is_up_are_not_somebody_typing() {
+        let mut field = TextField::default();
+        field.notice(&notice(NoticeKind::Raise, InputType::Text), false);
+        field.started = field.focused;
+        field.used(false, true);
+        field.notice(&notice(NoticeKind::Lower, InputType::Text), false);
+        field.notice(&notice(NoticeKind::Raise, InputType::Text), false);
+        assert!(field.is_focused(), "Enter on it led to the next field");
+        field.started = None;
+        field.used(false, true);
+        field.notice(&notice(NoticeKind::Lower, InputType::Text), false);
+        field.notice(&notice(NoticeKind::Raise, InputType::Text), false);
+        assert!(!field.is_focused(), "a real keyboard's Enter");
     }
 
     #[test]
@@ -794,7 +969,7 @@ mod tests {
     fn text_input_follows_the_field_but_not_over_the_menu() {
         let mut field = TextField::default();
         assert_eq!(field.wanted(false, true), None);
-        field.notice(&notice(NoticeKind::Raise, InputType::Number));
+        field.notice(&notice(NoticeKind::Raise, InputType::Number), false);
         assert_eq!(
             field.wanted(false, true).map(|p| p.kind.0),
             Some(SDL_TEXTINPUT_TYPE_NUMBER.0)
@@ -809,12 +984,12 @@ mod tests {
             None,
             "no on-screen keyboard: a physical one types"
         );
-        field.notice(&notice(NoticeKind::Update, InputType::Password));
+        field.notice(&notice(NoticeKind::Update, InputType::Password), false);
         assert_eq!(
             field.wanted(false, true).map(|p| p.kind.0),
             Some(SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN.0)
         );
-        field.notice(&notice(NoticeKind::Lower, InputType::Text));
+        field.notice(&notice(NoticeKind::Lower, InputType::Text), false);
         assert_eq!(field.wanted(false, true), None);
     }
 

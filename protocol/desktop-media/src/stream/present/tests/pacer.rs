@@ -4,6 +4,39 @@ use super::super::*;
 use super::decoded;
 
 #[test]
+fn bursts_release_discarded_surfaces_in_order_after_unlocking_the_decoder_queue() {
+    for (mode, pacing, kms, due) in [
+        (PacingMode::Immediate, FramePacing::Latency, false, 5),
+        (PacingMode::Vsync, FramePacing::Smoothness, false, 3),
+        (PacingMode::Vsync, FramePacing::Latency, true, 2),
+        (PacingMode::Vsync, FramePacing::Latency, true, 3),
+    ] {
+        let mut pacer = Pacer::new(mode, 16_667).with_frame_pacing(pacing, 60);
+        let backlog = pacer.pending.clone();
+        for ready in 1..=due {
+            pacer.accept(decoded(ready));
+        }
+        pacer.accept(decoded(80_000));
+        let mut released = Vec::new();
+        let (shown, dropped) = pacer.take_due_releasing(50_000, kms, |old| {
+            assert!(
+                backlog.try_lock().is_ok(),
+                "surface released under the queue lock"
+            );
+            released.push(old.decoded.ready_us);
+            drop(old);
+        });
+        assert_eq!(released, (1..due).collect::<Vec<_>>());
+        assert_eq!(dropped, released.len() as u32);
+        assert_eq!(shown.unwrap().decoded.ready_us, due);
+        assert_eq!(pacer.next_due(), Some(80_000));
+        let (next, dropped) = pacer.take_due_releasing(80_000, kms, |_| panic!("retained surface"));
+        assert_eq!(next.unwrap().decoded.ready_us, 80_000);
+        assert_eq!(dropped, 0);
+    }
+}
+
+#[test]
 fn immediate_pacing_takes_the_newest_ready_picture_without_holding_it() {
     let mut pacer = Pacer::new(PacingMode::Immediate, 16_667);
     assert!(pacer.next_due().is_none());
@@ -23,6 +56,39 @@ fn immediate_pacing_takes_the_newest_ready_picture_without_holding_it() {
     assert!(pacer.next_due().is_none());
 }
 
+// On a shaped line Fastest without the steady delay lost 2.0% of the pictures on a VRR monitor, with
+// it 0.6%: of two that came close together the first never got a scan.
+#[test]
+fn variable_refresh_rate_keeps_the_steady_delay_with_both_choices() {
+    for vrr_tear_free in [true, false] {
+        let settings = crate::config::Settings {
+            vrr: true,
+            vrr_tear_free,
+            ..Default::default()
+        };
+        let (mode, vrr) = pacing(&settings, true);
+        assert!(vrr);
+        let mut pacer = Pacer::new(mode, 8_333);
+        let mut held = 0;
+        for frame in 0..240_u64 {
+            // One in ten pictures comes 7 ms late, so the steady delay learns to wait for it.
+            let late = if frame % 10 == 9 { 7_000 } else { 0 };
+            let mut picture = decoded(1_000_000 + frame * 16_667 + late);
+            picture.rtp = (frame * 1_500) as u32;
+            pacer.accept(picture);
+            let due = crate::stream::pipeline::lock(&pacer.pending)
+                .pop_back()
+                .unwrap();
+            assert_eq!(
+                due.present_us as i64 - due.decoded.ready_us as i64,
+                due.hold_us
+            );
+            held = held.max(due.hold_us);
+        }
+        assert!(held >= 5_000, "tear-free {vrr_tear_free}: held {held} us");
+    }
+}
+
 // Real VRR's delay follows the link and stays within a ceiling above the typical frame: on Wi-Fi
 // the unbounded percentile rule held every frame for the lateness tail (ADAPTIVE_SPREAD_US).
 #[test]
@@ -38,6 +104,66 @@ fn host_times_bound_the_wait_for_late_frames() {
         ClockSettings::default().max_hold_us,
         "the backlog bound is unchanged"
     );
+}
+
+#[test]
+fn presents_that_take_turns_are_not_kept_apart_here_as_well() {
+    let hold = |turns, interval_us: u64| {
+        let mut pacer = Pacer::new(PacingMode::HostTimes, 8_333);
+        pacer.set_turns(turns);
+        // A display change keeps to it.
+        pacer.set_min_interval_us(8_333);
+        let mut held = 0;
+        for n in 0..2_000u64 {
+            let host_us = n * interval_us;
+            let ready_us = 1_000_000 + host_us;
+            let mut picture = decoded(ready_us);
+            picture.rtp = (host_us * 9 / 100) as u32;
+            pacer.accept(picture);
+            held = pacer.next_due().unwrap() - ready_us;
+            assert!(pacer.take_due(ready_us + 50_000).0.is_some());
+        }
+        held
+    };
+    // Outside the clock's half-percent recovery range, spacing adds a whole refresh.
+    let spaced = hold(false, 8_200);
+    assert!(spaced > 7_000, "{spaced}");
+    // Inside that range the clock gives back all but its one-eighth-refresh reserve.
+    let recovered = hold(false, 8_300);
+    assert!((1_000..1_500).contains(&recovered), "{recovered}");
+    for interval in [8_200, 8_300] {
+        let turns = hold(true, interval);
+        assert!(turns < 1_000, "{interval}: {turns}");
+    }
+}
+
+#[test]
+fn pictures_take_turns_where_they_queue() {
+    use FramePacing::{Balanced, CapFps, Latency, Smoothness, Ultra};
+    use PacingMode::{HostTimes, Immediate, Vsync};
+    // Apple has no Balanced refresh grid and reads a saved Ultra setting as Latency.
+    let apple = cfg!(target_vendor = "apple");
+    // On a 120 Hz display: turns for pictures as fast as that, and for slower ones.
+    for (mode, pacing, fps, fast, slow) in [
+        (HostTimes, Latency, 120, true, true),
+        (HostTimes, Balanced, 120, true, true),
+        (Vsync, Latency, 120, true, false),
+        (Vsync, Ultra, 120, true, false),
+        (Immediate, Latency, 120, false, false),
+        // Shown in turn, or timed to a refresh.
+        (Vsync, CapFps, 120, false, false),
+        (Vsync, Smoothness, 120, false, false),
+        (Vsync, Balanced, 120, apple, false),
+        (Vsync, Balanced, 100, true, false),
+    ] {
+        let pacer = Pacer::new(mode, 8_333).with_frame_pacing(pacing, fps);
+        let which = format!("{mode:?} {pacing:?} {fps}");
+        assert_eq!(pacer.may_take_turns(true), fast, "{which}");
+        assert_eq!(pacer.may_take_turns(false), slow, "{which}, slower");
+        // V-Sync can bridge a gap unless Ultra is active.
+        let bridges = mode == Vsync && (pacing != Ultra || apple);
+        assert_eq!(pacer.bridges_gaps(), bridges, "{which}");
+    }
 }
 
 // Regression (nightjar#80): PC's frame times held pictures by the lateness a decoder behind
@@ -659,6 +785,85 @@ fn smoothness_on_fractional_panel_does_not_falsely_drop_one_refresh_old_frames()
 }
 
 #[test]
+fn balanced_does_not_start_a_second_wait_from_a_host_timed_picture() {
+    // At 60 fps on 240 Hz the first two pictures have already been assigned a
+    // display interval by HostTimes when the display falls back to V-Sync.
+    let mut pacer =
+        Pacer::new(PacingMode::HostTimes, 4_167).with_frame_pacing(FramePacing::Balanced, 60);
+    pacer.accept(decoded(100_000));
+    let first = pacer.next_due().unwrap();
+    assert_eq!(pacer.take_due(first).0.unwrap().decoded.ready_us, 100_000);
+    pacer.accept(decoded(101_430));
+    let second = pacer.next_due().unwrap();
+    assert!(second > 101_430);
+    pacer.mode = PacingMode::Vsync;
+    let (shown, dropped) = pacer.take_due(second);
+    assert_eq!(shown.unwrap().decoded.ready_us, 101_430);
+    assert_eq!(dropped, 0);
+
+    // The third picture would otherwise wait behind the second for a full
+    // stream tick, by which point the fourth would replace it.
+    pacer.accept(decoded(107_200));
+    assert_eq!(pacer.next_due(), Some(107_200));
+    assert_eq!(pacer.take_due(107_200).0.unwrap().decoded.ready_us, 107_200);
+    pacer.accept(decoded(114_700));
+    let next = pacer.next_due().unwrap();
+    assert!(next.abs_diff(121_783) <= 1);
+    let (shown, dropped) = pacer.take_due(next);
+    assert_eq!(shown.unwrap().decoded.ready_us, 114_700);
+    assert_eq!(dropped, 0);
+
+    // A second switch must not reuse the previous Balanced deadline.
+    pacer.mode = PacingMode::HostTimes;
+    pacer.set_held_refreshes(1);
+    pacer.mode = PacingMode::Vsync;
+    pacer.set_held_refreshes(1);
+    pacer.accept(decoded(130_000));
+    assert_eq!(pacer.next_due(), Some(130_000));
+}
+
+#[test]
+fn a_host_timed_picture_without_a_hold_does_not_delay_the_one_behind_it() {
+    let mut pacer =
+        Pacer::new(PacingMode::HostTimes, 4_167).with_frame_pacing(FramePacing::Balanced, 60);
+    for _ in 0..rubylight_protocol::present_clock::BEHIND_AFTER_FRAMES {
+        pacer.observe_decode_queue(3);
+    }
+    pacer.accept(decoded(100_000));
+    pacer.observe_decode_queue(0);
+    pacer.accept(decoded(101_000));
+
+    pacer.mode = PacingMode::Vsync;
+    let (shown, dropped) = pacer.take_due(102_000);
+    assert_eq!(dropped, 0);
+    let shown = shown.unwrap();
+    assert_eq!(shown.present_us, shown.decoded.ready_us);
+    assert_eq!(pacer.next_due(), Some(104_167));
+}
+
+#[test]
+fn an_unspaced_picture_starts_balanced_when_the_display_switches_before_the_flip() {
+    // The picture had no host deadline. Without starting Balanced on it,
+    // a queued successor could be shown just 1 ms later.
+    for (mode, refreshes) in [(PacingMode::Vsync, 4), (PacingMode::Immediate, 1)] {
+        let mut pacer = Pacer::new(mode, 4_167).with_frame_pacing(FramePacing::Balanced, 60);
+        pacer.set_held_refreshes(refreshes);
+        pacer.accept(decoded(100_000));
+        pacer.mode = PacingMode::Vsync;
+        pacer.set_held_refreshes(1);
+        assert!(pacer.take_due(100_000).0.is_some());
+
+        pacer.accept(decoded(101_000));
+        assert!(pacer.take_due(101_000).0.is_none(), "{mode:?}");
+        let next = pacer.next_due().unwrap();
+        assert!(next.abs_diff(114_583) <= 1, "{mode:?} due at {next}");
+        let (shown, dropped) = pacer.take_due(next);
+        assert_eq!(shown.unwrap().decoded.ready_us, 101_000);
+        assert_eq!(dropped, 0);
+    }
+}
+
+#[test]
 fn balanced_follows_the_stream_clock_through_bursts_on_faster_displays() {
     // With no flip timestamps, the next turn may open half a refresh early. Repeated
     // early takes must not subtract half a refresh from *every* stream period.
@@ -841,6 +1046,24 @@ fn kms_late_commit_absorbs_single_jitter_crossing_and_drains_sustained_queue() {
     pacer.accept(decoded(402_000));
     let (pic, dropped) = pacer.take_due_for_kms(403_000, true);
     assert_eq!((pic.unwrap().decoded.ready_us, dropped), (402_000, 2));
+}
+
+/// The newest picture is shown at once, on a display faster than the stream too.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn ultra_low_latency_shows_the_newer_of_a_pair_on_a_kms_plane() {
+    for (interval_us, fps) in [(16_667, 60), (6_944, 60)] {
+        let mut pacer =
+            Pacer::new(PacingMode::Vsync, interval_us).with_frame_pacing(FramePacing::Ultra, fps);
+        pacer.accept(decoded(100_000));
+        pacer.accept(decoded(112_000));
+        let (pic, dropped) = pacer.take_due_for_kms(112_667, true);
+        assert_eq!(
+            (pic.unwrap().decoded.ready_us, dropped),
+            (112_000, 1),
+            "{fps} fps, a refresh every {interval_us} us"
+        );
+    }
 }
 
 #[test]

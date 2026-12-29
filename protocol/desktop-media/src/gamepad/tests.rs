@@ -39,6 +39,15 @@ fn button_map_follows_sdl_order() {
         BUTTON_MAP[SDL_GAMEPAD_BUTTON_TOUCHPAD.0 as usize],
         button::TOUCHPAD
     );
+    // The order every platform saves a remapped paddle under, a DualSense Edge's too.
+    for (paddle, flag) in [
+        (SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, button::PADDLE1),
+        (SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, button::PADDLE2),
+        (SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, button::PADDLE3),
+        (SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, button::PADDLE4),
+    ] {
+        assert_eq!(BUTTON_MAP[paddle.0 as usize], flag);
+    }
 }
 
 #[test]
@@ -540,4 +549,67 @@ fn effective_controller_identity_handles_joycon_bluetooth_fallback_and_pair_norm
         ),
         (NINTENDO, SWITCH_JOYCON_RIGHT)
     );
+}
+
+/// `vendor/sdl3-src/patches/gamesir-hid.patch` is in the SDL that Linux builds: the G7 Pro 8K has
+/// its share and back buttons over USB, and GameSir's other controllers have what they had.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdl_knows_the_gamesir_g7_pro_8k_in_hid_mode() {
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: SDL calls on this test's thread; the mapping text is SDL's to free.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        let layout = |guid: &std::ffi::CStr| {
+            let text = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(guid.as_ptr()));
+            assert!(!text.is_null(), "{}", crate::sdl::error());
+            let layout = std::ffi::CStr::from_ptr(text)
+                .to_string_lossy()
+                .into_owned();
+            SDL_free(text.cast());
+            layout
+        };
+        let extra = "misc1:b11,paddle1:b13,paddle2:b12,paddle3:b15,paddle4:b14,";
+        let usb = layout(c"0300000037350000b810000010016800");
+        assert!(usb.contains(extra), "{usb}");
+        let bluetooth = layout(c"0500000037350000b810000010016800");
+        assert!(!bluetooth.contains("paddle"), "{bluetooth}");
+        for other in [
+            c"03000000373500003c10000010016800",
+            c"05000000373500002210000010016800",
+        ] {
+            let other = layout(other);
+            assert!(!other.contains("paddle"), "{other}");
+        }
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}
+
+#[test]
+fn the_gamesir_driver_is_wired_for_macos_too() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/gamesir-hid.patch");
+    assert!(patch.contains("+++ b/src/joystick/hidapi/SDL_hidapi_gamesir.c"));
+    assert!(include_str!("../../macos-deps.sh").contains("gamesir-hid.patch"));
+}
+
+#[test]
+fn the_8bitdo_reconnect_fix_is_wired_for_macos_too() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/8bitdo-reconnect.patch");
+    assert!(patch.contains("+++ b/src/joystick/hidapi/SDL_hidapi_8bitdo.c"));
+    assert!(patch.contains("const int MAX_ATTEMPTS = 5;"));
+    assert!(patch.contains("SDL_hid_read_timeout(device->dev, data, sizeof(data), 100)"));
+    assert!(include_str!("../../macos-deps.sh").contains("8bitdo-reconnect.patch"));
+}
+
+/// A Kishi V3 Pro's back buttons reach the app on an iPad and a Mac only through this patch.
+#[test]
+fn apples_back_buttons_are_wired_for_ios_and_macos() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/mfi-back-buttons.patch");
+    assert!(patch.contains("+++ b/src/joystick/apple/SDL_mfijoystick.m"));
+    for script in [
+        include_str!("../../ios-deps.sh"),
+        include_str!("../../macos-deps.sh"),
+    ] {
+        assert!(script.contains("mfi-back-buttons.patch"));
+    }
 }

@@ -50,8 +50,7 @@ public final class NativeApiClient {
 
     /**
      * Closes the game through the native API when this device has the host control permission.
-     * Returns false, having done nothing, when it does not: the caller then quits the classic way
-     * through /cancel, which needs no such permission.
+     * Without Host control the caller can still use HTTP with the same game target.
      */
     public boolean closeGameIfAllowed() throws NativeApiException {
         return closeGameIfAllowed(null);
@@ -63,20 +62,42 @@ public final class NativeApiClient {
      * {@code named} as the running game: neither request names one.
      */
     public boolean closeGameIfAllowed(NvApp named) throws NativeApiException {
-        if (!capabilities().hostControl) {
+        return closeGameIfAllowed(named, null);
+    }
+
+    /** A permission refusal can use HTTP only with this same target. Other failures stop the request. */
+    public boolean closeGameIfAllowed(NvApp named, String target) throws NativeApiException {
+        NativeCapabilities caps = capabilities();
+        if (target == null && caps.has(NativeCapabilities.TARGETED_QUIT)) {
+            throw new NativeApiException(NativeApiException.Kind.INVALID_ARGUMENT, "The running game changed.");
+        }
+        if (!caps.hostControl || target != null && (!caps.launch || !caps.has(NativeCapabilities.TARGETED_QUIT))) {
             return false;
         }
         try {
-            sessionAction(NativeSession.ActionId.CLOSE_GAME);
+            closeGame(target);
             return true;
         } catch (NativeApiException e) {
-            // The permission changed since the capabilities were read.
+            // A fresh library read can only help an old host. It cannot grant consent for another run.
             if ("host_control_required".equals(e.getCode())
-                    || named != null && "not_session_owner".equals(e.getCode()) && runs(named)) {
+                    || target == null && named != null && "not_session_owner".equals(e.getCode()) && runs(named)) {
                 return false;
             }
             throw e;
         }
+    }
+
+    /** Never retry restore as a generic End, even on a host that has lost the feature. */
+    public NativeSession restorePc(String target) throws NativeApiException {
+        if (target == null || target.isEmpty() || !capabilities().offersRestorePc()) {
+            throw new NativeApiException(NativeApiException.Kind.INVALID_ARGUMENT, "Cannot restore this session.");
+        }
+        return parseSession(call("restore_pc_target", target));
+    }
+
+    public NativeSession closeGame(String target) throws NativeApiException {
+        return target == null ? sessionAction(NativeSession.ActionId.CLOSE_GAME)
+                : parseSession(call("close_game_target", target));
     }
 
     private boolean runs(NvApp game) throws NativeApiException {
@@ -135,6 +156,19 @@ public final class NativeApiClient {
             return added == null ? null : ConsoleSnapshot.AddedGame.fromJson(added);
         } catch (Json.SyntaxException e) {
             throw malformed("library_add", e);
+        }
+    }
+
+    /**
+     * Asks the game's store on the PC to update it, without a stream. Returns whether the store was asked: not for a
+     * game that is up to date or updating by now. Only for a host that advertises
+     * {@link NativeCapabilities#LIBRARY_UPDATES}.
+     */
+    public boolean updateGame(String installId) throws NativeApiException {
+        try {
+            return call("library_update", Json.obj().put("install_id", installId).toString()).getBoolean("asked");
+        } catch (Json.SyntaxException e) {
+            throw malformed("library_update", e);
         }
     }
 
@@ -496,6 +530,29 @@ public final class NativeApiClient {
         }
     }
 
+    /** Reads the generated frames of the game this device streams ({@code session.frame_generation}). */
+    public NativeFrameGeneration frameGeneration() throws NativeApiException {
+        return frameGeneration("session.frame_generation", "");
+    }
+
+    /**
+     * Turns them on or off for that game and holds it at {@code baseFps}, or at half of what is generated up to for
+     * {@link NativeFrameGeneration#HALF}. The PC keeps both for the game; it is told nothing else.
+     */
+    public NativeFrameGeneration setFrameGeneration(boolean on, int baseFps) throws NativeApiException {
+        Json.Obj request = Json.obj().put("enabled", on);
+        if (baseFps != NativeFrameGeneration.HALF) request.put("base_fps", baseFps);
+        return frameGeneration("session.frame_generation.set", request.toString());
+    }
+
+    private NativeFrameGeneration frameGeneration(String op, String argument) throws NativeApiException {
+        try {
+            return NativeFrameGeneration.parse(call(op, argument));
+        } catch (Json.SyntaxException e) {
+            throw malformed("frame generation", e);
+        }
+    }
+
     /** Lists active host displays for live mid-stream monitor switching ({@code session.displays}). */
     public NativeDisplays.Response sessionDisplays() throws NativeApiException {
         try {
@@ -639,8 +696,7 @@ public final class NativeApiClient {
     }
 
     /**
-     * Applies a host Stream Doctor remedy ({@link NativeStreamDoctor#BITRATE_STEPDOWN} or
-     * {@link NativeStreamDoctor#WIFI_KEEP_AWAKE}), or undoes the trial {@code trialId}.
+     * Applies a host Stream Doctor remedy, by its name in {@link NativeStreamDoctor}, or undoes the trial {@code trialId}.
      */
     public NativeStreamDoctor streamDoctorApply(String remedy, boolean undo, String trialId) throws NativeApiException {
         return streamDoctor("stream_doctor.apply", NativeStreamDoctor.applyJson(remedy, undo, trialId));

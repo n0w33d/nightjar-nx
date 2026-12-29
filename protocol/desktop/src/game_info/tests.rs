@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, SystemTime};
 
 /// Answers from fixtures by the request's URL and body, counting what it was asked; never a network.
 struct Fixtures {
@@ -110,6 +111,69 @@ fn without_keys_nothing_is_asked_and_nothing_is_kept() {
 }
 
 #[test]
+fn opening_a_game_never_asks_steam_and_a_press_gets_only_that_id() {
+    struct Store;
+    impl Http for Store {
+        fn send(&self, _: &Request) -> Answer {
+            panic!("no keyed requests")
+        }
+        fn store(&self, id: u32) -> Option<Vec<u8>> {
+            assert_eq!(id, 7);
+            Some(
+                br#"{"7":{"success":true,"data":{"steam_appid":7,"short_description":"Clouds."}}}"#
+                    .to_vec(),
+            )
+        }
+    }
+    let root = dir("store");
+    let info = GameInfo::new(&root, Keys::default(), Box::new(Store));
+    assert!(info.store_facts(0, true).is_none());
+    assert!(info.store_facts(8, false).is_none());
+    assert_eq!(
+        info.store_facts(7, true).unwrap().summary.as_deref(),
+        Some("Clouds.")
+    );
+    let offline = GameInfo::new(
+        &root,
+        Keys::default(),
+        Box::new(fixture(|_| panic!("offline"))),
+    );
+    assert_eq!(offline.store_facts(7, false).unwrap().steam_id, Some(7));
+    offline.set_keys(keys());
+    let game = game_of("Local title", Some("steam:7"), None);
+    let cached = offline.record(&game, false).unwrap();
+    assert_eq!(cached.key, "steam:7");
+    assert_eq!(cached.facts.unwrap().steam_id, Some(7));
+    assert!(
+        offline.kept("steam:7").is_none(),
+        "IGDB's record is separate"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_store_lookup_accepts_no_redirect_or_oversized_reply() {
+    use crate::update_net::{Response, Transport, Url};
+    use nightjar_policy::game_info::steam_store::LIMIT;
+    struct Server(u16, usize);
+    impl Transport for Server {
+        fn get(&self, url: &Url, api: bool) -> Result<Response, String> {
+            assert!(!api && url.secure && url.host == "store.steampowered.com");
+            assert!(url.path.starts_with("/api/appdetails?appids=7&"));
+            Ok(Response {
+                status: self.0,
+                location: Some("https://elsewhere.invalid/".into()),
+                length: None,
+                body: Box::new(std::io::Cursor::new(vec![b'x'; self.1])),
+            })
+        }
+    }
+    assert!(store_response(&Server(302, 2), 7).is_none());
+    assert!(store_response(&Server(200, LIMIT + 1), 7).is_none());
+    assert_eq!(store_response(&Server(200, 2), 7), Some(b"xx".to_vec()));
+}
+
+#[test]
 fn a_cover_and_facts_are_looked_up_once_and_then_read_from_disk() {
     let root = dir("cover");
     let expected = tiny_png();
@@ -159,6 +223,24 @@ fn a_cover_and_facts_are_looked_up_once_and_then_read_from_disk() {
             .normally,
         Some(86400)
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Before entries that are no game were left out, "Desktop" was looked up as well, and some game with that
+/// word in its name was kept for it.
+#[test]
+fn an_old_find_for_a_pcs_desktop_is_left_alone() {
+    let root = dir("old-desktop");
+    let info = GameInfo::new(&root, keys(), Box::new(fixture(services)));
+    let mut record = info.record(&HADES(), true).unwrap();
+    assert!(info.cover(&HADES()).is_some() && info.hero(&HADES()).is_some());
+    record.key = "name:desktop".into();
+    info.keep(&record);
+    let desktop = game_of("Desktop", None, None);
+    assert_eq!(info.kept_cover(&desktop), None);
+    assert_eq!(info.kept_hero(&desktop), None);
+    assert_eq!(info.cover(&desktop), None);
+    assert_eq!(info.hero(&desktop), None);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -263,6 +345,39 @@ fn undecodable_or_truncated_images_are_not_cached_and_corrupt_cache_is_replaced(
         expected_rgba
     );
     assert_eq!(std::fs::read(&img_path).unwrap(), expected);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn new_pictures_push_out_the_longest_unused_past_the_budget() {
+    let root = dir("budget");
+    let img = root.join("game-info").join("img");
+    std::fs::create_dir_all(&img).unwrap();
+    let ago = |days: u64| SystemTime::now() - Duration::from_secs(days * cache::DAY);
+    // Sparse files of a budget's size together with what is fetched below.
+    let kept = |name: &str, days: u64| {
+        let file = std::fs::File::create(img.join(name)).unwrap();
+        file.set_len(cache::IMAGES_BUDGET / 2).unwrap();
+        file.set_modified(ago(days)).unwrap();
+        img.join(name)
+    };
+    let (unused, later) = (kept("unused.png", 20), kept("later.png", 10));
+    let url = "https://cdn2.steamgriddb.com/grid/new.png";
+    let info = GameInfo::new(&root, keys(), Box::new(fixture(|_| ok_bytes(&tiny_png()))));
+    assert!(info.image(url).is_some());
+    assert!(!unused.exists(), "the longest unused goes");
+    let fetched = img.join(cache::image_file(url));
+    assert!(later.exists() && fetched.exists());
+
+    // Reading a picture counts as using it.
+    let file = std::fs::File::options()
+        .append(true)
+        .open(&fetched)
+        .unwrap();
+    file.set_modified(ago(30)).unwrap();
+    assert!(info.image(url).is_some());
+    let at = std::fs::metadata(&fetched).unwrap().modified().unwrap();
+    assert!(at > ago(1), "noted as used");
     let _ = std::fs::remove_dir_all(&root);
 }
 

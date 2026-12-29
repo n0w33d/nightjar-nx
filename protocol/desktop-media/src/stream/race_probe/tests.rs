@@ -67,6 +67,127 @@ fn a_probe_ignores_the_stale_calibration_and_takes_the_new_one() {
 }
 
 #[test]
+fn a_late_calibration_cannot_replace_the_new_display_result() {
+    for latest in [
+        Ok(Beam {
+            rows: 1080,
+            ..beam()
+        }),
+        Err(CalibrationError::NoScan),
+    ] {
+        let mut probe = RaceProbe::new(true, "beam race");
+        let old = probe.calibration.clone();
+        assert!(probe.apply_follow(Follow::Moved));
+        let next = probe.calibration.clone();
+        assert!(probe.apply_follow(Follow::Moved));
+        // No presents until all three workers finish, one before and one after the current one.
+        publish(&next, 1, Err(CalibrationError::Unsteady));
+        publish(&probe.calibration, probe.generation, latest);
+        publish(&old, 0, Ok(beam()));
+        probe.decide(around());
+        assert_eq!(probe.beam, Some(latest));
+    }
+}
+
+#[test]
+fn returning_from_an_unreadable_monitor_restores_scan_pacing() {
+    let mut probe = RaceProbe::new(true, "beam race");
+    let mut opens = vec!['A'];
+    let mut reader = Some(('A', Some(Sample::default())));
+    let mut follow = |present, display| {
+        let moved = follow_scan(
+            reader.as_mut(),
+            present,
+            |scan| scan.0 == display,
+            |scan| {
+                if scan.0 == display {
+                    return Follow::Same;
+                }
+                opens.push(display);
+                scan.0 = display;
+                scan.1 = (display == 'A').then(Sample::default);
+                if scan.1.is_some() {
+                    Follow::Moved
+                } else {
+                    Follow::Lost
+                }
+            },
+        );
+        (moved, reader.and_then(|scan| scan.1))
+    };
+    // First a one-picture crossing, then stay across two periodic checks on B.
+    for (lost, back) in [(10, 11), (50, 241)] {
+        let (moved, sample) = follow(lost, 'B');
+        assert!(sample.is_none());
+        assert!(!probe.fold(around(), moved, |_| {}));
+        assert_eq!(probe.line(), "off (no scanline)");
+        assert!(probe.following_beam().is_none());
+        if back > lost + 1 {
+            probe.recheck();
+            for frame in lost + 1..back {
+                let (same, sample) = follow(frame, 'B');
+                assert_eq!((same, sample), (Follow::Same, None));
+                assert!(!probe.fold(around(), same, |_| {}));
+            }
+        }
+        let (moved, sample) = follow(back, 'A');
+        assert!(sample.is_some());
+        assert!(probe.fold(around(), moved, |_| {}));
+        assert!(probe.beam().is_none());
+        publish(&probe.calibration, probe.generation, Ok(beam()));
+        present_with(
+            &mut probe,
+            around(),
+            super::super::scanline::CHECK_TESTED + 1,
+            Restart::Began,
+        );
+        assert!(probe.verdict().refreshes_on_present(), "{}", probe.line());
+        assert!(probe.following_beam().is_some());
+    }
+    assert_eq!(opens, ['A', 'B', 'A', 'B', 'A']);
+    assert_eq!(probe.moves(), 4);
+}
+
+#[test]
+fn an_unsupported_stream_never_probes_an_adapter_on_present() {
+    for frame in [1, 120, 240] {
+        assert_eq!(
+            follow_scan::<()>(None, frame, |_| unreachable!(), |_| unreachable!()),
+            Follow::Same
+        );
+    }
+}
+
+#[test]
+fn a_move_the_keeper_did_not_see_happen_still_starts_its_panel_over() {
+    let calibrated = |probe: &mut RaceProbe| {
+        *probe.calibration.lock().unwrap() = Some((probe.generation, Ok(beam())));
+        probe.decide(around());
+        probe.beam().map(|beam| beam.scan_ns / 1000).unwrap()
+    };
+    let mut probe = RaceProbe::new(true, "display check");
+    let scan_us = calibrated(&mut probe);
+    let mut keeper = crate::stream::lfc::Keeper::new(scan_us);
+    keeper.on_monitor(probe.moves());
+    keeper.panel.floor_us = 14_000;
+    // The same display measured again: what its panel waits stays known.
+    probe.recheck();
+    assert!(probe.apply_recheck());
+    keeper.set_scan_us(calibrated(&mut probe));
+    keeper.on_monitor(probe.moves());
+    assert_eq!(keeper.panel.floor_us, 14_000);
+    // A move in a present between two looks of the keeper, to a monitor of the same rate that is
+    // calibrated by the time it looks again.
+    for follow in [Follow::Moved, Follow::Lost] {
+        keeper.panel.floor_us = 14_000;
+        probe.apply_follow(follow);
+        keeper.set_scan_us(calibrated(&mut probe));
+        keeper.on_monitor(probe.moves());
+        assert_eq!(keeper.panel, crate::stream::lfc::Panel::new(scan_us));
+    }
+}
+
+#[test]
 fn a_monitor_that_cannot_be_opened_says_no_scanline() {
     let mut probe = RaceProbe::new(true, "beam race");
     *probe.calibration.lock().unwrap() = Some((0, Ok(beam())));
@@ -699,6 +820,7 @@ fn recurring_uneven_turns_on_a_wayland_grid_can_complete_an_inconclusive_check()
         now += 8_333 * turns;
         let shown = Shown {
             frame,
+            rtp: 0,
             ready_us: now - 7_000,
             requested_us: now - 6_000,
             refresh_ns: 8_333_333,
@@ -743,6 +865,7 @@ fn wayland_needs_a_matching_grid_and_an_actual_cadence_error() {
             grid.observe(
                 &Shown {
                     frame,
+                    rtp: 0,
                     ready_us: now - 7_000,
                     requested_us: now - 6_000 + u64::from(frame % 2) * jitter,
                     refresh_ns: period,
@@ -1021,4 +1144,60 @@ fn a_rate_that_hovers_about_seventy_percent_does_not_restart_the_check() {
         ),
         "under 60%"
     );
+}
+
+/// Only there is a scan that begins after a present that picture's (`screen_times`).
+#[test]
+fn the_scan_tells_of_the_pictures_only_on_a_display_seen_to_follow_them() {
+    let probe_with = |idle_scans| {
+        let probe = RaceProbe::new(true, "display check");
+        *probe.calibration.lock().unwrap() = Some((
+            0,
+            Ok(Beam {
+                idle_scans,
+                ..beam()
+            }),
+        ));
+        probe
+    };
+    let mut on = probe_with(0);
+    present_with(&mut on, around(), 1, Restart::Began);
+    assert_eq!(*on.verdict(), Verdict::Checking);
+    assert!(on.beam().is_some() && on.following_beam().is_none());
+    present_with(
+        &mut on,
+        around(),
+        super::super::scanline::CHECK_TESTED,
+        Restart::Began,
+    );
+    assert!(on.following_beam().is_some(), "{}", on.line());
+    // Another window took the focus: the desktop composes the pictures from here on.
+    let covered = Surroundings {
+        focused: false,
+        ..around()
+    };
+    present(&mut on, covered, 1);
+    assert!(on.following_beam().is_none(), "{}", on.line());
+    // Never idle while a picture came: the calibration saw it wait for them, or it did not, at a
+    // rate that leaves it no time to and at one that would.
+    for (content_hz, idle_scans, follows) in [
+        (60.0, 30, true),
+        (200.0, 30, true),
+        (200.0, 0, false),
+        (60.0, 0, false),
+    ] {
+        let mut busy = probe_with(idle_scans);
+        let around = Surroundings {
+            content_hz,
+            ..around()
+        };
+        present(&mut busy, around, CHECK_FRAMES + 1);
+        assert!(!busy.check.running());
+        assert_eq!(
+            busy.following_beam().is_some(),
+            follows,
+            "{content_hz} {idle_scans}: {}",
+            busy.line()
+        );
+    }
 }

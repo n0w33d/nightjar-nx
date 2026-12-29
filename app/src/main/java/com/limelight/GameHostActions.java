@@ -7,7 +7,6 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -46,11 +45,14 @@ final class GameHostActions {
     // The host offers the switches but its answer didn't come: the menu says so instead of leaving them out silently.
     private boolean hostAudioUnread;
     private boolean hostAudioBusy;
+    private Runnable spatialSoundWatch;
     private com.limelight.console.NativeMenuController nativeMenuController;
     private final com.limelight.binding.audio.MicNotice.Once microphoneNotice = new com.limelight.binding.audio.MicNotice.Once();
     private boolean latencyTestRunning;
     // Suspend game and Resume game in the stream menu, on a host that offers Quick Suspend.
     final com.limelight.ui.StreamMenuSuspendSection quickSuspend;
+    // Generated frames on Picture, on a PC with Lossless Scaling.
+    final com.limelight.ui.StreamMenuFrameGeneration frameGeneration;
     // Open Couch Party Audio sheet while shown over the stream; UI thread.
     private com.limelight.ui.PartyAudioSheet partyAudioSheet;
     private com.limelight.nativeapi.NativePartyAudio.State lastPartyAudioState;
@@ -66,6 +68,54 @@ final class GameHostActions {
         this.game = game;
         this.menu = menu;
         this.quickSuspend = new com.limelight.ui.StreamMenuSuspendSection(game, new QuickSuspendHost());
+        this.frameGeneration = new com.limelight.ui.StreamMenuFrameGeneration(game, new FrameGenerationHost());
+    }
+
+    private final class FrameGenerationHost implements com.limelight.ui.StreamMenuFrameGeneration.Host {
+        @Override public boolean offered() {
+            return game.conn != null && game.app.getRole() == NvApp.Role.STREAM
+                    && com.limelight.nativeapi.NativeFrameGeneration.hostOffers(game.conn.getHostDetails());
+        }
+
+        @Override public com.limelight.nativeapi.NativeApiClient client() {
+            return game.conn == null ? null : game.conn.nativeApiClient();
+        }
+
+        @Override public boolean background(Runnable task, long delayMs) {
+            try {
+                nativeMenuThread().schedule(task, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                return true;
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                // The stream is over.
+                return false;
+            }
+        }
+
+        @Override public void ui(Runnable task) {
+            game.runOnUiThread(() -> {
+                if (!game.isFinishing()) task.run();
+            });
+        }
+
+        @Override public void say(CharSequence text) {
+            if (game.foreground && game.connected && !game.isFinishing()) game.messages.alert(text, Toast.LENGTH_LONG);
+        }
+
+        @Override public void refreshMenu() {
+            menu.refreshStreamMenu();
+        }
+
+        @Override public void pick(CharSequence title, CharSequence[] names, int current, java.util.function.IntConsumer picked) {
+            if (!game.connected) return;
+            menu.showStreamDialog(new NavigationDialogBuilder(game)
+                    .setTitle(title)
+                    .setSingleChoiceItems(names, current, (dialog, which) -> {
+                        dialog.dismiss();
+                        picked.accept(which);
+                    })
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .create());
+        }
     }
 
     // Quick Suspend's reads and requests share the native menu thread with the audio switches and the Radeon panel.
@@ -105,6 +155,10 @@ final class GameHostActions {
 
         @Override public void onSuspended() {
             if (game.controllerHandler != null) game.controllerHandler.stopAllRumble();
+        }
+
+        @Override public void onNotPausedForSleep(com.limelight.nativeapi.NativeQuickSuspend refusal) {
+            NotPausedForSleep.keep(game, refusal.reason, refusal.antiCheat);
         }
 
         @Override public void onPausedChanged(boolean paused) {
@@ -409,11 +463,18 @@ final class GameHostActions {
 
     // Reads the host's audio switches on the native menu thread; the open menu shows them once it answers.
     void refreshHostAudio() {
-        if (!offersHostAudio()) return;
+        boolean offered = offersHostAudio();
+        com.limelight.binding.audio.SpatialSound spatial = game.conn == null ? null : game.conn.spatialSound();
+        if (!offered && spatial == null) return;
         NvConnection connection = game.conn;
         int generation = game.foregroundGeneration;
         try {
             nativeMenuThread().execute(() -> {
+                if (spatial != null) spatial.refresh();
+                if (!offered) {
+                    game.runOnUiThread(menu::refreshStreamMenu);
+                    return;
+                }
                 com.limelight.nativeapi.NativeAudio audio = null;
                 try {
                     audio = connection.hostAudio();
@@ -425,6 +486,70 @@ final class GameHostActions {
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
             // The stream is over.
+        }
+    }
+
+    /** Follows the output while a stream with Spatial sound runs. */
+    void watchSpatialSound() {
+        stopSpatialSound();
+        if (game.conn == null || game.conn.spatialSound() == null) return;
+        spatialSoundWatch = com.limelight.binding.audio.SpatialSound.watch(game, game.bitrateHandler, this::followSpatialSound);
+    }
+
+    void stopSpatialSound() {
+        if (spatialSoundWatch != null) spatialSoundWatch.run();
+        spatialSoundWatch = null;
+    }
+
+    // Headphones came or went: the PC's rendering for headphones goes off on speakers and on again on headphones.
+    private void followSpatialSound() {
+        NvConnection connection = game.conn;
+        com.limelight.binding.audio.SpatialSound spatial = connection == null ? null : connection.spatialSound();
+        if (spatial == null) return;
+        int generation = game.foregroundGeneration;
+        try {
+            nativeMenuThread().execute(() -> {
+                com.limelight.nativeapi.NativeAudio audio = followOutput(spatial, connection::hostAudio,
+                        on -> connection.writeHostAudio(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND, on));
+                game.runOnUiThread(() -> {
+                    if (audio != null) showHostAudio(audio, generation);
+                    else menu.refreshStreamMenu();
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // The stream is over.
+        }
+    }
+
+    interface HostAudioRead {
+        com.limelight.nativeapi.NativeAudio read() throws IOException;
+    }
+
+    interface HostSurroundWrite {
+        com.limelight.nativeapi.NativeAudio write(boolean on) throws IOException;
+    }
+
+    /** Returns what the PC said last; null when it wasn't asked or didn't answer, and the sound stays as it is. */
+    static com.limelight.nativeapi.NativeAudio followOutput(com.limelight.binding.audio.SpatialSound spatial,
+                                                            HostAudioRead read, HostSurroundWrite write) {
+        spatial.refresh();
+        if (spatial.by() != com.limelight.binding.audio.SpatialSound.BY_PC) return null;
+        com.limelight.nativeapi.NativeAudio audio = null;
+        try {
+            audio = read.read();
+            com.limelight.nativeapi.NativeAudio.Setting surround =
+                    audio.get(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND);
+            Boolean wanted = surround == null || !surround.switchable() ? null
+                    : spatial.follow(surround.value, audio.changesEndWithStream);
+            if (wanted != null) {
+                LimeLog.info("Spatial sound: the output changed, the PC's headphone surround goes " + (wanted ? "on" : "off"));
+                audio = write.write(wanted);
+            }
+            spatial.followed();
+            return audio;
+        } catch (IOException e) {
+            LimeLog.warning("Spatial sound: the PC's headphone surround stays as it is: " + e.getMessage());
+            return audio;
         }
     }
 
@@ -864,8 +989,10 @@ final class GameHostActions {
             for (int i = 0; i < labels.length; i++) labels[i] = forwarding.label(devices.get(i));
             builder.setItems(labels, (dialog, which) -> forwarding.choose(devices.get(which)))
                     .setPositiveButton(R.string.usb_forwarding_hidden_button, (dialog, which) -> showUsbIgnored(allDevices))
-                    .setNeutralButton(R.string.usb_forwarding_auto_button, (dialog, which) -> showUsbAuto(devices))
                     .setNegativeButton(android.R.string.cancel, null);
+            if (game.prefConfig.usbAutoForwarding) {
+                builder.setNeutralButton(R.string.usb_forwarding_auto_button, (dialog, which) -> showUsbAuto(devices));
+            }
         }
         menu.showStreamDialog(builder.create());
     }
@@ -968,9 +1095,7 @@ final class GameHostActions {
                     }
                     if (!send) {
                         ClipData clip = ClipData.newPlainText(BuildConfig.BRAND_NAME, incoming);
-                        PersistableBundle extras = new PersistableBundle();
-                        extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-                        clip.getDescription().setExtras(extras);
+                        com.limelight.utils.PcClips.mark(clip);
                         try {
                             clipboard.setPrimaryClip(clip);
                         } catch (RuntimeException e) {
@@ -1071,9 +1196,7 @@ final class GameHostActions {
         }
         try {
             ClipData clip = ClipData.newUri(game.getContentResolver(), BuildConfig.BRAND_NAME, ClipboardImages.share(game, image));
-            PersistableBundle extras = new PersistableBundle();
-            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-            clip.getDescription().setExtras(extras);
+            com.limelight.utils.PcClips.mark(clip);
             clipboard.setPrimaryClip(clip);
         } catch (RuntimeException e) {
             ClipboardImages.discard(image);
@@ -1114,7 +1237,7 @@ final class GameHostActions {
                     game.getString(details.frameLimiterEnabled ? R.string.stream_enabled : R.string.stream_disabled),
                     game.getString(details.virtualDisplayFrameLimiterEnabled ? R.string.stream_enabled : R.string.stream_disabled),
                     details.frameLimiterFpsLimitMilliHz == 0 ? game.getString(R.string.stream_limiter_stream_rate) :
-                            String.format(Locale.getDefault(), "%.3f FPS", details.frameLimiterFpsLimitMilliHz / 1000.0)));
+                            String.format(Locale.getDefault(), "%.3f fps", details.frameLimiterFpsLimitMilliHz / 1000.0)));
         }
         status.append("\n\n").append(game.getString(!game.prefConfig.vrr ? R.string.stream_android_pacing :
                 game.useArr ? R.string.stream_android_arr : R.string.stream_android_max_refresh));
@@ -1177,6 +1300,8 @@ final class GameHostActions {
                     public void onSelectionChanged(com.limelight.binding.audio.MicRoute.InputMode mode, boolean allowBluetoothMic) {
                         game.prefConfig.micInputDevice = mode.key;
                         game.prefConfig.micAllowBluetooth = allowBluetoothMic;
+                        // A split screen side writes no settings: its microphone goes with it to its next stream.
+                        if (SplitScreen.isSide(game.getIntent())) game.getIntent().putExtra(SplitScreen.EXTRA_MICROPHONE, mode.key);
                         DualScreen.saveSettings(
                                 android.preference.PreferenceManager.getDefaultSharedPreferences(game),
                                 game.getIntent(),

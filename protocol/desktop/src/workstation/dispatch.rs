@@ -44,7 +44,7 @@ impl RequestIdGenerator {
         let id = self.next;
         self.next = id
             .checked_add(1)
-            .ok_or(en("Workstation request ID sequence exhausted."))?;
+            .ok_or(en("Reconnect to Work to send another request."))?;
         Ok(id)
     }
 }
@@ -71,6 +71,8 @@ pub enum WorkApiRequest {
     Session(SessionRequest),
     Viewers(ViewersRequest),
     Displays(DisplaysRequest),
+    /// `match_client` without anybody's click, as the PC asks for with `match_screen`.
+    MatchScreen(DisplaysRequest),
     Apps(AppsRequest),
     Manage(ManageRequest),
     Files(FilesRequest),
@@ -167,7 +169,7 @@ pub enum DispatchedWorkAction {
 
 fn require_attachment<'a>(ctx: &DispatchContext<'a>) -> Result<(&'a str, u64), String> {
     let Some(token) = ctx.attachment_token.filter(|t| !t.is_empty()) else {
-        return Err(en("Attach to the workstation before performing this action.").to_owned());
+        return Err(en("Connect to Work first.").to_owned());
     };
     let generation = ctx
         .attachment_generation
@@ -180,7 +182,7 @@ fn require_control(ctx: &DispatchContext<'_>) -> Result<(), String> {
     if ctx.work.grants.can_control() {
         Ok(())
     } else {
-        Err(en("This device does not hold a Work control grant on this PC.").to_owned())
+        Err(en("This device can’t control Work on this PC.").to_owned())
     }
 }
 
@@ -189,7 +191,7 @@ fn require_peripheral(ctx: &DispatchContext<'_>, class: PeripheralClass) -> Resu
         Ok(())
     } else {
         Err(trf(
-            "{} forwarding is not granted for this device on this PC.",
+            "This device can’t share {} with this PC.",
             &[&tr(class.label())],
         ))
     }
@@ -235,7 +237,7 @@ pub fn translate_intent(
         WorkIntent::Watch => {
             if !ctx.work.grants.can_watch() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("This device does not hold a Work view grant on this PC.").to_owned(),
+                    en("This device can’t view Work on this PC.").to_owned(),
                 );
             }
             build_session_request(
@@ -352,7 +354,7 @@ pub fn translate_intent(
                 || ctx.attachment_generation != Some(ctx.work.generation)
             {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Attach to the workstation before performing this action.").to_owned(),
+                    en("Connect to Work first.").to_owned(),
                 );
             }
             let operation = match intent {
@@ -433,7 +435,7 @@ pub fn translate_intent(
         WorkIntent::OpenTerminal => {
             if !ctx.work.grants.can_open_terminal() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Integrated terminal access is not granted for this device.").to_owned(),
+                    en("This device doesn’t have permission to use the terminal.").to_owned(),
                 );
             }
             build_manage_request(ids, ctx, ManageOperation::OpenTerminal {})
@@ -575,22 +577,19 @@ pub fn translate_intent(
             if reauthorize_viewers {
                 if viewer_visit_ids.is_empty() {
                     return DispatchedWorkAction::RefusedLocally(
-                        en("Reauthorizing viewers requires at least one nonzero viewer visit ID.")
-                            .to_owned(),
+                        en("Select a viewer before confirming.").to_owned(),
                     );
                 }
                 if viewer_visit_ids.len() > MAX_REAUTHORIZE_VIEWERS {
                     return DispatchedWorkAction::RefusedLocally(
-                        en("Too many viewer visit IDs to reauthorize in one presentation switch.")
-                            .to_owned(),
+                        en("Too many viewers were selected for this change.").to_owned(),
                     );
                 }
                 let mut seen = std::collections::BTreeSet::new();
                 for &vid in &viewer_visit_ids {
                     if vid == 0 || !seen.insert(vid) {
                         return DispatchedWorkAction::RefusedLocally(
-                            en("Reauthorized viewer visit IDs must be unique and nonzero.")
-                                .to_owned(),
+                            en("The list of viewers is out of date.").to_owned(),
                         );
                     }
                 }
@@ -627,8 +626,7 @@ pub fn translate_intent(
         WorkIntent::CreateAppShortcut { app_id } => {
             if !ctx.work.capabilities.app_shortcuts {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Desktop shortcuts for workstation apps are not supported by this host yet.")
-                        .to_owned(),
+                    en("This PC doesn’t support desktop shortcuts for Work apps.").to_owned(),
                 );
             }
             DispatchedWorkAction::Local(WorkLocalAction::CreateAppShortcut { app_id })
@@ -666,7 +664,7 @@ pub fn translate_intent(
         WorkIntent::RefreshSharedFolders => {
             if !ctx.work.grants.can_files_read() && !ctx.work.grants.can_files_write() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("File sharing requires Files read or Files write grants on this PC.")
+                    en("File sharing requires “Read files” or “Write files” on this PC.")
                         .to_owned(),
                 );
             }
@@ -682,8 +680,7 @@ pub fn translate_intent(
         } => {
             if !ctx.work.grants.can_files_read() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Browsing shared folders requires the Files read grant on this PC.")
-                        .to_owned(),
+                    en("Browsing shared folders requires “Read files” on this PC.").to_owned(),
                 );
             }
             build_files_request(
@@ -703,12 +700,12 @@ pub fn translate_intent(
         } => {
             if !ctx.work.grants.can_files_read() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Downloading files requires the Files read grant on this PC.").to_owned(),
+                    en("Downloading files requires “Read files” on this PC.").to_owned(),
                 );
             }
             if !ctx.work.capabilities.files_download {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("This PC does not advertise workstation file downloads.").to_owned(),
+                    en("This PC doesn’t support downloads from Work.").to_owned(),
                 );
             }
             if let Err(msg) = require_attachment(ctx) {
@@ -726,7 +723,7 @@ pub fn translate_intent(
         } => {
             if !ctx.work.grants.can_files_write() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Uploading files requires the Files write grant on this PC.").to_owned(),
+                    en("Uploading files requires “Write files” on this PC.").to_owned(),
                 );
             }
             if let Err(msg) = require_attachment(ctx) {
@@ -745,12 +742,12 @@ pub fn translate_intent(
             }
             if !ctx.work.grants.can_clipboard_write() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Requires Clipboard write grant on the PC.").to_owned(),
+                    en("Requires “Write clipboard” on the PC.").to_owned(),
                 );
             }
             if !ctx.work.grants.can_files_write() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Uploading files requires the Files write grant on this PC.").to_owned(),
+                    en("Uploading files requires “Write files” on this PC.").to_owned(),
                 );
             }
             if let Err(msg) = require_attachment(ctx) {
@@ -770,12 +767,12 @@ pub fn translate_intent(
         WorkIntent::AcceptFileOffer { offer_id } => {
             if !ctx.work.grants.can_clipboard_read() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Requires Clipboard read grant on the PC.").to_owned(),
+                    en("Requires “Read clipboard” on the PC.").to_owned(),
                 );
             }
             if !ctx.work.grants.can_files_read() {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Downloading files requires the Files read grant on this PC.").to_owned(),
+                    en("Downloading files requires “Read files” on this PC.").to_owned(),
                 );
             }
             if let Err(msg) = require_attachment(ctx) {
@@ -802,7 +799,7 @@ pub fn translate_intent(
                 (TransferOrigin::Clipboard, TransferDirection::Download) => {
                     if !(ctx.work.grants.can_clipboard_read() && ctx.work.grants.can_files_read()) {
                         Some(en(
-                            "To receive clipboard files, connect with Clipboard read and Files read enabled.",
+                            "To receive clipboard files, connect with “Read clipboard” and “Read files” turned on.",
                         ))
                     } else {
                         None
@@ -812,7 +809,7 @@ pub fn translate_intent(
                     if !(ctx.work.grants.can_clipboard_write() && ctx.work.grants.can_files_write())
                     {
                         Some(en(
-                            "To send clipboard files, connect with Clipboard write and Files write enabled.",
+                            "To send clipboard files, connect with “Write clipboard” and “Write files” turned on.",
                         ))
                     } else {
                         None
@@ -820,14 +817,14 @@ pub fn translate_intent(
                 }
                 (TransferOrigin::Direct, TransferDirection::Download) => {
                     if !ctx.work.grants.can_files_read() {
-                        Some(en("Files read grant is required to resume downloads."))
+                        Some(en("“Read files” is required to resume downloads."))
                     } else {
                         None
                     }
                 }
                 (TransferOrigin::Direct, TransferDirection::Upload) => {
                     if !ctx.work.grants.can_files_write() {
-                        Some(en("Files write grant is required to resume uploads."))
+                        Some(en("“Write files” is required to resume uploads."))
                     } else {
                         None
                     }
@@ -844,8 +841,7 @@ pub fn translate_intent(
         WorkIntent::SetQualityMode(mode) => {
             if !ctx.work.capabilities.host_quality_controls {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Host workstation quality controls are not supported by this host yet.")
-                        .to_owned(),
+                    en("This PC doesn’t support changing Work video quality.").to_owned(),
                 );
             }
             DispatchedWorkAction::Local(WorkLocalAction::SetQualityMode(mode))
@@ -853,8 +849,7 @@ pub fn translate_intent(
         WorkIntent::SetBatterySaver(enabled) => {
             if !ctx.work.capabilities.host_quality_controls {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Host workstation battery saver is not supported by this host yet.")
-                        .to_owned(),
+                    en("This PC doesn’t support battery saver in Work.").to_owned(),
                 );
             }
             DispatchedWorkAction::Local(WorkLocalAction::SetBatterySaver(enabled))
@@ -862,8 +857,7 @@ pub fn translate_intent(
         WorkIntent::SetResourceProfile(profile) => {
             if !ctx.work.capabilities.host_resource_controls {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Host workstation resource profiles are not supported by this host yet.")
-                        .to_owned(),
+                    en("This PC doesn’t support performance profiles in Work.").to_owned(),
                 );
             }
             DispatchedWorkAction::Local(WorkLocalAction::SetResourceProfile(profile))
@@ -871,8 +865,7 @@ pub fn translate_intent(
         WorkIntent::ApplyCustomResourceCaps(caps) => {
             if !ctx.work.capabilities.host_resource_controls {
                 return DispatchedWorkAction::RefusedLocally(
-                    en("Host workstation resource caps are not supported by this host yet.")
-                        .to_owned(),
+                    en("This PC doesn’t support custom resource limits in Work.").to_owned(),
                 );
             }
             DispatchedWorkAction::Local(WorkLocalAction::ApplyCustomResourceCaps(caps))
@@ -1607,7 +1600,7 @@ mod tests {
         };
         match translate_intent(&mut ids, &ctx, WorkIntent::UploadClipboardFile) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Clipboard write"), "{msg}");
+                assert!(msg.contains("Write clipboard"), "{msg}");
             }
             other => panic!("expected local refusal, got {other:?}"),
         }
@@ -1620,7 +1613,7 @@ mod tests {
         };
         match translate_intent(&mut ids, &ctx, WorkIntent::UploadClipboardFile) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Files write"), "{msg}");
+                assert!(msg.contains("Write files"), "{msg}");
             }
             other => panic!("expected local refusal, got {other:?}"),
         }
@@ -1633,7 +1626,7 @@ mod tests {
         };
         match translate_intent(&mut ids, &ctx, WorkIntent::AcceptFileOffer { offer_id: 44 }) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Clipboard read"), "{msg}");
+                assert!(msg.contains("Read clipboard"), "{msg}");
             }
             other => panic!("expected local refusal, got {other:?}"),
         }
@@ -1716,8 +1709,8 @@ mod tests {
             WorkIntent::ResumeTransfer { transfer_id: 2 },
         ) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Clipboard write"), "{msg}");
-                assert!(msg.contains("Files write"), "{msg}");
+                assert!(msg.contains("Write clipboard"), "{msg}");
+                assert!(msg.contains("Write files"), "{msg}");
             }
             other => panic!("expected clipboard upload refusal, got {other:?}"),
         }
@@ -1734,8 +1727,8 @@ mod tests {
             WorkIntent::ResumeTransfer { transfer_id: 1 },
         ) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Clipboard read"), "{msg}");
-                assert!(msg.contains("Files read"), "{msg}");
+                assert!(msg.contains("Read clipboard"), "{msg}");
+                assert!(msg.contains("Read files"), "{msg}");
             }
             other => panic!("expected clipboard download refusal, got {other:?}"),
         }
@@ -1752,8 +1745,8 @@ mod tests {
             WorkIntent::ResumeTransfer { transfer_id: 1 },
         ) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Clipboard read"), "{msg}");
-                assert!(msg.contains("Files read"), "{msg}");
+                assert!(msg.contains("Read clipboard"), "{msg}");
+                assert!(msg.contains("Read files"), "{msg}");
             }
             other => panic!("expected clipboard files refusal, got {other:?}"),
         }
@@ -1763,7 +1756,7 @@ mod tests {
             WorkIntent::ResumeTransfer { transfer_id: 3 },
         ) {
             DispatchedWorkAction::RefusedLocally(msg) => {
-                assert!(msg.contains("Files read"), "{msg}");
+                assert!(msg.contains("Read files"), "{msg}");
             }
             other => panic!("expected direct files refusal, got {other:?}"),
         }

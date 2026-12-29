@@ -1,6 +1,8 @@
 // VulkanRenderer image-reader callback, Choreographer vsync loop, aligned front-buffer
 // scheduling, present-ahead, keep-alive and Frame Warp redraws.
 // Adapted from MoreOrLessSoftware/moonlight-android (see SOURCE).
+// Modified 2026-12-28 for RamazanKara/Rubylight to refresh changes along the panel scan.
+// Modified 2026-12-26 for RamazanKara/Rubylight to count a picture at its first successful present.
 
 #include "vulkan_renderer_internal.h"
 
@@ -279,6 +281,7 @@ void VulkanRenderer::onWake() {
     std::lock_guard<std::mutex> renderLock(renderMutex_);
 
     if (flags & kWakeHdr) {
+        drawPictureBelow();  // While the output still fits the picture on screen
         std::lock_guard<std::mutex> lock(mutex_);
         if (hdrChanged_) {
             hdrChanged_ = false;
@@ -405,9 +408,7 @@ void VulkanRenderer::presentNewest(int64_t targetVsyncNs) {
         }
         trace_.immediate(now, frame->timing.hostPtsNs, presentId, targetVsyncNs);
     }
-    if (renderFrame(frame, presentId, 0, false, 0, true)) {
-        presentedFrames_++;
-    }
+    renderFrame(frame, presentId, 0, false, 0, true);
 }
 
 void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
@@ -435,6 +436,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
         std::lock_guard<std::mutex> lock(mutex_);
         pacer_.setPresentGuardNs(leadNs);
     }
+    if (frameGen_ && !genPrepared_) genPrepareOutput();
 
     FramePtr frame;
     uint64_t presentId = 0;
@@ -471,9 +473,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
             alignedDraws_.clear();
             setAlignedTimer();
         }
-        if (renderFrame(frame, presentId)) {
-            presentedFrames_++;
-        }
+        renderFrame(frame, presentId);
     }
     else if (swapchainDirty_ && current_) {
         // Keep the picture up across a swapchain rebuild
@@ -482,7 +482,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
     if (presentAhead_ && !presentOnArrival_) {
         presentAhead();
     }
-    if (!frame && !warpRefresh(frameTimeNanos)) {
+    if (!frame && !genFill(frameTimeNanos) && !warpRefresh(frameTimeNanos) && !lensRefresh()) {
         keepAlive();
     }
     collectPresentTimings();
@@ -505,7 +505,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
 // A direct draw on the reader thread checks the surface even while parked.
 bool VulkanRenderer::drawsWithoutVsync() const {
     // Keep sampling intervals on older devices without refresh rate notifications.
-    return sharedImagePresented_ && !frontBufferAligned_ && !warpApi_ && !swapchainDirty_ &&
+    return sharedImagePresented_ && !frontBufferAligned_ && !warpApi_ && !frameGen_ && !swapchainDirty_ &&
            ndk_->AChoreographer_registerRefreshRateCallback && !traceRecording_.load(std::memory_order_relaxed) &&
            pendingPresents_.empty();
 }
@@ -516,7 +516,8 @@ bool VulkanRenderer::drawsWithoutVsync() const {
 // kKeepAliveAfterNs (the stream has paused).
 bool VulkanRenderer::canParkVsync() {
     if (drawsWithoutVsync()) return true;
-    if (keepAliveNs_ > 0 || warpApi_ || swapchainDirty_ || !alignedDraws_.empty() || quit_) {
+    if (keepAliveNs_ > 0 || warpApi_ || swapchainDirty_ || !alignedDraws_.empty() || quit_ || lensPending() ||
+            genPending()) {
         return false;
     }
     if (!pendingPresents_.empty() && nowNs() - lastPresentNs_ < kParkAfterPresentNs) {
@@ -531,6 +532,35 @@ bool VulkanRenderer::canParkVsync() {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     return pending_.empty();
+}
+
+void VulkanRenderer::setLens(const LensDraw& lens) {
+    lens_.set(lens);
+    // The vsync that draws it when no picture is coming (lensRefresh())
+    wake(kWakeVsync);
+}
+
+bool VulkanRenderer::lensPending() const {
+    return current_ && !frontBuffer_ && lens_.changed(lensDrawn_);
+}
+
+// A desktop standing still sends nothing for a moved lens to come with. At most one present a
+// vsync, and none while pictures are arriving, which bring the lens along.
+bool VulkanRenderer::lensRefresh() {
+    if (!lensPending() || swapchainDirty_ || nowNs() - lastNewFrameNs_ < kLensStillNs) {
+        return false;
+    }
+    uint64_t presentId = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!pending_.empty()) {
+            return false;
+        }
+        if (hasDisplayTimingExt_) {
+            presentId = nextPresentId();
+        }
+    }
+    return renderFrame(current_, presentId, 0, false, 0, true);
 }
 
 // While the host sends nothing (a game paused, or its desktop with the frame rate allowed to drop
@@ -592,9 +622,9 @@ bool VulkanRenderer::warpRefresh(int64_t vsyncNs) {
     // Peeked, so a refresh that draws nothing is not counted; renderFrame() takes the shift it draws
     float out[FRAME_WARP_FLOATS] = {};
     const bool active = warpApi_->peek(current_->frameNumber, out) != FRAME_WARP_INACTIVE;
-    if (!frameWarpMoved(warpDrawn_.px[0], warpDrawn_.px[1], warpDrawn_.cross[0], warpDrawn_.cross[1],
-                        active ? out[2] : 0.0f, active ? out[3] : 0.0f,
-                        active ? out[10] : 0.0f, active ? out[11] : 0.0f)) {
+    if (!warpDrawn_.moved(active, out) &&
+            !(genRuns() && genSchedule_.adjacentPair() && genSchedule_.phaseAt(vsyncNs) > 0.0f && config_.frameGen->cover_changed() &&
+              frameGen_->moves(genSchedule_.held()))) {
         if (!active && warpDrawn_.px[0] == 0.0f && warpDrawn_.px[1] == 0.0f &&
                 warpDrawn_.cross[0] == 0.0f && warpDrawn_.cross[1] == 0.0f) {
             warpDrawn_.active = false;
@@ -646,6 +676,7 @@ void VulkanRenderer::presentAhead() {
         uint64_t presentId = 0;
         int64_t showVsyncNs = 0;
         int64_t commitNs = 0;
+        int64_t guardNs = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (pending_.empty()) {
@@ -671,15 +702,15 @@ void VulkanRenderer::presentAhead() {
             lastAheadVsyncNs_ = showVsyncNs;
             currentPeriodNs_ = pacer_.vsyncPeriodNs();
             commitNs = nowNs();
+            guardNs = presentScheduler_.guardNs();
             trace_.ahead(commitNs, showVsyncNs, frame->timing.hostPtsNs, presentId, presentScheduler_.delayVsyncs(),
                          pacer_);
         }
+        genFillBefore(showVsyncNs, guardNs);
         if (frontBufferPaced_) {
             queueAlignedDraw({std::move(frame), presentId, showVsyncNs, commitNs});
         }
-        else if (renderFrame(frame, presentId, showVsyncNs, true, commitNs)) {
-            presentedFrames_++;
-        }
+        else renderFrame(frame, presentId, showVsyncNs, true, commitNs);
     }
 }
 
@@ -704,9 +735,7 @@ void VulkanRenderer::drawDueAligned() {
         alignedDraws_.pop_front();
         found = true;
     }
-    if (found && renderFrame(draw.frame, draw.presentId, draw.vsyncNs, true, draw.commitNs)) {
-        presentedFrames_++;
-    }
+    if (found) renderFrame(draw.frame, draw.presentId, draw.vsyncNs, true, draw.commitNs);
     setAlignedTimer();
 }
 

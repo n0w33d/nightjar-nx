@@ -125,6 +125,9 @@ public class StreamProfilesTest {
         assertEquals(Boolean.TRUE, AppStreamSettings.load(app, "pc2", "game", 7).hdr);
         AppStreamSettings.save(app, "pc2", "game", 7, new HostStreamProfile());
         assertNull(AppStreamSettings.raw(app, "pc2", "game", 7));
+        assertEquals(Collections.singletonMap("pc2/uuid:game", ""),
+                app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).getAll());
+        AppStreamSettings.forget(app, "pc2");
         assertTrue(app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).getAll().isEmpty());
     }
 
@@ -304,18 +307,89 @@ public class StreamProfilesTest {
                 com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 3, StreamLayers.Network.WIFI).bitrate);
     }
 
+    /** A phone's hotspot seldom carries the default bitrate, with a profile, PC or game values or without any. */
+    @Test
+    public void aBitrateNobodyChoseIsAQuarterOnAMeteredNetwork() {
+        PreferenceConfiguration.readPreferences(app);
+        SharedPreferences main = PreferenceManager.getDefaultSharedPreferences(app);
+        main.edit().putString("list_resolution", "3840x2160").putString("list_fps", "60")
+                .putBoolean(PreferenceConfiguration.RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, false).commit();
+        int usual = PreferenceConfiguration.getDefaultBitrate("3840x2160", "60");
+        assertTrue(usual > 60000);
+
+        PreferenceConfiguration wifi = onNetwork(StreamLayers.Network.WIFI);
+        assertEquals(usual, wifi.bitrate);
+        assertFalse(wifi.layers.bitrateLowered);
+        PreferenceConfiguration mobile = onNetwork(StreamLayers.Network.MOBILE);
+        assertEquals(usual / 4, mobile.bitrate);
+        assertTrue(mobile.automaticBitrate && mobile.layers.bitrateLowered);
+        assertFalse(mobile.layers.bitrateLimited);
+        assertEquals("the settings show the usual one", usual, PreferenceConfiguration.readPreferences(app).bitrate);
+
+        // A limit above the quarter does nothing and is not named; one below it counts.
+        main.edit().putString(PreferenceConfiguration.MOBILE_BITRATE_PREF_STRING, "50000").commit();
+        mobile = onNetwork(StreamLayers.Network.MOBILE);
+        assertEquals(usual / 4, mobile.bitrate);
+        assertFalse(mobile.layers.bitrateLimited);
+        assertEquals(StreamLayers.Source.MAIN, mobile.layers.source(HostStreamProfile.Field.BITRATE));
+        main.edit().putString(PreferenceConfiguration.MOBILE_BITRATE_PREF_STRING, "10000").commit();
+        mobile = onNetwork(StreamLayers.Network.MOBILE);
+        assertEquals(10000, mobile.bitrate);
+        assertTrue(mobile.layers.bitrateLimited);
+        assertFalse(mobile.layers.bitrateLowered);
+        assertEquals(StreamLayers.Source.MOBILE_LIMIT, mobile.layers.source(HostStreamProfile.Field.BITRATE));
+
+        // The size and rate a layer sets count, and a small stream keeps 5 Mbps.
+        main.edit().remove(PreferenceConfiguration.MOBILE_BITRATE_PREF_STRING).commit();
+        values("v2;res=1280x720;refresh=6000").save(app, "pc");
+        assertEquals(5000, onNetwork(StreamLayers.Network.MOBILE).bitrate);
+
+        // Chosen in the main settings, chosen for this PC: as chosen.
+        main.edit().putInt("seekbar_bitrate_kbps", 40000).putBoolean("bitrate_user_set", true).commit();
+        mobile = onNetwork(StreamLayers.Network.MOBILE);
+        assertEquals(40000, mobile.bitrate);
+        assertFalse(mobile.layers.bitrateLowered);
+        main.edit().remove("seekbar_bitrate_kbps").remove("bitrate_user_set").commit();
+        values("v2;bitrate=30000").save(app, "pc");
+        assertEquals(30000, onNetwork(StreamLayers.Network.MOBILE).bitrate);
+    }
+
+    /** Its picture breaks up far above what a quarter would be. */
+    @Test
+    public void pyroWaveKeepsItsBitrateOnAMeteredNetwork() {
+        PreferenceConfiguration.readPreferences(app);
+        values("v2;codec=FORCE_PYROWAVE").save(app, "pc");
+        PreferenceConfiguration mobile = onNetwork(StreamLayers.Network.MOBILE);
+        assertEquals(PreferenceConfiguration.FormatOption.FORCE_PYROWAVE, mobile.videoFormat);
+        assertEquals(mobile.automaticBitrateKbps(), mobile.bitrate);
+        assertFalse(mobile.layers.bitrateLowered);
+    }
+
+    private PreferenceConfiguration onNetwork(StreamLayers.Network network) {
+        return PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 3, network);
+    }
+
     @Test
     public void aLayerThatTurnsVrrOffGetsItsPacingBack() {
         PreferenceConfiguration.readPreferences(app);
         PreferenceManager.getDefaultSharedPreferences(app).edit().putString("frame_pacing", "balanced").commit();
         PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
         config.vrr = true;
-        assertEquals(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY,
-                PreferenceConfiguration.layeredFramePacing(app, config, "smoothness"));
+        for (String layer : new String[] {"smoothness", "ultra"}) {
+            PreferenceReader.applyLayeredFramePacing(app, config, layer);
+            assertEquals(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY, config.framePacing);
+            assertFalse(layer, config.ultraLowLatency);
+        }
         config.vrr = false;
-        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, PreferenceConfiguration.layeredFramePacing(app, config, null));
-        assertEquals(PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS,
-                PreferenceConfiguration.layeredFramePacing(app, config, "smoothness"));
+        PreferenceReader.applyLayeredFramePacing(app, config, null);
+        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, config.framePacing);
+        PreferenceReader.applyLayeredFramePacing(app, config, "ultra");
+        assertEquals(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY, config.framePacing);
+        assertTrue(config.ultraLowLatency);
+        PreferenceReader.applyLayeredFramePacing(app, config, "smoothness");
+        assertEquals(PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS, config.framePacing);
+        assertFalse(config.ultraLowLatency);
     }
 
     @Test
@@ -380,5 +454,17 @@ public class StreamProfilesTest {
         assertNull("Game vulkan_render cleared on crash reset", gameAfter.vulkanRender);
         assertEquals("Non-video game override preserved", Boolean.TRUE, gameAfter.playHostAudio);
         app.getSharedPreferences("DecoderTombstone", Context.MODE_PRIVATE).edit().clear().commit();
+    }
+
+    @Test
+    public void aFoldablesPanelTakesAProfileWithoutTheOtherPanelLosingTheBuiltInOne() {
+        String both = StreamProfiles.create(app, "Both", values("v2;bitrate=80000"));
+        String inner = StreamProfiles.create(app, "Inner", values("v2;bitrate=90000"));
+        StreamScreen panel = StreamScreen.builtInPanel("2176x1812");
+        StreamScreen cover = StreamScreen.builtInPanel("2316x904");
+        StreamProfiles.keepForScreen(app, StreamScreen.builtIn(), both);
+        StreamProfiles.keepForScreen(app, panel, inner);
+        assertEquals(inner, StreamLayers.screenProfile(StreamProfiles.load(app), panel));
+        assertEquals(both, StreamLayers.screenProfile(StreamProfiles.load(app), cover));
     }
 }

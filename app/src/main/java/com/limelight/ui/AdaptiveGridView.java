@@ -14,6 +14,7 @@ import android.view.animation.AnimationUtils;
 import android.widget.GridView;
 
 import com.limelight.R;
+import com.limelight.console.HomeView;
 
 /**
  * A grid that picks its column count from the space it is measured with.
@@ -30,7 +31,7 @@ public class AdaptiveGridView extends GridView {
 
     /** Room kept around the selected card for its focus scale and outline, in dp. */
     private static final int FOCUS_MARGIN_DP = 8;
-    /** A TV poster's focus scale when it is focused (tv_poster_focus, tv_poster_focus_small). Its glow is inside its own padding. */
+    /** Room kept on a TV for a poster that grows by this much: posters only get a ring now, the room stays. */
     private static final float POSTER_SCALE = 1.08f;
     private static final float POSTER_SCALE_SMALL = 1.10f;
 
@@ -38,7 +39,7 @@ public class AdaptiveGridView extends GridView {
     private boolean revealPending;
     private final Runnable revealSelection = this::revealSelection;
     private boolean computers;
-    private boolean smallIcons;
+    private HomeView.Size size = HomeView.Size.MEDIUM;
     /** Tells a held key from a press, so a long run across the grid does not queue a focus tween per card. */
     private final FastTravel travel = new FastTravel();
 
@@ -85,14 +86,13 @@ public class AdaptiveGridView extends GridView {
         super(context, attrs, defStyleAttr);
     }
 
-    /** Columns follow {@link AdaptiveLayout#gridColumns} for PC cards or app cards. */
-    public void setColumnPolicy(boolean computers, boolean smallIcons) {
-        if (policySet && this.computers == computers && this.smallIcons == smallIcons) return;
+    /** Sets what the grid shows, PCs or games, how large its cards are, and with it how many columns it has ({@link #columnsIn}). */
+    public void setColumnPolicy(boolean computers, HomeView.Size size) {
+        if (policySet && this.computers == computers && this.size == size) return;
         policySet = true;
         this.computers = computers;
-        if (computers && isTelevision()) setStretchMode(STRETCH_COLUMN_WIDTH);
         setChildrenDrawingOrderEnabled(!computers);
-        this.smallIcons = smallIcons;
+        this.size = size;
         requestLayout();
     }
 
@@ -152,11 +152,6 @@ public class AdaptiveGridView extends GridView {
         // The list may already have scrolled inside the key, or does so in the layout that follows.
         if (revealPending) noteScroll();
         return handled;
-    }
-
-    /** True while a key is held or presses follow each other quickly: screens skip their tweens then. */
-    public boolean isFastTravel() {
-        return travel.isActive(SystemClock.uptimeMillis());
     }
 
     /** Where the first row's top is in the whole list, so two readings differ by exactly what the list scrolled. */
@@ -329,10 +324,9 @@ public class AdaptiveGridView extends GridView {
      * what can spill out of the grid, so the room is derived from the card's height; its glow is inside its own padding.
      */
     private int focusMarginPx(View card) {
-        if (computers && isTelevision()) return 0; // TV PC cards already reserve the ring inside their cell.
         int base = Math.round(FOCUS_MARGIN_DP * getResources().getDisplayMetrics().density);
         if (computers || !isTelevision()) return base;
-        float scale = smallIcons ? POSTER_SCALE_SMALL : POSTER_SCALE;
+        float scale = size == HomeView.Size.SMALL ? POSTER_SCALE_SMALL : POSTER_SCALE;
         return Math.max(base, (int) Math.ceil((scale - 1f) * card.getHeight() / 2f));
     }
 
@@ -397,8 +391,6 @@ public class AdaptiveGridView extends GridView {
         }
     }
 
-    private final java.util.function.BooleanSupplier fastTravel = this::isFastTravel;
-
     @Override
     protected void layoutChildren() {
         View action = markedAction;
@@ -407,11 +399,7 @@ public class AdaptiveGridView extends GridView {
         if (!computers) {
             for (int i = 0; i < getChildCount(); i++) {
                 View child = getChildAt(i);
-                if (child instanceof GridCover) {
-                    GridCover cover = (GridCover) child;
-                    cover.setInstant(fastTravel);
-                    cover.update();
-                }
+                if (child instanceof GridCover) ((GridCover) child).update();
             }
         }
         // A rebuilt or recycled card no longer holds the marked button.
@@ -508,6 +496,9 @@ public class AdaptiveGridView extends GridView {
         if (markedAction != null) markedAction.setHovered(false);
         markedAction = action;
         if (action != null) action.setHovered(true);
+        // The card draws the ring, around itself or around the button. The button's own state draws only the button again.
+        View card = getSelectedView();
+        if (card != null) card.invalidate();
         if (wasMarked != (markedAction != null) && onMarkChanged != null) {
             onMarkChanged.run();
         }
@@ -547,53 +538,45 @@ public class AdaptiveGridView extends GridView {
         return height > 0 && height / getResources().getDisplayMetrics().density < SHORT_VIEWPORT_DP;
     }
 
+    /**
+     * The game somebody who scrolls by finger sees at the top. A strip of the row above shows under the page's fade and is the list's
+     * first position; taken for the place, each change of the columns moved the list up by a row.
+     */
+    private int firstWhole() {
+        int first = 0;
+        while (first < getChildCount() && getChildAt(first).getTop() < getPaddingTop()) first++;
+        return getFirstVisiblePosition() + (first < getChildCount() ? first : 0);
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         if (policySet && MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
-            float density = getResources().getDisplayMetrics().density;
-            Configuration configuration = getResources().getConfiguration();
-            float fontScale = Math.max(1, configuration.fontScale);
-            boolean television = (configuration.uiMode & Configuration.UI_MODE_TYPE_MASK)
-                    == Configuration.UI_MODE_TYPE_TELEVISION;
-            int measured = MeasureSpec.getSize(widthMeasureSpec);
-            int width = Math.max(0, measured - getPaddingLeft() - getPaddingRight());
-            int selected = computers && television ? getSelectedItemPosition() : INVALID_POSITION;
-            int columns = AdaptiveLayout.gridColumns(width / density / fontScale,
-                    MeasureSpec.getSize(heightMeasureSpec) / density, computers, smallIcons, television);
-            if (computers && television) {
-                int cell = getRequestedColumnWidth();
-                int capacity = cell > 0 ? Math.max(1, (int) (measured / (cell * fontScale))) : columns;
-                if (widePcCard(configuration)) capacity = 1;
-                columns = Math.min(Math.max(1, getCount()), capacity);
-                // A single PC sits in the middle, as wide as one of a pair.
-                int side = getCount() == 1 && capacity >= 2 ? measured / 4 : 0;
-                if (side != getPaddingLeft()) setPadding(side, getPaddingTop(), side, getPaddingBottom());
-            } else if (computers && GlassForm.of(getContext()) != GlassForm.PHONE) {
-                int cell = getRequestedColumnWidth();
-                columns = cell <= 0 ? columns : Math.max(1, width / cell);
-            } else if (computers) {
-                columns = 1;
-            } else if (getAdapter() instanceof com.limelight.grid.AppGridAdapter
-                    && ((com.limelight.grid.AppGridAdapter) getAdapter()).showsRows()) {
-                com.limelight.grid.AppGridAdapter games = (com.limelight.grid.AppGridAdapter) getAdapter();
-                columns = games.rowColumns(width / density);
-                // Balance complete short libraries. Filtering keeps the underlying grid stable.
-                int count = games.getCount();
-                if (columns > 1 && count == 1 && games.getLibraryCount() == 1) columns = 1;
-                if (columns == 3 && count == 4 && games.getLibraryCount() == 4) columns = 2;
-            } else {
-                columns = AdaptiveLayout.appColumns(GlassForm.of(getContext()), width / density, smallIcons);
-            }
+            int selected = getSelectedItemPosition();
+            int place = selected >= 0 ? selected : firstWhole();
+            boolean filled = getChildCount() > 0;
             // A no-op when unchanged; otherwise the children are rebuilt by the layout that follows.
-            setNumColumns(columns);
-            // Changing the number of columns during discovery can reset GridView's selection.
-            if (selected >= 0 && selected < getCount() && getSelectedItemPosition() != selected) setSelection(selected);
+            setNumColumns(columnsIn(Math.max(0, MeasureSpec.getSize(widthMeasureSpec) - getPaddingLeft() - getPaddingRight())));
+            // Another number of columns takes every card out and sends the list back to its start, as another card size, a turned
+            // phone or a PC found meanwhile does.
+            if (filled && getChildCount() == 0 && (selected >= 0 || place > 0) && place < getCount()) setSelection(place);
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
     }
 
-    /** Leave room for the cover even with a two-line PC name, a status and an update notice. */
-    public static boolean widePcCard(Configuration config) {
-        return config.fontScale >= 1.3f && config.screenHeightDp < Math.max(440, 320 * config.fontScale);
+    /** How many columns stand in a row this wide, in pixels. PCs have a grid of their own ({@link PcGrid}). */
+    int columnsIn(int width) {
+        if (computers) return 1;
+        float density = getResources().getDisplayMetrics().density;
+        if (!(getAdapter() instanceof com.limelight.grid.AppGridAdapter)
+                || !((com.limelight.grid.AppGridAdapter) getAdapter()).showsRows()) {
+            return AdaptiveLayout.appColumns(GlassForm.of(getContext()), width / density, size);
+        }
+        com.limelight.grid.AppGridAdapter games = (com.limelight.grid.AppGridAdapter) getAdapter();
+        int columns = games.rowColumns(width / density);
+        // Balance complete short libraries. Filtering keeps the underlying grid stable.
+        int count = games.getCount();
+        if (columns > 1 && count == 1 && games.getLibraryCount() == 1) columns = 1;
+        if (columns == 3 && count == 4 && games.getLibraryCount() == 4) columns = 2;
+        return columns;
     }
 }

@@ -942,7 +942,7 @@ fn short_term_ref_set_refuses_predicted_without_mirror_flags() {
 }
 
 #[test]
-fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
+fn predicted_slice_rps_uses_measured_bits_when_a_delta_shifts_to_zero() {
     let mut dpb = HevcPocDpb::new(4);
     let poc3 = poc_info(3, false, &[], &[]);
     let refs = dpb.resolve(&poc3).unwrap();
@@ -961,6 +961,7 @@ fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
     info.params.num_short_term_ref_pic_sets = 1;
     info.curr_rps_idx = 1;
     info.short_term_ref_pic_set = synthetic_predicted_set();
+    info.slice_rps_bit_length = Some(11);
     let std_pic = std_picture(&info, &dpb);
     // inter(1) + ue(delta_idx 0)(1) + sign(1) + ue(abs_delta 0)(1), then
     // per ref position: unused entries cost 2 bits, the used one costs 1:
@@ -976,6 +977,16 @@ fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
         "the used negative (POC 3) keeps its slot; the unused positive lists nothing"
     );
     assert_eq!(std_pic.RefPicSetStCurrAfter, [0xFF; 8]);
+
+    // The first delta (-1 + 1) vanishes with either encoding. A set used
+    // flag omits use_delta_flag, moving the rest of the header one bit earlier.
+    info.slice_rps_bit_length = Some(10);
+    assert_eq!(std_picture(&info, &dpb).NumBitsForSTRefPicSetInSlice, 10);
+    info.slice_rps_bit_length = None;
+    assert!(matches!(
+        build_std_picture_info(&info, &[]),
+        Err(VkHevcDecodeError::BadParams(_))
+    ));
 }
 
 /// The expected `RefPicSetStCurr*` array for used POCs: their DPB slots in
@@ -1227,6 +1238,40 @@ fn poc_table_allocation_never_evicts_a_listed_reference() {
     assert_eq!(dpb.slot_of(0), None, "the unlisted lowest POC made room");
     assert!(dpb.slot_of(4).is_some(), "the listed reference survives");
     assert!(dpb.slot_of(6).is_some(), "the current picture was inserted");
+}
+
+/// As for the leading pictures of a random access point, which itself predicts from nothing.
+#[test]
+fn a_picture_kept_for_later_ones_is_listed_after_the_used_references() {
+    let mut dpb = HevcPocDpb::new(4);
+    let mut decode = |info: &HevcPictureInfo, limit| {
+        let refs = dpb.resolve(info).unwrap();
+        let slot = dpb.apply(info, &refs).unwrap();
+        let listed = listed_references(&dpb, slot, &refs, limit);
+        let pocs: Vec<i32> = listed.iter().map(|reference| reference.poc).collect();
+        assert!(listed.iter().all(|reference| reference.slot != slot));
+        pocs
+    };
+    assert!(decode(&poc_info(0, true, &[], &[]), 16).is_empty());
+    assert_eq!(decode(&poc_info(8, false, &[-8], &[]), 16), [0]);
+    let mut random_access = poc_info(16, false, &[-8, -16], &[]);
+    let used = &mut random_access.short_term_ref_pic_set.used_by_curr_pic_s0;
+    *used = vec![false, false];
+    assert_eq!(
+        decode(&random_access, 16),
+        [0, 8],
+        "kept, not predicted from"
+    );
+    let mut leading = poc_info(12, false, &[-4, -12], &[4]);
+    leading.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true, false];
+    assert_eq!(decode(&leading, 16), [8, 16, 0], "the used ones first");
+    let mut next = poc_info(20, false, &[-4, -8, -20], &[]);
+    next.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true, true, false];
+    assert_eq!(
+        decode(&next, 2),
+        [16, 12],
+        "a small limit keeps the used ones"
+    );
 }
 
 #[test]
@@ -1627,7 +1672,7 @@ fn std_picture_info_carries_slot_indices_and_bit_count() {
         );
     } else if set.inter_ref_pic_set_prediction_flag {
         // The parser-mirrored flags count the bits (see
-        // `predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags`);
+        // `predicted_slice_rps_uses_measured_bits_when_a_delta_shifts_to_zero`);
         // reaching here with a predicted AU1 means the clip changed shape.
         panic!("AU1 slice RPS predicted: pin its bit count here");
     } else {

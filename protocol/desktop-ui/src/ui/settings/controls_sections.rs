@@ -34,10 +34,13 @@ pub(super) fn draw_controls_sections(
         s,
         rows,
         layered,
+        ctx.layers,
         links,
         style,
         commands,
+        ctx.controller_test,
         &mut open_controllers,
+        &mut open_page,
     );
     rows.section(ui, en("Mouse & keyboard"));
     if rows.ios {
@@ -71,68 +74,9 @@ pub(super) fn draw_controls_sections(
                     .response
             },
         );
-        setting_row(
-            ui,
-            s,
-            rows,
-            &["three_finger_tap"],
-            "Three-finger tap",
-            "Action triggered by tapping the stream with three fingers.",
-            |ui, s| {
-                use nightjar_policy::touch_modes::FingerTapAction as A;
-                Combo::from_id_salt("three-finger-tap")
-                    .selected_text(tr(super::ios::finger_tap_name(s.three_finger_tap)))
-                    .show_ui(ui, |ui| {
-                        for act in [
-                            A::ControlCenter,
-                            A::Keyboard,
-                            A::PcKeyboard,
-                            A::OnScreenControls,
-                            A::RightClick,
-                            A::Escape,
-                            A::None,
-                        ] {
-                            ui.selectable_value(
-                                &mut s.three_finger_tap,
-                                act,
-                                tr(super::ios::finger_tap_name(act)),
-                            );
-                        }
-                    })
-                    .response
-            },
-        );
-        setting_row(
-            ui,
-            s,
-            rows,
-            &["four_finger_tap"],
-            "Four-finger tap",
-            "Action triggered by tapping the stream with four fingers.",
-            |ui, s| {
-                use nightjar_policy::touch_modes::FingerTapAction as A;
-                Combo::from_id_salt("four-finger-tap")
-                    .selected_text(tr(super::ios::finger_tap_name(s.four_finger_tap)))
-                    .show_ui(ui, |ui| {
-                        for act in [
-                            A::ControlCenter,
-                            A::Keyboard,
-                            A::PcKeyboard,
-                            A::OnScreenControls,
-                            A::RightClick,
-                            A::Escape,
-                            A::None,
-                        ] {
-                            ui.selectable_value(
-                                &mut s.four_finger_tap,
-                                act,
-                                tr(super::ios::finger_tap_name(act)),
-                            );
-                        }
-                    })
-                    .response
-            },
-        );
+    }
+    super::finger_tap_rows::draw(ui, s, rows, ctx.taps_kept);
+    if rows.ios {
         setting_row(
             ui,
             s,
@@ -150,7 +94,16 @@ pub(super) fn draw_controls_sections(
         rows,
         &["mouse_mode"],
         "Mouse mode",
-        "Automatic captures the mouse when a game takes it and gives you a desktop pointer drawn by this device when the PC shows its pointer; on PCs that can’t report their pointer it stays Captured. Pick Captured or Desktop pointer to keep one mode for every game.",
+        // The TV's app offers no Automatic.
+        if tv {
+            en(
+                "Captured passes on how far the mouse or remote moves, as games expect. Desktop pointer puts the PC’s pointer where you point, for the desktop and menus.",
+            )
+        } else {
+            en(
+                "Automatic captures the mouse when a game takes it and gives you a desktop pointer drawn by this device when the PC shows its pointer; on PCs that can’t report their pointer it stays Captured. Pick Captured or Desktop pointer to keep one mode for every game.",
+            )
+        },
         |ui, s| {
             // On a TV (webOS), Automatic falls back to Captured at runtime: show Captured or Desktop pointer only.
             let current = super::tv::effective_tv_mouse_mode(tv, s.mouse_mode);
@@ -176,6 +129,21 @@ pub(super) fn draw_controls_sections(
             response
         },
     );
+    rows.unused(s.mouse_mode == MouseMode::Automatic, || {
+        not_used_with(mouse_name(s.mouse_mode))
+    });
+    rows.unused(s.camera_drag_available(cfg!(target_os = "macos")), || {
+        not_used_with(tr("Ignore the Mac's pointer acceleration"))
+    });
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["right_drag_camera"],
+        "Capture mouse on right drag",
+        "In Automatic mode, hold the right mouse button to turn the camera, then release it to put the pointer back. Turn this on if the camera spins too fast in games that keep the pointer visible.",
+        |ui, s| toggle(ui, &mut s.right_drag_camera),
+    );
     rows.group(en("Touch & mouse"));
     setting_row(
         ui,
@@ -195,9 +163,9 @@ pub(super) fn draw_controls_sections(
         |ui, s| toggle(ui, &mut s.pointer_region_lock),
     );
     // Automatic moves the PC's pointer as Captured does while a game holds it.
-    if s.mouse_mode == MouseMode::Absolute {
-        unused_with(rows, mouse_name(s.mouse_mode));
-    }
+    rows.unused(s.mouse_mode != MouseMode::Absolute, || {
+        not_used_with(mouse_name(s.mouse_mode))
+    });
     setting_row(
         ui,
         s,
@@ -230,10 +198,36 @@ pub(super) fn draw_controls_sections(
         ui,
         s,
         rows,
-        &["native_touchpad"],
+        &["native_touchpad", "exclusive_trackpad"],
         "Native touchpad gestures",
-        "Send multi-finger touchpad gestures directly to Windows (scrolling and 3/4-finger swipes). Falls back to mouse movement if unsupported.",
-        |ui, s| toggle(ui, &mut s.native_touchpad),
+        if cfg!(target_os = "macos") {
+            en(
+                "Send trackpad gestures to a compatible PC. Exclusive keeps swipes on the PC while the mouse is captured, except for gestures macOS reserves.",
+            )
+        } else {
+            en(
+                "With a desktop pointer, one finger moves this device's pointer and two or more go to the PC, for scrolling and 3/4-finger swipes. With a captured mouse, every finger goes to the PC. A PC that takes no touchpad fingers gets a mouse as before.",
+            )
+        },
+        |ui, s| {
+            if !cfg!(target_os = "macos") {
+                return toggle(ui, &mut s.native_touchpad);
+            }
+            let mut choice = (s.native_touchpad, s.native_touchpad && s.exclusive_trackpad);
+            let current = choice;
+            let response = Combo::from_id_salt("trackpad-gestures")
+                .selected_text(tr(trackpad_name(choice)))
+                .show_ui(ui, |ui| {
+                    for each in [(false, false), (true, false), (true, true)] {
+                        ui.selectable_value(&mut choice, each, tr(trackpad_name(each)));
+                    }
+                })
+                .response;
+            if choice != current {
+                (s.native_touchpad, s.exclusive_trackpad) = choice;
+            }
+            response
+        },
     );
     rows.group(en("Keyboard"));
     setting_row(
@@ -242,7 +236,7 @@ pub(super) fn draw_controls_sections(
         rows,
         &["keyboard_follows_text_fields"],
         "Auto-open keyboard for text fields",
-        "Automatically opens the on-screen keyboard when a text box is focused on the PC and closes it afterward. Requires PC support.",
+        "Opens the on-screen keyboard when you reach a text box on the PC by touch or with a controller, not after a mouse click or typing, and closes it afterward. Requires PC support.",
         |ui, s| toggle(ui, &mut s.keyboard_follows_text_fields),
     );
     setting_row(
@@ -311,7 +305,7 @@ pub(super) fn draw_controls_sections(
             )
         } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
             en(
-                "Send system shortcuts like Command+Tab and the Command key to the PC instead of this device. In full screen only captures them when full screen. macOS keeps some system shortcuts (such as Command+Tab) on this device; those cannot be captured.",
+                "Send system shortcuts like Command+W and the Command key to the PC instead of this device. In full screen only captures them when full screen. iOS keeps some system shortcuts (such as Command+Tab) on this device; those cannot be captured.",
             )
         } else if video_driver() == "wayland" {
             en(
@@ -354,7 +348,7 @@ pub(super) fn draw_controls_sections(
         target_os = "ios",
         target_os = "tvos"
     )) {
-        rows.unused(!s.swap_macos_modifiers, || {
+        rows.applies(!s.swap_macos_modifiers, || {
             trf("Not used with {}", &[&tr("Swap Command and Option keys")])
         });
     }
@@ -397,16 +391,51 @@ pub(super) fn draw_controls_sections(
             "Smart routes shortcuts like Ctrl+C and Alt+Tab to the remote PC while keeping window and Nightjar shortcuts local. Pick Remote to send almost everything to the PC, or Local to keep desktop shortcuts on this device.",
         ),
         |ui, s| {
-            Combo::from_id_salt("work-shortcut-mode")
-                .selected_text(tr(s.work_shortcut_mode.label()))
-                .show_ui(ui, |ui| {
-                    for mode in crate::config::WorkShortcutMode::ALL {
-                        ui.selectable_value(&mut s.work_shortcut_mode, mode, tr(mode.label()));
-                    }
-                })
-                .response
+            widgets::choice(
+                ui,
+                "work-shortcut-mode",
+                &mut s.work_shortcut_mode,
+                crate::config::WorkShortcutMode::ALL,
+                |v| tr(v.label()),
+            )
         },
     );
+    // The PC keyboard is the same for every PC and game, so a layer has no rows for it.
+    if !layered {
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["pc_keyboard_function_keys"],
+            en("Show function keys"),
+            en(
+                "Esc and F1–F12 on the on-screen PC keyboard. When off, the other keys are larger and Esc moves to the number row or beside Ctrl.",
+            ),
+            |ui, s| toggle(ui, &mut s.pc_keyboard_function_keys),
+        );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["pc_keyboard_number_row"],
+            en("Show number row"),
+            en(
+                "Numbers and symbols above the letters of the on-screen PC keyboard. When off, the other keys are larger and Backspace moves to the end of the bottom letter row.",
+            ),
+            |ui, s| toggle(ui, &mut s.pc_keyboard_number_row),
+        );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["pc_keyboard_navigation_keys"],
+            en("Show navigation keys and arrows"),
+            en(
+                "Arrows, Home, End, Page Up, Page Down and Delete on the on-screen PC keyboard. When off, the other keys are larger.",
+            ),
+            |ui, s| toggle(ui, &mut s.pc_keyboard_navigation_keys),
+        );
+    }
     if cfg!(any(
         target_os = "macos",
         target_os = "ios",
@@ -424,6 +453,30 @@ pub(super) fn draw_controls_sections(
             |ui, s| toggle(ui, &mut s.swap_macos_modifiers),
         );
     }
+    if cfg!(target_os = "macos") {
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["shift_wheel_vertical"],
+            en("Keep the mouse wheel vertical with Shift"),
+            en(
+                "macOS scrolls sideways while Shift is held. Turn on for games that use Shift with the mouse wheel; programs on the PC then decide what Shift and the wheel do.",
+            ),
+            |ui, s| toggle(ui, &mut s.shift_wheel_vertical),
+        );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["raw_mouse"],
+            en("Ignore the Mac's pointer acceleration"),
+            en(
+                "macOS moves the pointer further the faster the mouse moves, which makes aiming in a game uneven. Turn on to send the mouse's own motion; the Mac's tracking speed no longer applies then, so set the speed on the PC or in the game.",
+            ),
+            |ui, s| toggle(ui, &mut s.raw_mouse),
+        );
+    }
 
     rows.section(ui, en("Audio"));
     setting_row(
@@ -434,17 +487,25 @@ pub(super) fn draw_controls_sections(
         "Audio channels",
         "Choose Stereo for headphones or two speakers, or 5.1/7.1/7.1.4 surround if your speakers and PC support it.",
         |ui, s| {
+            let current = super::tv::audio_channels(tv, s.audio);
             Combo::from_id_salt("audio")
-                .selected_text(audio_name(s.audio))
+                .selected_text(audio_name(current))
                 .show_ui(ui, |ui| {
                     for channels in [
                         AudioChannels::Stereo,
                         AudioChannels::Surround51,
                         AudioChannels::Surround71,
                     ] {
-                        ui.selectable_value(&mut s.audio, channels, audio_name(channels));
+                        // More than the TV plays is not on its list.
+                        if super::tv::audio_channels(tv, channels) == channels
+                            && ui
+                                .selectable_label(current == channels, audio_name(channels))
+                                .clicked()
+                        {
+                            s.audio = channels;
+                        }
                     }
-                    if (crate::platform_hooks::hooks().offers_714)() {
+                    if (crate::platform_hooks::hooks().offers_714)(&s.audio_output_device) {
                         ui.selectable_value(
                             &mut s.audio,
                             AudioChannels::Surround714,
@@ -454,6 +515,15 @@ pub(super) fn draw_controls_sections(
                 })
                 .response
         },
+    );
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["spatial_sound"],
+        "Spatial sound",
+        "Puts surround sound around you on headphones: this device does it if it can, otherwise your PC. Applies to the next stream.",
+        |ui, s| toggle(ui, &mut s.spatial_sound),
     );
     setting_row(
         ui,
@@ -529,14 +599,13 @@ pub(super) fn draw_controls_sections(
         "Echo cancellation",
         "Prevents stream audio from echoing back into your microphone. Automatic turns off for headphones; pick On if echo persists.",
         |ui, s| {
-            Combo::from_id_salt("mic-echo-cancel")
-                .selected_text(tr(s.mic_echo_cancel.label()))
-                .show_ui(ui, |ui| {
-                    for mode in crate::config::MicEcho::ALL {
-                        ui.selectable_value(&mut s.mic_echo_cancel, mode, tr(mode.label()));
-                    }
-                })
-                .response
+            widgets::choice(
+                ui,
+                "mic-echo-cancel",
+                &mut s.mic_echo_cancel,
+                crate::config::MicEcho::ALL,
+                |v| tr(v.label()),
+            )
         },
     );
     setting_row(
@@ -599,20 +668,13 @@ pub(super) fn draw_controls_sections(
             "Auto adapts between explosions and rhythm; Game emphasizes bass impacts; Music emphasizes beats.",
             |ui, s| {
                 use nightjar_policy::audio_haptics::SceneMode as S;
-                Combo::from_id_salt("audio-haptics-scene")
-                    .selected_text(tr(super::ios::audio_haptics_scene_name(
-                        s.audio_haptics_scene,
-                    )))
-                    .show_ui(ui, |ui| {
-                        for mode in S::ALL {
-                            ui.selectable_value(
-                                &mut s.audio_haptics_scene,
-                                mode,
-                                tr(super::ios::audio_haptics_scene_name(mode)),
-                            );
-                        }
-                    })
-                    .response
+                widgets::choice(
+                    ui,
+                    "audio-haptics-scene",
+                    &mut s.audio_haptics_scene,
+                    S::ALL,
+                    |v| tr(super::ios::audio_haptics_scene_name(v)),
+                )
             },
         );
         setting_row(
@@ -624,20 +686,13 @@ pub(super) fn draw_controls_sections(
             "Choose whether audio-to-haptics plays on this device, connected controllers, or both.",
             |ui, s| {
                 use nightjar_policy::audio_haptics::OutputTarget as T;
-                Combo::from_id_salt("audio-haptics-target")
-                    .selected_text(tr(super::ios::audio_haptics_target_name(
-                        s.audio_haptics_target,
-                    )))
-                    .show_ui(ui, |ui| {
-                        for target in T::ALL {
-                            ui.selectable_value(
-                                &mut s.audio_haptics_target,
-                                target,
-                                tr(super::ios::audio_haptics_target_name(target)),
-                            );
-                        }
-                    })
-                    .response
+                widgets::choice(
+                    ui,
+                    "audio-haptics-target",
+                    &mut s.audio_haptics_target,
+                    T::ALL,
+                    |v| tr(super::ios::audio_haptics_target_name(v)),
+                )
             },
         );
         setting_row(
@@ -706,6 +761,7 @@ pub(super) fn draw_controls_sections(
         "Mutes stream playback on this device while keeping microphone forwarding and PC audio active.",
         |ui, s| toggle(ui, &mut s.mute_audio),
     );
+    rows.applies(!s.mute_audio, || not_used_with(tr("Mute audio")));
     setting_row(
         ui,
         s,
@@ -724,18 +780,43 @@ pub(super) fn draw_controls_sections(
         "Receive uncompressed PCM audio from the PC (~1.5 Mbps stereo, up to 6 Mbps for 7.1). Leave off on slow networks; requires PC support.",
         |ui, s| toggle(ui, &mut s.audio_passthrough),
     );
+    rows.applies(!s.mute_audio, || not_used_with(tr("Mute audio")));
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["sound_buffer"],
+        "Sound buffer",
+        "Leave on Automatic. If sound still crackles, try 40 ms, then more. A larger buffer delays the sound. Applies to the next stream.",
+        |ui, s| {
+            use nightjar_policy::audio_reserve::SoundBuffer;
+            widgets::choice(
+                ui,
+                "sound-buffer",
+                &mut s.sound_buffer,
+                SoundBuffer::ALL,
+                super::rows::sound_buffer_name,
+            )
+        },
+    );
 
     rows.section(ui, en("Streaming"));
-    setting_row(
+    let modes = super::tv::overlay_modes(tv);
+    let overlay_row = setting_row(
         ui,
         s,
         rows,
         &["overlay", "overlay_mode"],
         "Performance overlay",
-        "Displays live stream stats. Compact shows one line (FPS, ping, loss); Statistics and Debug show full diagnostics.",
+        if modes.len() > 1 {
+            en("Compact shows fps, ping and packet loss. Statistics and Debug show more detail.")
+        } else {
+            en("Shows live stream stats, such as frame rate, ping and lost frames, over the game.")
+        },
         |ui, s| {
+            let current = super::tv::overlay_mode(tv, s.overlay_mode);
             let shown = if s.overlay {
-                tr(s.overlay_mode.label())
+                tr(current.label())
             } else {
                 tr("Off")
             };
@@ -745,9 +826,9 @@ pub(super) fn draw_controls_sections(
                     if ui.selectable_label(!s.overlay, tr("Off")).clicked() {
                         s.overlay = false;
                     }
-                    for mode in crate::config::OverlayMode::ALL {
+                    for &mode in modes {
                         if ui
-                            .selectable_label(s.overlay && s.overlay_mode == mode, tr(mode.label()))
+                            .selectable_label(s.overlay && current == mode, tr(mode.label()))
                             .clicked()
                         {
                             (s.overlay, s.overlay_mode) = (true, mode);
@@ -757,51 +838,9 @@ pub(super) fn draw_controls_sections(
                 .response
         },
     );
-    // Never left out: a PC's, game's or profile's settings can show the overlay for theirs.
-    rows.unused(s.overlay, || {
-        trf("Not used without {}", &[&tr("Performance overlay")])
-    });
-    setting_row(
-        ui,
-        s,
-        rows,
-        &["overlay_position"],
-        "Overlay position",
-        "Screen corner for the performance overlay.",
-        |ui, s| {
-            Combo::from_id_salt("overlay-position")
-                .selected_text(tr(s.overlay_position.label()))
-                .show_ui(ui, |ui| {
-                    for corner in crate::config::OverlayCorner::ALL {
-                        ui.selectable_value(&mut s.overlay_position, corner, tr(corner.label()));
-                    }
-                })
-                .response
-        },
-    );
-    rows.unused(s.overlay, || {
-        trf("Not used without {}", &[&tr("Performance overlay")])
-    });
-    setting_row(
-        ui,
-        s,
-        rows,
-        &["overlay_opacity"],
-        "Overlay opacity",
-        "Lower it to see more of the game through the overlay and soften it on OLED screens; text gets harder to read over bright scenes. 100% keeps the usual look.",
-        |ui, s| {
-            slider(
-                ui,
-                &mut s.overlay_opacity,
-                nightjar_policy::overlay::OPACITY,
-                5.0,
-                percent,
-                |rail| rail.step_by(5.0),
-                |field| field.suffix("%"),
-            )
-        },
-    );
-    rows.always();
+    if overlay_row.is_some() && s.overlay && !tv && !cfg!(target_os = "ios") {
+        super::super::stream_hud::preview(ui, s, ctx.ui_zoom);
+    }
     // A PC's own page tests that PC; the main settings test the paired one chosen. Every
     // paired PC has ping, jitter and loss; the speed where it has a test (`network_test`).
     if let Some(pc) = network_test_pc(connection_pcs, *test_pc) {
@@ -839,6 +878,65 @@ pub(super) fn draw_controls_sections(
             },
         );
     }
+    if rows.commands_offered {
+        rows.group(en("Commands"));
+        let command_field = |ui: &mut Ui, id: Id, value: &mut String| {
+            ui.scope(|ui| {
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, *OUTLINE_VARIANT);
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .id(id)
+                        .desired_width(ui.available_width().min(320.0))
+                        .char_limit(nightjar_policy::client_commands::MAX_COMMAND_CHARS)
+                        .font(regular(text::BODY))
+                        .hint_text(tr("Not set")),
+                )
+            })
+            .inner
+        };
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["client_command_start"],
+            "Start command",
+            "Runs on this computer just before the stream starts, as typed, with your own rights. It only delays the launch when Wait until finished is on, and a failure never stops the stream.",
+            |ui, s| {
+                command_field(
+                    ui,
+                    Id::unique("client command start"),
+                    &mut s.client_command_start,
+                )
+            },
+        );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["client_command_end"],
+            "End command",
+            "Runs on this computer when the stream ends for good, including after a failed start. Reconnects and resolution changes do not run it; if Nightjar crashes, it runs at the next start.",
+            |ui, s| {
+                command_field(
+                    ui,
+                    Id::unique("client command end"),
+                    &mut s.client_command_end,
+                )
+            },
+        );
+        rows.applies(!s.client_command_start.trim().is_empty(), || {
+            trf("Not used without {}", &[&tr("Start command")])
+        });
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["client_command_wait"],
+            "Wait until finished",
+            "Waits up to 10 seconds for the start command before starting the game, off by default. A command still running after that keeps running.",
+            |ui, s| toggle(ui, &mut s.client_command_wait),
+        );
+    }
     rows.group(en("Connection"));
     setting_row(
         ui,
@@ -859,14 +957,9 @@ pub(super) fn draw_controls_sections(
         |ui, s| {
             let current = Roaming::from_saved(s.client_roaming, s.roaming_metered);
             let mut choice = current;
-            let response = Combo::from_id_salt("roaming")
-                .selected_text(tr(roaming_name(current)))
-                .show_ui(ui, |ui| {
-                    for each in Roaming::ALL {
-                        ui.selectable_value(&mut choice, each, tr(roaming_name(each)));
-                    }
-                })
-                .response;
+            let response = widgets::choice(ui, "roaming", &mut choice, Roaming::ALL, |v| {
+                tr(roaming_name(v))
+            });
             if choice != current {
                 (s.client_roaming, s.roaming_metered) = choice.to_saved();
             }
@@ -926,15 +1019,22 @@ pub(super) fn draw_controls_sections(
         "Prevents Wi-Fi power saving from batching video frames into stutters by filling quiet gaps with tiny packets. Slightly increases Wi-Fi battery use; requires PC support.",
         |ui, s| toggle(ui, &mut s.wifi_keepawake),
     );
+    // webOS polls all PCs with the device preference, even when older settings
+    // contain a per-PC override. The other launchers support per-PC control.
+    rows.when(!layered || !rows.tv || rows.apple_tv);
     setting_row(
         ui,
         s,
         rows,
         &["internet_play"],
         "Play over the internet",
-        "Connect to your PC from outside your home network without port forwarding. Connect once on your home network first.",
+        "Connect to your PC from outside your home network without port forwarding. First connect once at home or through a VPN.",
         |ui, s| toggle(ui, &mut s.internet_play),
     );
+    rows.always();
+    if !layered {
+        super::private_networks::show(ui, s, rows);
+    }
     setting_row(
         ui,
         s,
@@ -950,13 +1050,87 @@ pub(super) fn draw_controls_sections(
         rows,
         &["hide_connection_warnings"],
         "Hide connection warnings",
-        "Hides in-stream poor connection banners once your network is already tuned.",
+        "Hides notices during a stream, such as a poor connection or a setting this stream could not use. Turn off to see them when something looks or sounds wrong.",
         |ui, s| toggle(ui, &mut s.hide_connection_warnings),
     );
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["stream_tips"],
+        "Stream tips",
+        "Nightjar can apply tips to settings on Auto and offer Undo on Home. You decide whether to apply other tips. Measurements stay on this device and are deleted when you turn this off.",
+        |ui, s| toggle(ui, &mut s.stream_tips),
+    );
     rows.group("");
-    // Never left out: a PC's, game's or profile's settings can show the overlay for theirs.
-    rows.unused(s.overlay, || {
+    // The second screen's Control Center can show the overlay without saving it.
+    rows.applies(s.overlay || s.dual_screen, || {
         trf("Not used without {}", &[&tr("Performance overlay")])
+    });
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["overlay_position"],
+        "Overlay position",
+        "Screen corner for the performance overlay.",
+        |ui, s| {
+            widgets::choice(
+                ui,
+                "overlay-position",
+                &mut s.overlay_position,
+                crate::config::OverlayCorner::ALL,
+                |v| tr(v.label()),
+            )
+        },
+    );
+    rows.applies(s.overlay || s.dual_screen, || {
+        trf("Not used without {}", &[&tr("Performance overlay")])
+    });
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["overlay_size"],
+        "Overlay size",
+        "Automatic keeps it small but readable. Choose a larger size if you sit farther away.",
+        |ui, s| {
+            let on = crate::ui::viewport_scale::overlay_size_here(ui.ctx(), tv);
+            let list = Combo::from_id_salt("overlay-size");
+            overlay_size_list(ui, list, &mut s.overlay_size, on)
+        },
+    );
+    rows.applies(s.overlay || s.dual_screen, || {
+        trf("Not used without {}", &[&tr("Performance overlay")])
+    });
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["overlay_panel_opacity"],
+        "Overlay opacity",
+        "Lower it to see more of the game through the overlay and soften it on OLED screens; text gets harder to read over bright scenes. At 100% nothing shines through.",
+        |ui, s| {
+            slider(
+                ui,
+                &mut s.overlay_panel_opacity,
+                nightjar_policy::overlay::OPACITY,
+                5.0,
+                percent,
+                |rail| rail.step_by(5.0),
+                |field| field.suffix("%"),
+            )
+        },
+    );
+    rows.always();
+    let compact =
+        super::tv::overlay_mode(rows.tv, s.overlay_mode) == crate::config::OverlayMode::Compact;
+    rows.applies(s.overlay && compact || s.dual_screen, || {
+        if s.overlay {
+            not_used_with(tr(s.overlay_mode.label()))
+        } else {
+            trf("Not used without {}", &[&tr("Performance overlay")])
+        }
     });
     setting_row(
         ui,
@@ -986,8 +1160,7 @@ pub(super) fn draw_controls_sections(
         "Mirror the stream onto a connected second screen (audio and controllers stay on the main screen). Requires PC support.",
         |ui, s| toggle(ui, &mut s.dual_screen),
     );
-    // Never left out: a PC's, game's or profile's settings can turn Dual screen mode on for theirs.
-    rows.unused(s.dual_screen, || {
+    rows.applies(s.dual_screen, || {
         trf("Not used without {}", &[&tr("Dual screen mode")])
     });
     let own_size = tr("Second screen’s own size");
@@ -1002,7 +1175,10 @@ pub(super) fn draw_controls_sections(
             let shown = if s.second_screen_width == 0 {
                 own_size.to_owned()
             } else {
-                format!("{}x{}", s.second_screen_width, s.second_screen_height)
+                trf(
+                    "{} × {}",
+                    &[&s.second_screen_width, &s.second_screen_height],
+                )
             };
             Combo::from_id_salt("second-screen-resolution")
                 .selected_text(shown)
@@ -1010,7 +1186,7 @@ pub(super) fn draw_controls_sections(
                     let mut v = (s.second_screen_width, s.second_screen_height);
                     ui.selectable_value(&mut v, (0, 0), own_size);
                     for (w, h) in SECOND_SCREEN_RESOLUTIONS {
-                        ui.selectable_value(&mut v, (w, h), format!("{w}x{h}"));
+                        ui.selectable_value(&mut v, (w, h), format!("{w} × {h}"));
                     }
                     (s.second_screen_width, s.second_screen_height) = v;
                 })
@@ -1042,14 +1218,9 @@ pub(super) fn draw_controls_sections(
             "Theme",
             "Choose app appearance: System matches your OS, Light stays bright, Dark uses dark surfaces, and OLED black uses pure black.",
             |ui, s| {
-                Combo::from_id_salt("theme")
-                    .selected_text(tr(s.theme.label()))
-                    .show_ui(ui, |ui| {
-                        for theme in crate::config::Theme::ALL {
-                            ui.selectable_value(&mut s.theme, theme, tr(theme.label()));
-                        }
-                    })
-                    .response
+                widgets::choice(ui, "theme", &mut s.theme, crate::config::Theme::ALL, |v| {
+                    tr(v.label())
+                })
             },
         );
         setting_row(
@@ -1080,7 +1251,13 @@ pub(super) fn draw_controls_sections(
             rows,
             &["open_on_start", "console_home"],
             "Startup screen",
-            "Choose what opens at launch: Home, PC list, or a cancelable 3-second countdown to launch your last or favorite game.",
+            if super::tv::starts_games(tv) {
+                en(
+                    "Choose what opens at launch: Home, PC list, or a cancelable 3-second countdown to launch your last or favorite game.",
+                )
+            } else {
+                en("Choose what opens at launch: Home with your games, or the list of your PCs.")
+            },
             |ui, s| {
                 let current = start_screen(s);
                 let mut choice = current;
@@ -1089,10 +1266,13 @@ pub(super) fn draw_controls_sections(
                     .selected_text(name(current))
                     .show_ui(ui, |ui| {
                         // A chosen game is on the list once a game was chosen.
-                        for each in StartScreen::ALL.into_iter().filter(|each| {
-                            *each != StartScreen::Chosen
-                                || open_game.is_some()
-                                || current == StartScreen::Chosen
+                        for each in StartScreen::ALL.into_iter().filter(|each| match each {
+                            StartScreen::Home | StartScreen::Pcs => true,
+                            _ if !super::tv::starts_games(tv) => false,
+                            StartScreen::Last => true,
+                            StartScreen::Chosen => {
+                                open_game.is_some() || current == StartScreen::Chosen
+                            }
                         }) {
                             ui.selectable_value(&mut choice, each, name(each));
                         }
@@ -1210,6 +1390,38 @@ pub(super) fn draw_controls_sections(
                 button
             },
         );
+        rows.action("backup_and_sync");
+        setting_row(
+            ui,
+            s,
+            rows,
+            &[],
+            "Save a backup",
+            "To move to another computer: settings, PCs, profiles and shortcuts in one file, protected by a password.",
+            |ui, _| {
+                let button = quiet_button(ui, "Save backup");
+                if button.clicked() {
+                    commands.push(Command::Backup);
+                }
+                button
+            },
+        );
+        rows.action("backup_restore");
+        setting_row(
+            ui,
+            s,
+            rows,
+            &[],
+            "Restore a backup",
+            "Brings over what Nightjar saved on another Windows, Linux or Mac computer. Backups from Android don’t fit here.",
+            |ui, _| {
+                let button = quiet_button(ui, "Choose file");
+                if button.clicked() {
+                    commands.push(Command::ChooseBackup);
+                }
+                button
+            },
+        );
         if self_updates {
             setting_row(
                 ui,
@@ -1288,6 +1500,15 @@ pub(super) fn draw_controls_sections(
             "Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.",
             |ui, s| toggle(ui, &mut s.home_artwork),
         );
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["games_outside"],
+            "Show games outside Nightjar",
+            "Your PCs’ games appear in this device’s own search, where a tap opens its page. Their names stay on this device. A PIN lock turns this off.",
+            |ui, s| toggle(ui, &mut s.games_outside),
+        );
         // iPhone Duo only: folded, the bar fills the strip beside the camera and has no choice of side.
         if crate::ui::safe_area::duo(ui.ctx()).is_some() {
             setting_row(
@@ -1321,7 +1542,7 @@ pub(super) fn draw_controls_sections(
                             ui.spacing_mut().item_spacing.x = gap;
                             let mut side = |ui: &mut Ui, name: &str, right: bool| {
                                 let chosen = s.duo_rail_right == right;
-                                let tone = if chosen { Tone::Selected } else { Tone::Chip };
+                                let tone = if chosen { Tone::Selected } else { Tone::Quiet };
                                 let mut response = button_at_least(
                                     ui,
                                     None,
@@ -1437,11 +1658,19 @@ pub(super) fn draw_controls_sections(
                         format!("{}%", crate::config::nearest_zoom(zoom))
                     }
                 };
+                let window = crate::ui::window_size(ui.ctx());
+                let chosen = crate::config::nearest_zoom(s.ui_zoom);
+                let shown = crate::ui::viewport_scale::fitted(chosen, || window);
                 Combo::from_id_salt("ui-zoom")
-                    .selected_text(name(s.ui_zoom))
+                    .selected_text(if shown == chosen {
+                        name(s.ui_zoom)
+                    } else {
+                        trf("{0}%, here {1}%", &[&chosen, &shown])
+                    })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut s.ui_zoom, 0, name(0));
-                        for step in UI_ZOOM_STEPS {
+                        let offered = |step: &u32| crate::ui::viewport_scale::offers(*step, window);
+                        for step in UI_ZOOM_STEPS.into_iter().filter(offered) {
                             ui.selectable_value(&mut s.ui_zoom, step, name(step));
                         }
                     })
@@ -1465,22 +1694,17 @@ pub(super) fn draw_controls_sections(
             "Reduce motion",
             "Disable menu animations and transitions, or follow your system preference.",
             |ui, s| {
-                Combo::from_id_salt("reduce-motion")
-                    .selected_text(reduce_motion_name(s.reduce_motion))
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            ReduceMotion::System,
-                            ReduceMotion::Reduce,
-                            ReduceMotion::Full,
-                        ] {
-                            ui.selectable_value(
-                                &mut s.reduce_motion,
-                                mode,
-                                reduce_motion_name(mode),
-                            );
-                        }
-                    })
-                    .response
+                widgets::choice(
+                    ui,
+                    "reduce-motion",
+                    &mut s.reduce_motion,
+                    [
+                        ReduceMotion::System,
+                        ReduceMotion::Reduce,
+                        ReduceMotion::Full,
+                    ],
+                    reduce_motion_name,
+                )
             },
         );
     }
@@ -1581,7 +1805,7 @@ fn draw_wake_relay_row(
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(tr("Wake relay actions"))
-                    .font(regular(text::CAPTION))
+                    .font(regular(text::LABEL))
                     .color(ON_SURFACE_VARIANT),
             );
             ui.add_space(space::S);

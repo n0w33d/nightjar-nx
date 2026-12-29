@@ -13,6 +13,8 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.preference.PreferenceManager;
+import android.text.Layout;
+import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.util.AttributeSet;
@@ -30,6 +32,7 @@ import androidx.core.graphics.ColorUtils;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.binding.input.ControllerAxisMap;
 import com.limelight.binding.input.ControllerTestModel;
 import com.limelight.nvstream.input.ControllerPacket;
@@ -211,8 +214,16 @@ public final class ControllerStudioCardView extends FrameLayout {
 
     // Real focusable >=48 dp Rumble Test button + bounded hardware rumble backend.
     private final MaterialButton rumbleButton;
+    /** The buttons' part of the card, their margins included. */
+    private int footerHeight;
+    /** Leads to the page where the controller moves no menu; only the settings' card has it. */
+    @Nullable private GlassButton testButton;
+    /** What that button is for, where a wide card has room for it beside the buttons. */
+    private android.widget.TextView testWords;
     private RumbleBackend rumbleBackend = new PlatformRumbleBackend();
     @Nullable private InputDevice explicitRumbleDevice;
+    private boolean usbSelected;
+    @Nullable private Runnable usbRumble;
     private boolean hardwareRumbleActive;
     private final Runnable stopHardwareRumbleTask = this::stopHardwareRumble;
 
@@ -236,6 +247,10 @@ public final class ControllerStudioCardView extends FrameLayout {
     private String[] badges;
     private int hint;
     private String caption, deadzoneTitle, readout;
+    private StaticLayout captionLayout;
+    private String cachedCaption;
+    private int cachedCaptionWidth = -1;
+    private float cachedCaptionTextSize = -1f;
     private int lastButtons = -1;
     private boolean highContrast;
     private boolean reducedMotion;
@@ -267,13 +282,23 @@ public final class ControllerStudioCardView extends FrameLayout {
         updateInput();
     }
 
-    public void showUsbMappings(int vendorId, int productId) {
+    /** USB output and its stop timer belong to the tester, just like its individual motor buttons. */
+    public void showUsbMappings(int vendorId, int productId, @Nullable Runnable rumble) {
+        usbSelected = true;
+        usbRumble = rumble;
         input.selectUsb(vendorId, productId);
         refreshRumbleButtonState();
         updateInput();
     }
 
+    /** Previews what a stream of this PC or game gets, instead of the main mapping. */
+    public void setMapScope(ControllerMapLayers.Scope scope) {
+        input.mapScope = scope;
+    }
+
     public void showMappings(String deviceKey) {
+        usbSelected = false;
+        usbRumble = null;
         input.reload(deviceKey);
         refreshRumbleButtonState();
         updateInput();
@@ -298,16 +323,44 @@ public final class ControllerStudioCardView extends FrameLayout {
         refreshRumbleButtonState();
     }
 
+    /** Puts the button that starts the controller test into the card, before the rumble test. */
+    public void setOnTest(Runnable open) {
+        testButton = (GlassButton) android.view.LayoutInflater.from(getContext())
+                .inflate(R.layout.settings_button_main, this, false);
+        testButton.setId(R.id.controller_studio_test);
+        testButton.setText(R.string.controller_test_open);
+        testButton.setOnClickListener(v -> open.run());
+        addView(testButton, 0);
+        testWords = new android.widget.TextView(getContext());
+        testWords.setText(R.string.controller_test_try);
+        androidx.core.widget.TextViewCompat.setTextAppearance(testWords, R.style.TextAppearance_Nightjar_Label);
+        testWords.setTextColor(mutedColor);
+        testWords.setMaxLines(2);
+        addView(testWords);
+    }
+
+    /** Left and right go between the two buttons: the settings take an unused left as the way back to their sections. */
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (super.dispatchKeyEvent(event)) return true;
+        if (testButton == null || event.getAction() != KeyEvent.ACTION_DOWN || !event.hasNoModifiers()) return false;
+        boolean stacked = testButton.getBottom() <= rumbleButton.getTop();
+        View left = testButton.getLeft() < rumbleButton.getLeft() ? testButton : rumbleButton;
+        View right = left == testButton ? rumbleButton : testButton;
+        if (stacked) return false;
+        if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_RIGHT && left.hasFocus()) return right.requestFocus();
+        return event.getKeyCode() == KeyEvent.KEYCODE_DPAD_LEFT && right.hasFocus() && left.requestFocus();
+    }
+
     /** Refreshes the Rumble Test button label and accessibility state after controller changes. */
     public void refreshRumbleButtonState() {
         InputDevice target = resolveRumbleDevice();
-        boolean supported = target != null && rumbleBackend.supportsRumble(target);
+        boolean supported = usbRumble != null || target != null && rumbleBackend.supportsRumble(target);
         rumbleButton.setText(supported
                 ? R.string.controller_studio_rumble_test
                 : R.string.controller_studio_rumble_visual_only);
         if (supported) {
             rumbleButton.setContentDescription(getResources().getString(R.string.controller_studio_rumble_test));
-        } else if (target != null) {
+        } else if (usbSelected || target != null) {
             rumbleButton.setContentDescription(
                     getResources().getString(R.string.controller_studio_rumble_unsupported_a11y));
         } else {
@@ -330,6 +383,7 @@ public final class ControllerStudioCardView extends FrameLayout {
 
     @Nullable
     private InputDevice resolveRumbleDevice() {
+        if (usbSelected) return null;
         if (explicitRumbleDevice != null && !explicitRumbleDevice.isVirtual()) {
             return explicitRumbleDevice;
         }
@@ -359,7 +413,9 @@ public final class ControllerStudioCardView extends FrameLayout {
         rumbleEndMs = now + RUMBLE_DURATION_MS;
         refreshRumbleButtonState();
         InputDevice target = resolveRumbleDevice();
-        if (target != null && rumbleBackend.vibrate(target, HARDWARE_RUMBLE_MS)) {
+        if (usbRumble != null) {
+            usbRumble.run();
+        } else if (target != null && rumbleBackend.vibrate(target, HARDWARE_RUMBLE_MS)) {
             hardwareRumbleActive = true;
             postDelayed(stopHardwareRumbleTask, HARDWARE_RUMBLE_MS + 40L);
         } else {
@@ -629,8 +685,7 @@ public final class ControllerStudioCardView extends FrameLayout {
         dashedPaint.setStyle(Paint.Style.STROKE);
         dashedPaint.setStrokeCap(Paint.Cap.ROUND);
         dashedPaint.setPathEffect(new android.graphics.DashPathEffect(new float[] {4f * dp, 3f * dp}, 0f));
-        textPaint.setTypeface(AppTheme.uiTypeface(context, true,
-                android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)));
+        textPaint.setTypeface(AppTheme.strongFace(context));
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
 
         rumbleButton = new MaterialButton(context, null, R.attr.nightjarButtonTonalStyle);
@@ -643,6 +698,9 @@ public final class ControllerStudioCardView extends FrameLayout {
         rumbleButton.setMinHeight(minTouch);
         rumbleButton.setMinimumHeight(minTouch);
         rumbleButton.setOnClickListener(v -> triggerRumblePreview());
+        // Its focus ring stands outside it.
+        setClipChildren(false);
+        setClipToPadding(false);
         addView(rumbleButton, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
 
         resolveThemeColors();
@@ -826,7 +884,8 @@ public final class ControllerStudioCardView extends FrameLayout {
                 faces, stickDeadzonePercent, triggerDeadzonePercent);
         if (stickOuterDeadzonePercent > 0) {
             summary += ", " + getResources().getString(R.string.title_seekbar_stick_outer_deadzone)
-                    + " " + stickOuterDeadzonePercent + "%";
+                    + " " + java.text.NumberFormat.getPercentInstance(
+                            getResources().getConfiguration().locale).format(stickOuterDeadzonePercent / 100.0);
         }
         setContentDescription(caption + ". " + summary);
     }
@@ -864,7 +923,20 @@ public final class ControllerStudioCardView extends FrameLayout {
                 MeasureSpec.makeMeasureSpec(innerAvailW, MeasureSpec.AT_MOST),
                 MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
         int buttonH = Math.max(minTouch, rumbleButton.getMeasuredHeight());
-        float footerDp = (buttonH / dp) + 18f;
+        if (testButton != null) {
+            testButton.measure(
+                    MeasureSpec.makeMeasureSpec(innerAvailW, MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            int testH = Math.max(minTouch, testButton.getMeasuredHeight());
+            boolean row = buttonsShareARow(innerAvailW);
+            buttonH = row ? Math.max(buttonH, testH) : buttonH + buttonGap() + testH;
+            int room = innerAvailW - testButton.getMeasuredWidth() - rumbleButton.getMeasuredWidth() - 3 * buttonGap();
+            testWords.setVisibility(row && room >= 180 * dp ? VISIBLE : INVISIBLE);
+            testWords.measure(MeasureSpec.makeMeasureSpec(Math.max(0, room), MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(buttonH, MeasureSpec.AT_MOST));
+        }
+        footerHeight = buttonH + Math.round(18 * dp);
+        float footerDp = footerHeight / dp;
 
         boolean wide = width >= Math.round(520 * dp);
         boolean tv = ControlCenterCards.television(getContext());
@@ -880,8 +952,46 @@ public final class ControllerStudioCardView extends FrameLayout {
             scaled = Math.max(base, Math.min(scaled, screenHeight * 0.44f));
         }
         scaled += (fontScale - 1f) * (wide ? 80f : 104f);
+        StaticLayout captionMeasured = captionLayout(innerAvailW);
+        if (captionMeasured.getLineCount() > 1) {
+            float singleLine = captionMeasured.getLineBottom(0) - captionMeasured.getLineTop(0);
+            float extraPx = Math.max(0f, captionMeasured.getHeight() - singleLine);
+            scaled += extraPx / dp;
+        }
         int desiredHeight = Math.round(scaled * dp);
         setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec));
+    }
+
+    private StaticLayout captionLayout(int widthPx) {
+        String text = caption == null ? "" : caption;
+        int w = Math.max(1, widthPx);
+        float size = 13 * sp;
+        if (captionLayout != null
+                && cachedCaptionWidth == w
+                && cachedCaptionTextSize == size
+                && text.equals(cachedCaption)) {
+            return captionLayout;
+        }
+        textPaint.setTextSize(size);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        captionLayout = StaticLayout.Builder.obtain(text, 0, text.length(), textPaint, w)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setMaxLines(2)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .setIncludePad(false)
+                .build();
+        cachedCaption = text;
+        cachedCaptionWidth = w;
+        cachedCaptionTextSize = size;
+        return captionLayout;
+    }
+
+    private int buttonGap() {
+        return getResources().getDimensionPixelSize(R.dimen.space_s);
+    }
+
+    private boolean buttonsShareARow(int width) {
+        return testButton.getMeasuredWidth() + buttonGap() + rumbleButton.getMeasuredWidth() <= width;
     }
 
     @Override
@@ -896,12 +1006,30 @@ public final class ControllerStudioCardView extends FrameLayout {
         int padX = Math.round((8f + 14f) * dp);
         int cardBottom = h - Math.round(10f * dp);
         int innerBottom = cardBottom - Math.round(10f * dp);
+        boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        int beforeRumble = 0;
+        if (testButton != null) {
+            int tw = testButton.getMeasuredWidth();
+            int th = Math.max(minTouch, testButton.getMeasuredHeight());
+            boolean row = buttonsShareARow(Math.max(0, w - 2 * padX));
+            int bottomEdge = row ? innerBottom
+                    : innerBottom - Math.max(minTouch, rumbleButton.getMeasuredHeight()) - buttonGap();
+            int tl = rtl ? w - padX - tw : padX;
+            testButton.layout(tl, bottomEdge - th, tl + tw, bottomEdge);
+            if (row) beforeRumble = tw + buttonGap();
+        }
         int bw = Math.min(Math.max(0, w - 2 * padX), rumbleButton.getMeasuredWidth());
         int bh = Math.max(minTouch, rumbleButton.getMeasuredHeight());
         int bt = Math.max(0, innerBottom - bh);
-        int bl = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? (w - padX - bw) : padX;
+        int bl = rtl ? (w - padX - beforeRumble - bw) : padX + beforeRumble;
         rumbleButton.layout(bl, bt, bl + bw, bt + bh);
         rumblePillRect.set(bl, bt, bl + bw, bt + bh);
+        if (testButton != null && testWords.getVisibility() == VISIBLE) {
+            int ww = testWords.getMeasuredWidth(), wh = testWords.getMeasuredHeight();
+            int wl = rtl ? bl - 2 * buttonGap() - ww : bl + bw + 2 * buttonGap();
+            int wt = bt + (bh - wh) / 2;
+            testWords.layout(wl, wt, wl + ww, wt + wh);
+        }
     }
 
     private boolean stepAnimations(long now, boolean reduced) {
@@ -1056,9 +1184,6 @@ public final class ControllerStudioCardView extends FrameLayout {
         canvas.drawRoundRect(cardRect, radius, radius, strokePaint);
 
         float innerPad = 14 * dp;
-        textPaint.setTextSize(13 * sp);
-        float captionY = cardRect.top + innerPad - textPaint.ascent();
-        float contentTop = captionY + textPaint.descent() + 8 * dp;
 
         // Live right-aligned numeric stick/trigger telemetry pill in the header when active.
         String liveTelemetry = buildLiveTelemetry();
@@ -1082,18 +1207,22 @@ public final class ControllerStudioCardView extends FrameLayout {
             telemetryReserve = pillW + 8 * dp;
         }
 
+        float availCaptionW = Math.max(0, cardRect.width() - 2 * innerPad - telemetryReserve);
+        StaticLayout layout = captionLayout(Math.round(availCaptionW));
         textPaint.setTextSize(13 * sp);
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setColor(lastButtons == 0 && !isRumblePreviewActive() ? ink : accentInk);
-        float availCaptionW = Math.max(0, cardRect.width() - 2 * innerPad - telemetryReserve);
-        String line = TextUtils.ellipsize(caption, textPaint, availCaptionW, TextUtils.TruncateAt.END).toString();
-        canvas.drawText(line, cardRect.left + innerPad, captionY, textPaint);
+        canvas.save();
+        canvas.translate(cardRect.left + innerPad, cardRect.top + innerPad);
+        layout.draw(canvas);
+        canvas.restore();
+        float headerBottom = cardRect.top + innerPad + layout.getHeight();
+        if (liveTelemetry != null) headerBottom = Math.max(headerBottom, pillRect.bottom);
+        float contentTop = headerBottom + 8 * dp;
 
         boolean wide = cardRect.width() >= 500 * dp;
         int dividerColor = highContrast ? rim : ColorUtils.setAlphaComponent(ink, 0x16);
-        float footerReserve = rumbleButton.getHeight() > 0
-                ? (rumbleButton.getHeight() + 18 * dp)
-                : innerPad;
+        float footerReserve = rumbleButton.getHeight() > 0 ? footerHeight : innerPad;
         float contentBottom = Math.max(contentTop + 40 * dp, cardRect.bottom - footerReserve);
         if (wide) {
             float split = cardRect.left + cardRect.width() * 0.54f;

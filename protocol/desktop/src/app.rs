@@ -6,15 +6,19 @@
 
 use super::*;
 
+pub(crate) mod backup;
 mod command;
 mod control;
 mod control_center;
 mod launch;
 mod launch_probe;
 mod launcher;
+mod magnifier;
 mod overlay;
 mod renderer;
 mod session;
+mod split;
+mod tips;
 mod win_renderer;
 
 pub(crate) use launch::*;
@@ -23,6 +27,7 @@ pub(crate) use launcher::*;
 pub(crate) use overlay::*;
 pub(crate) use renderer::*;
 pub(crate) use session::*;
+pub(crate) use split::*;
 
 /// The name of app `app` on `host`: its entry in the PC's list, else its game in the PC's library.
 fn app_name_of(host: &hosts::Host, app: i32) -> Option<String> {
@@ -70,6 +75,8 @@ impl App {
     pub(crate) fn save_for_next_run(&mut self) {
         self.save_edits();
         self.save_hosts_and_place();
+        // It has logged why.
+        let _ = self.store.finish_saves();
     }
 
     pub(crate) fn should_sync_wake_relay(
@@ -135,6 +142,7 @@ impl App {
             s.mcp_human_takeover_cooldown_ms,
             s.mcp_max_actions_per_sec,
             s.mcp_spectator_virtual_display,
+            s.mcp_troubleshooting_enabled,
         );
         if sig == self.mcp_settings_sig {
             return;
@@ -149,42 +157,77 @@ impl App {
     }
 
     fn apply_mcp_bridge_config(&mut self) {
-        let mut cfg = self.launcher.settings.mcp_guard_config();
-        if self.mcp_bridge_cli.allow_control {
-            cfg.enabled = true;
-        }
-        if let Some(bridge) = self.mcp_bridge.as_ref() {
-            let held = bridge.update_config(cfg);
-            if !held.is_empty()
-                && let Some((streaming, _)) = self.streaming.as_mut()
-            {
-                streaming.release_agent_held(&held);
-                streaming.raise_all_keys();
-                streaming.needs_redraw = true;
-            }
-            self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Ready;
-        } else if cfg.enabled
-            || self.mcp_bridge_cli.enabled
-            || self.mcp_bridge_cli.allow_control
-            || self.mcp_bridge_cli.allow_dev
+        let (held, status) = mcp_bridge::follow(
+            &mut self.mcp_bridge,
+            &self.launcher.settings,
+            &self.mcp_bridge_cli,
+            &self.waker,
+        );
+        if !held.is_empty()
+            && let Some((streaming, _)) = self.streaming.as_mut()
         {
-            match mcp_bridge::McpBridge::start_with_options(
-                cfg,
-                self.mcp_bridge_cli.allow_dev,
-                self.mcp_bridge_cli.socket.as_deref(),
-                self.waker.clone(),
-            ) {
-                Ok(bridge) => {
-                    self.mcp_bridge = Some(bridge);
-                    self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Ready;
-                }
-                Err(e) => {
-                    eprintln!("nightjar: MCP bridge failed to start: {e}");
-                    self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Failed(e);
-                }
+            streaming.release_agent_held(&held);
+            streaming.raise_all_keys();
+            streaming.needs_redraw = true;
+        }
+        if self.mcp_bridge.is_none() {
+            // Nothing keeps these current any more.
+            self.launcher.assist = ui::AssistView::default();
+            self.overlay.agent_hud = None;
+            self.overlay.agent_banner_rect = None;
+            let _ = self.overlay.reset_agent_banner_all();
+        }
+        self.launcher.mcp_bridge_status = status;
+    }
+
+    /// Keeps the AI troubleshooting card current and tells the player when an assistant waits
+    /// for an answer.
+    pub(crate) fn sync_assist(&mut self) {
+        let view = match self.mcp_bridge.as_ref() {
+            Some(bridge) => match bridge.assist().view(self.assist_viewed) {
+                Some(view) => view,
+                None => return,
+            },
+            None => return,
+        };
+        self.assist_viewed = Some(Instant::now());
+        let notice = view.new_since(&self.launcher.assist);
+        self.launcher.assist = view;
+        let Some(notice) = notice else {
+            return;
+        };
+        match self.streaming.as_mut() {
+            Some((streaming, _)) => streaming.add_toast(tr(notice)),
+            None => self.launcher.toast(tr(notice)),
+        }
+    }
+
+    /// The player's click on the AI troubleshooting card.
+    pub(crate) fn assist_click(&mut self, click: &ui::AssistClick) {
+        let Some(bridge) = self.mcp_bridge.as_ref() else {
+            return;
+        };
+        let store = &self.store;
+        let mut saved = None;
+        let done = bridge
+            .assist()
+            .click(click, &self.launcher.settings, |next| {
+                store.save_settings(&next).map_err(|e| e.to_string())?;
+                saved = Some(next);
+                Ok(())
+            });
+        if let Some(settings) = saved {
+            self.launcher.settings = settings;
+            // The rest of a save: what else follows the settings.
+            self.command(ui::Command::SaveSettings);
+        }
+        match done {
+            Ok(()) if matches!(click, ui::AssistClick::Apply(_) | ui::AssistClick::Undo(_)) => {
+                self.launcher
+                    .toast(tr("Saved. It counts from the next stream."));
             }
-        } else {
-            self.launcher.mcp_bridge_status = ui::McpBridgeStatus::Stopped;
+            Ok(()) => {}
+            Err(refusal) => self.launcher.toast(ui::assist_refusal(&refusal)),
         }
     }
 
@@ -258,10 +301,33 @@ impl App {
         self.window_changed = true;
     }
 
+    /// Runs the end command of every stream, launch or pending replacement this process still
+    /// holds, so a graceful exit counts as an end; a killed process leaves its note instead.
+    fn finish_client_commands(&mut self) {
+        if let Some((streaming, _)) = self.streaming.as_ref() {
+            streaming.plan.client_commands.end();
+        }
+        if let Some(split) = &self.split {
+            split.finish_client_commands();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(plan) = &self.recovery.pending_reconnect {
+            plan.client_commands.end();
+        }
+        if let Some(plan) = self.pending_replace.as_ref() {
+            plan.client_commands.end();
+        }
+        if let Some(commands) = self.pending_client_commands.as_ref() {
+            commands.end();
+        }
+        self.attempts.finish_client_commands();
+    }
+
     pub(crate) fn shutdown(&mut self) {
         // Remove the tray icon, stop any active controller test rumble, and release the UI
         // feedback audio stream immediately before shutdown/SDL_Quit so no orphan icon, stuck
         // rumble motor, or dangling SDL audio stream stays behind.
+        self.finish_client_commands();
         self.pads.stop_rumble();
         self.work.shutdown();
         self.tray.destroy();
@@ -303,6 +369,8 @@ impl App {
             self.push_teardown(ended);
         }
         self.save_hosts_and_place();
+        // It has logged why.
+        let _ = self.store.finish_saves();
         self.pads.close_all();
         self.hdr_cal_painter.release();
         self.gui.destroy();
@@ -406,8 +474,7 @@ impl App {
     }
 
     pub(crate) fn save_hosts(&mut self) {
-        if let Err(e) = self.host_store.save_records(&self.hosts.records()) {
-            eprintln!("nightjar: saving hosts failed: {e}");
+        if save_hosts(&self.store, &self.hosts).is_err() {
             self.save_failed();
         }
     }
@@ -490,10 +557,11 @@ impl App {
     /// Shows a link the system opened with Nightjar, once nothing else is in the way: a stream
     /// (this runs only between them), a stream being started, an open dialog or the PIN screen.
     fn open_waiting_link(&mut self) {
-        if self.launch_pending() || !self.launcher.can_open_link() {
-            return;
-        }
-        let Some(link) = self.links.take() else {
+        let Some(link) = crate::play_link::take_waiting_link(
+            &self.links,
+            !self.launch_pending() && self.launcher.can_open_link(),
+            || self.busy_for_play_link(),
+        ) else {
             return;
         };
         // SAFETY: window calls on the main thread with a live window.
@@ -504,7 +572,16 @@ impl App {
             }
             SDL_RaiseWindow(self.window);
         }
-        self.launcher.open_link(&link);
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        if let Some(destination) = crate::apple_page_link::Destination::parse(&link) {
+            self.open_apple_page(destination);
+            return;
+        }
+        if rubylight_protocol::play_uri::PlayUri::is_link(&link) {
+            self.open_play_link(&link);
+        } else {
+            self.launcher.open_link(&link);
+        }
     }
 
     /// Add PC's camera closed with something: a pairing code pairs at once, as Add PC's pasted link
@@ -532,6 +609,68 @@ impl App {
         self.added = Some((id, self.launcher.screen, Instant::now() + ADDED_WAIT));
     }
 
+    /// PC `id` has paired. If that began with "Pair again" on another card, it takes its place, once
+    /// it is known to be that PC.
+    pub(crate) fn paired_again(&mut self, id: u64) {
+        let asked = self.pair_again;
+        let Some((old, _)) = asked.filter(|(_, new)| self.hosts.canonical_id(*new) == id) else {
+            return;
+        };
+        self.pair_again = None;
+        if self.hosts.answers_at_address_of(id, old) {
+            self.take_over_soon(old, id);
+        }
+    }
+
+    /// PC `id` takes the place of the card `old` once [`Self::take_over_step`] knows it is that PC.
+    pub(crate) fn take_over_soon(&mut self, old: u64, id: u64) {
+        self.taking_over = Some((old, id, Instant::now() + ADAPTERS_WAIT));
+    }
+
+    /// Puts a PC that was paired again in the place of its old card. It waits for the PC's network
+    /// adapters, because another PC can have the same name; one without the native API, which has no
+    /// list of them, is taken by its name. Whether anything changed on screen.
+    pub(crate) fn take_over_step(&mut self) -> bool {
+        let Some((old, id, until)) = self.taking_over else {
+            return false;
+        };
+        let id = self.hosts.canonical_id(id);
+        // A settings page holds a copy that is saved when it closes, over what moves here.
+        if let Screen::HostSettings(open) | Screen::AppSettings(open) = self.launcher.screen
+            && [old, id].contains(&self.hosts.canonical_id(open))
+        {
+            return false;
+        }
+        if self.hosts.adapters_unread(old, id) {
+            if Instant::now() < until {
+                return false;
+            }
+            if self
+                .hosts
+                .get(id)
+                .is_none_or(hosts::Host::may_list_adapters)
+            {
+                // The read failed or never came, so this can be another PC: both cards stay, and
+                // "Pair again" compares them once more.
+                self.taking_over = None;
+                return false;
+            }
+        }
+        self.taking_over = None;
+        let replaced = replace_host(
+            &mut self.hosts,
+            &self.store,
+            &mut self.launcher.recents,
+            &mut self.launcher.favourites,
+            &mut self.launcher.open_game,
+            (old, id),
+        );
+        if replaced.is_err() {
+            self.save_failed();
+        }
+        true
+    }
+
     /// Starts pairing with a PC added by its address once it answers, as Android and webOS do, or
     /// says that nothing answered. Whether anything changed on screen.
     pub(crate) fn pair_added_step(&mut self) -> bool {
@@ -541,7 +680,9 @@ impl App {
         let id = self.hosts.canonical_id(id);
         let step = added_step(
             self.hosts.get(id).map(|pc| (pc.reach, pc.paired())),
-            self.hosts.identity().is_none() || self.hosts.polling_seq(id).is_some(),
+            self.hosts.identity().is_none()
+                || self.hosts.polling_seq(id).is_some()
+                || self.hosts.beside_waiting(id),
             self.launcher.screen == page
                 && !self.start_waits()
                 && self.launcher.can_open_link()
@@ -552,6 +693,9 @@ impl App {
             AddedStep::Wait => return false,
             AddedStep::Pair => self.command(Command::Pair(id)),
             AddedStep::NoAnswer => {
+                // Another listed PC can stand for the new card by now.
+                self.pair_again
+                    .take_if(|(_, new)| self.hosts.canonical_id(*new) == id);
                 let answered = self
                     .hosts
                     .list
@@ -561,7 +705,13 @@ impl App {
                 self.launcher
                     .toast(no_answer_text(error, cfg!(target_os = "ios"), answered));
             }
-            AddedStep::Done => {}
+            // It may be a PC that was paired all along and only now found at this address.
+            AddedStep::Done => {
+                if self.hosts.get(id).is_some_and(hosts::Host::paired) {
+                    self.hosts.refresh_native(id, true);
+                    self.paired_again(id);
+                }
+            }
         }
         self.added = None;
         step != AddedStep::Done
@@ -596,6 +746,8 @@ impl App {
 
 /// How long a PC added by its address may take to answer and still be paired on its own.
 const ADDED_WAIT: Duration = Duration::from_secs(15);
+/// How long a PC that was paired again may take to list its network adapters.
+const ADAPTERS_WAIT: Duration = Duration::from_secs(10);
 
 /// What a PC just added by its address needs next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -642,9 +794,7 @@ fn no_answer_text(error: Option<&str>, ios: bool, answered: bool) -> String {
 
 /// Saves the PC list, logging a failure (the caller tells the player once: [`App::save_failed`]).
 pub(crate) fn save_hosts(store: &config::Store, hosts: &Hosts) -> std::io::Result<()> {
-    let saved = nightjar_core::hosts::HostStore::open(store.dir())
-        .with_read_only(store.is_read_only())
-        .save_records(&hosts.records());
+    let saved = store.save_hosts(&hosts.records());
     if let Err(e) = &saved {
         eprintln!("nightjar: saving hosts failed: {e}");
     }
@@ -679,7 +829,7 @@ pub(crate) fn rename_host(
     Ok(())
 }
 
-/// Forgets a PC: its saved library, covers, recent games and favourites go with it.
+/// Forgets a PC: its saved library, covers, chosen pictures, recent games and favourites go with it.
 pub(crate) fn remove_host(
     hosts: &mut Hosts,
     store: &config::Store,
@@ -694,11 +844,37 @@ pub(crate) fn remove_host(
         .filter(|id| !id.is_empty())
     {
         crate::hosts::hub_cache::clear_host_cache(store.dir(), &unique_id);
+        let forget = |pictures: &ChosenPictures| pictures.forget_host(&unique_id);
+        if let Err(e) = crate::pictures::change(hosts, store, forget) {
+            eprintln!("nightjar: a removed PC's chosen pictures stay: {e}");
+        }
         (*recents, *favourites) = store.forget_host(&unique_id, recents, favourites);
         *open_game = store.open_play().game;
     }
     hosts.remove(id);
     save_hosts(store, hosts)
+}
+
+/// Puts PC `new` in the place of `old`, which was set up again: the name given here, the settings,
+/// the chosen pictures, the recent games and the favourites go on there, and the old card goes. With
+/// another name of its own, `new` may be another PC, and both stay.
+pub(crate) fn replace_host(
+    hosts: &mut Hosts,
+    store: &config::Store,
+    recents: &mut Vec<config::Recent>,
+    favourites: &mut Vec<config::Favourite>,
+    open_game: &mut Option<config::OpenGame>,
+    (old, new): (u64, u64),
+) -> std::io::Result<()> {
+    let Some((from, to)) = hosts.take_over(old, new) else {
+        return Ok(());
+    };
+    let move_over = |pictures: &ChosenPictures| pictures.move_host(&from, &to);
+    if let Err(e) = crate::pictures::change(hosts, store, move_over) {
+        eprintln!("nightjar: chosen pictures did not move to the PC's new card: {e}");
+    }
+    let moved = store.move_games(&from, &to, recents, favourites);
+    remove_host(hosts, store, recents, favourites, open_game, old).and(moved)
 }
 
 /// Minimum analog stick magnitude on `LEFTX`/`LEFTY` that breaks an idle launcher out of
@@ -952,7 +1128,15 @@ impl PadPoll {
         interval.saturating_sub(now.saturating_duration_since(last))
     }
 
-    /// Marks that `SDL_UpdateJoysticks()` just ran.
+    /// One SDL poll serves both sides, at the cadence of the most recently used controller.
+    fn for_sides(main: (bool, u64), other: Option<(bool, u64)>) -> (bool, u64) {
+        match other {
+            Some((true, last)) => (true, main.1.max(last)),
+            _ => main,
+        }
+    }
+
+    /// Marks the time of an SDL poll or a request for one.
     pub(crate) fn polled(&mut self, now: Instant) {
         self.last_poll = Some(now);
     }
@@ -1003,14 +1187,14 @@ pub(crate) fn stream_sleep(duration: Duration, pad_wait: Option<Duration>) -> St
     }
 }
 
-pub(super) fn controllers_allowed_for(
-    s: &Streaming,
-    window: *mut SDL_Window,
-    background_controllers: bool,
-) -> bool {
+fn controllers_allowed_for(s: &Streaming, window: *mut SDL_Window) -> bool {
     // SAFETY: the window lives as long as the app.
     let focused = launcher::controllers_focused(unsafe { SDL_GetWindowFlags(window) });
-    s.sends_controllers() && !s.mic_only() && (focused || background_controllers)
+    s.sends_controllers() && !s.audio_only() && controller_focus_allows(&s.settings, focused)
+}
+
+fn controller_focus_allows(settings: &config::Settings, focused: bool) -> bool {
+    focused || settings.background_controllers
 }
 
 impl App {
@@ -1041,11 +1225,23 @@ impl App {
     /// focus (`nightjar#429`). When one opens, held buttons and sticks are let go as when the
     /// window loses its focus. Keyboard, mouse and sound stay as they are.
     pub(super) fn follow_steam_overlay(&mut self) {
-        if self.pads.connected_count() != 0 {
+        // Split screen: the other side's controllers go with this one's.
+        let mut other = self
+            .split
+            .as_mut()
+            .and_then(split::SplitScreen::other_with_pads);
+        if self.pads.connected_count() != 0
+            || other
+                .as_ref()
+                .is_some_and(|(_, pads)| pads.connected_count() != 0)
+        {
             handheld::overlay::watch(self.window);
         }
         if !handheld::overlay::take_opened() {
             return;
+        }
+        if let Some((other, pads)) = other.as_mut() {
+            other.controllers_lost(pads);
         }
         if let Some((streaming, _)) = self.streaming.as_mut() {
             streaming.controllers_lost(&mut self.pads);
@@ -1055,15 +1251,21 @@ impl App {
         }
     }
 
+    // SDL polls all open joysticks together, including those assigned to the other PC.
+    fn stream_pads_open(&self) -> bool {
+        !self.pads.pads.is_empty()
+            || self
+                .split
+                .as_ref()
+                .and_then(SplitScreen::other_with_sdl_pads)
+                .is_some()
+    }
+
     pub(super) fn stream_controllers_allowed(&self) -> bool {
         let Some((s, _)) = self.streaming.as_ref() else {
             return false;
         };
-        controllers_allowed_for(
-            s,
-            self.window,
-            self.launcher.settings.background_controllers,
-        )
+        controllers_allowed_for(s, self.window)
     }
 
     /// Local in-stream Nightjar UI (Control Center, PC keyboard, Radial Quick Wheel, Launch
@@ -1087,11 +1289,18 @@ impl App {
             || needs_visual_or_exit
     }
 
-    fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
-        let kind = SDL_EventType(unsafe { event.r#type });
-        if kind.0 == self.wake_event {
+    /// What every event from SDL's queue passes first, in the launcher and in a stream.
+    fn note_polled(&mut self, event: &SDL_Event) {
+        // SAFETY: reading the event type.
+        if unsafe { event.r#type } == self.wake_event {
             self.wake_relay_dirty = true;
         }
+        self.pads.note_joystick(event);
+    }
+
+    fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
+        let kind = SDL_EventType(unsafe { event.r#type });
+        self.note_polled(event);
         let pad_allowed = self.stream_controllers_allowed();
         let pad_event_active = pad_allowed
             && matches!(
@@ -1115,11 +1324,8 @@ impl App {
     }
 
     fn poll_launcher_event(&mut self, event: &SDL_Event) -> bool {
-        if unsafe { event.r#type } == self.wake_event {
-            self.wake_relay_dirty = true;
-        }
-        let controller_test =
-            self.launcher.screen == Screen::Controllers && self.launcher.controller_test;
+        self.note_polled(event);
+        let controller_test = self.launcher.controllers_captured();
         let woke = launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held());
         self.latency_input(event);
         self.handle_launcher_event(event);
@@ -1127,8 +1333,7 @@ impl App {
     }
 
     pub(crate) fn launcher_pad_poll_active(&self) -> bool {
-        self.ui_gamepad_enabled()
-            || (self.launcher.screen == Screen::Controllers && self.launcher.controller_test)
+        self.ui_gamepad_enabled() || self.launcher.controllers_captured()
     }
 
     /// Polls launcher events with adaptive joystick cadence instead of SDL's 1000 Hz wakeup.
@@ -1153,7 +1358,7 @@ impl App {
             }
             let queued = std::mem::take(&mut self.pending_ios_events);
             for event in queued {
-                let _ = self.poll_launcher_event(&event);
+                let _ = self.poll_launcher_event(event.event());
             }
             // SAFETY: non-blocking event drain inside UIKit's SDL_AppIterate callback.
             let mut event: SDL_Event = unsafe { std::mem::zeroed() };
@@ -1196,7 +1401,12 @@ impl App {
                 // instead of holding those records until the 16 ms UI tick.
                 let mut work_progressed = false;
                 if work_active {
-                    let media = self.work.poll_runtime_media_step();
+                    let ui_feedback = &mut self.ui_feedback;
+                    let media = self.work.poll_runtime_media_step_suspending(&mut || {
+                        if ui_feedback::ISOLATE_WORK_AUDIO {
+                            ui_feedback.suspend_for_stream();
+                        }
+                    });
                     if media.state_changed {
                         return true;
                     }
@@ -1241,6 +1451,32 @@ impl App {
         }
     }
 
+    /// One SDL update covers both sides. A Windows rescan with no open controllers can
+    /// take several frames, so let the existing input thread do that scan between presents.
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    fn poll_due_stream_pads(&mut self, now: Instant, pads_open: bool, pad_active: bool) -> bool {
+        if !self
+            .pad_poll
+            .next_in(now, pads_open, true, pad_active, true)
+            .is_zero()
+        {
+            return false;
+        }
+        self.pad_poll.polled(now);
+        #[cfg(target_os = "windows")]
+        if !pads_open
+            && self
+                .streaming
+                .as_ref()
+                .is_some_and(|(s, _)| s.direct_motion.request_pad_discovery())
+        {
+            return true;
+        }
+        // SAFETY: update on the main thread, including all polls of connected controllers.
+        unsafe { SDL_UpdateJoysticks() };
+        true
+    }
+
     /// Waits for stream events or the next present time, using `SDL_DelayNS` for sub-1.5 ms tails
     /// (and `SDL_DelayPrecise` only for Beam Race) with adaptive joystick polling.
     pub(super) fn wait_stream_events(
@@ -1256,11 +1492,13 @@ impl App {
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (wait, menu_frame, menu_visible);
-            let pads_open = !self.pads.pads.is_empty();
-            if self
-                .pad_poll
-                .next_in(now, pads_open, true, pad_active, true)
-                .is_zero()
+            let pads_open = self.stream_pads_open();
+            // Input that started this pass is read in it, before the next poll is due.
+            if crate::ios_main::take_pad_moved()
+                || self
+                    .pad_poll
+                    .next_in(now, pads_open, true, pad_active, true)
+                    .is_zero()
             {
                 // SAFETY: SDL joystick update on the main thread.
                 unsafe { SDL_UpdateJoysticks() };
@@ -1268,7 +1506,7 @@ impl App {
             }
             let queued = std::mem::take(&mut self.pending_ios_events);
             for event in queued {
-                let _ = self.poll_stream_event(&event);
+                let _ = self.poll_stream_event(event.event());
             }
             // SAFETY: non-blocking event drain inside UIKit's SDL_AppIterate callback.
             let mut event: SDL_Event = unsafe { std::mem::zeroed() };
@@ -1281,15 +1519,7 @@ impl App {
         // SAFETY: event calls on the main thread.
         unsafe {
             let mut event: SDL_Event = std::mem::zeroed();
-            let pads_open = !self.pads.pads.is_empty();
-            if self
-                .pad_poll
-                .next_in(now, pads_open, true, pad_active, true)
-                .is_zero()
-            {
-                SDL_UpdateJoysticks();
-                self.pad_poll.polled(now);
-            }
+            self.poll_due_stream_pads(now, self.stream_pads_open(), pad_active);
             let mut woke = false;
             while SDL_PollEvent(&mut event) {
                 woke |= self.poll_stream_event(&event);
@@ -1301,7 +1531,9 @@ impl App {
                 stream::Wait::Now => {}
                 stream::Wait::For(duration) => {
                     let repeat_in = self.nav_repeat.next(now);
-                    let repaint_in = if menu_visible {
+                    // `wait` knows when a redraw asked for already has its turn.
+                    let redraws = (self.streaming.as_ref()).is_some_and(|(s, _)| s.needs_redraw);
+                    let repaint_in = if menu_visible && !redraws {
                         self.gui.repaint_in(menu_frame)
                     } else {
                         None
@@ -1314,14 +1546,8 @@ impl App {
                         if remaining.is_zero() {
                             break;
                         }
-                        let pads_open = !self.pads.pads.is_empty();
-                        if self
-                            .pad_poll
-                            .next_in(now, pads_open, true, pad_active, true)
-                            .is_zero()
-                        {
-                            SDL_UpdateJoysticks();
-                            self.pad_poll.polled(now);
+                        let pads_open = self.stream_pads_open();
+                        if self.poll_due_stream_pads(now, pads_open, pad_active) {
                             while SDL_PollEvent(&mut event) {
                                 woke |= self.poll_stream_event(&event);
                             }
@@ -1356,15 +1582,7 @@ impl App {
                     }
                 }
             }
-            let after = Instant::now();
-            if self
-                .pad_poll
-                .next_in(after, !self.pads.pads.is_empty(), true, pad_active, true)
-                .is_zero()
-            {
-                SDL_UpdateJoysticks();
-                self.pad_poll.polled(after);
-            }
+            self.poll_due_stream_pads(Instant::now(), self.stream_pads_open(), pad_active);
             while SDL_PollEvent(&mut event) {
                 let _ = self.poll_stream_event(&event);
             }

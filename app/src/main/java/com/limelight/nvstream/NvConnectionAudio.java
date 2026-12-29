@@ -41,7 +41,7 @@ final class NvConnectionAudio {
     }
 
     static boolean microphoneWanted(PreferenceConfiguration prefs, NvApp app) {
-        return NightjarSessionJni.microphoneWanted(
+        return !app.isSpeakersOnly() && NightjarSessionJni.microphoneWanted(
                 prefs.enableMic, app.isMicOnly(), app.getRole() == NvApp.Role.REMOTE_MONITOR);
     }
 
@@ -321,13 +321,20 @@ final class NvConnectionAudio {
                     : context.getString(R.string.title_checkbox_audio_passthrough);
         }
 
-        void afterStart(Context context, NvConnectionListener listener) {
-            if (!wanted) return;
+        void afterStart(Context context, NvConnectionListener listener, AudioRenderer renderer, int channels) {
+            if (!wanted && channels <= 2) return;
             long[] stats = new long[MoonBridge.AUDIO_STATS_FIELDS];
             if (!MoonBridge.getAudioStreamStats(stats)) return;
             int message = fallbackMessage(stats[MoonBridge.AUDIO_STAT_CODEC]);
             if (message != 0) {
                 listener.audioPassthroughFallback(context.getString(message, asked(context)));
+            } else if (stats[MoonBridge.AUDIO_STAT_CODEC] == MoonBridge.AUDIO_CODEC_OPUS
+                    && renderer instanceof AndroidAudioRenderer output) {
+                int stereo = output.stereoOutputMessage(channels, MoonBridge.getHostDolby());
+                if (stereo != 0) {
+                    listener.audioPassthroughFallback(context.getString(stereo,
+                            context.getString(R.string.title_checkbox_audio_passthrough)));
+                }
             }
         }
     }
@@ -336,6 +343,11 @@ final class NvConnectionAudio {
             int channels, IntUnaryOperator playableCodecs) {
         // GameConnection selected this renderer after applying PC and game mute overrides.
         if (!prefs.audioPassthrough || app.getRole() == NvApp.Role.INPUT_ONLY || renderer instanceof SilentAudioRenderer) {
+            return new Passthrough(false, 0, 0);
+        }
+        // Passthrough goes past Android's own rendering, and sound the PC placed needs its mark on the track.
+        if (renderer instanceof AndroidAudioRenderer placed && placed.isSoundPlaced()) {
+            LimeLog.info("Audio passthrough: off for this stream, whose sound is placed around the player");
             return new Passthrough(false, 0, 0);
         }
         int selected = prefs.audioPassthroughCodec;

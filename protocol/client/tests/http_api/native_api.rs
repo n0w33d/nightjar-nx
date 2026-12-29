@@ -9,6 +9,7 @@ use super::{
 use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
 use nightjar_core::http::native_api::capabilities::Capabilities;
 use nightjar_core::http::native_api::error::{ApiError, ErrorBody, ErrorCode};
+use nightjar_core::http::native_api::frame_generation::FrameGenerationStatus;
 use nightjar_core::http::native_api::library::Library;
 use nightjar_core::http::native_api::monitor_switch::StreamDisplaysResponse;
 use nightjar_core::http::native_api::party_audio::PartyAudioState;
@@ -27,11 +28,13 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../native-api/tests/fixtures");
-const NAMES: [&str; 39] = [
+const NAMES: [&str; 42] = [
     "capabilities",
     "library",
+    "library_update",
     "session",
     "session_launcher",
+    "session_launch_step",
     "radeon",
     "settings_write",
     "error",
@@ -44,6 +47,7 @@ const NAMES: [&str; 39] = [
     "files",
     "folder_entries",
     "folders",
+    "frame_generation",
     "pairing_requests",
     "power",
     "update",
@@ -93,12 +97,14 @@ fn the_hosts_fixtures_parse_and_write_back() {
     let library: Library = round_trip("library");
     assert_eq!(library.games.len(), 2);
     assert!(library.games[1].running && library.games[1].game_id.is_none());
+    let _: nightjar_core::http::native_api::library::UpdateReply = round_trip("library_update");
     let session: Session = round_trip("session");
     assert_eq!(
         (session.state, session.owner),
         (State::Suspended, Owner::You)
     );
     assert_eq!(session.actions.len(), 4);
+    let _: Session = round_trip("session_launch_step");
     let radeon: Radeon = round_trip("radeon");
     assert!(radeon.host_control && radeon.writable_now);
     let write: SettingsWrite = round_trip("settings_write");
@@ -119,6 +125,7 @@ fn the_hosts_fixtures_parse_and_write_back() {
     let _: AudioWrite = round_trip("audio_write");
     let _: PartyAudioState = round_trip("party_audio");
     let _: PrivacyCurtainStatus = round_trip("privacy_curtain");
+    let _: FrameGenerationStatus = round_trip("frame_generation");
     let _: StreamDisplaysResponse = round_trip("monitor_switch");
     let _: nightjar_core::http::native_api::workstation_agent::WorkstationAgentStatus =
         round_trip("workstation_agent");
@@ -194,6 +201,52 @@ fn error_body(code: ErrorCode, message: &str) -> String {
         error: ApiError::new(code, message),
     })
     .unwrap()
+}
+
+/// A library of 3,000 games is sent once while it stays the same.
+#[test]
+fn an_unchanged_library_is_not_sent_again() {
+    let games: Vec<_> = (0..3000)
+        .map(|at| {
+            json!({"install_id": format!("game-{at}"), "app_id": at + 1, "title": format!("Game {at}"),
+                   "running": false, "artwork": {"version": ""}})
+        })
+        .collect();
+    let body = json!({"revision": "r1", "games": games}).to_string();
+    let answers = std::sync::atomic::AtomicUsize::new(0);
+    let host = serve_tls(
+        host_identity(),
+        ServerOptions {
+            mandatory_client_cert: false,
+            read_body: true,
+            ignore_write_errors: false,
+        },
+        move |_, _, _| {
+            let held = answers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+            Reply {
+                status: if held { 304 } else { 200 },
+                content_type: "application/json; charset=utf-8",
+                cache_control: Some("no-store\r\nETag: \"one\""),
+                body: if held {
+                    Vec::new()
+                } else {
+                    body.clone().into_bytes()
+                },
+            }
+        },
+    );
+    let client = paired_client(&host);
+    let first = client.library().unwrap();
+    assert_eq!(first.library.games.len(), 3000);
+    assert_eq!(client.library().unwrap(), first);
+    // Another list than the one that is held is asked for in full.
+    client.library_with_unadded(true).unwrap();
+    let seen = host.seen.lock().unwrap();
+    let asked: Vec<bool> = seen
+        .iter()
+        .map(|request| request.head.contains("If-None-Match: \"one\"\r\n"))
+        .collect();
+    assert_eq!(asked, [false, true, false]);
 }
 
 #[test]
@@ -310,6 +363,28 @@ fn every_call_reaches_its_path_with_the_certificate_and_the_content_type() {
 }
 
 #[test]
+fn update_now_posts_the_games_install_id() {
+    let host = serve(|method, path, body| match (method, path) {
+        ("POST", "/api/native/v1/library/update") => {
+            let request: nightjar_core::http::native_api::library::UpdateRequest =
+                serde_json::from_slice(body).unwrap();
+            if request.install_id == "a" {
+                (200, fixture("library_update"))
+            } else {
+                (409, error_body(ErrorCode::HostInUse, "Hades is running."))
+            }
+        }
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+    assert!(client.update_game("a").unwrap().asked);
+    assert!(matches!(
+        client.update_game("b"),
+        Err(Error::Api { error, .. }) if error.code == ErrorCode::HostInUse
+    ));
+}
+
+#[test]
 fn resume_is_not_a_native_post() {
     let host = serve(|_, _, _| (500, String::new()));
     let client = paired_client(&host);
@@ -318,6 +393,72 @@ fn resume_is_not_a_native_post() {
         Err(Error::InvalidArgument(_))
     ));
     assert!(host.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_targeted_quit_or_restore_posts_the_players_game_to_its_own_route_once() {
+    use nightjar_core::http::native_api::session::GameTarget;
+    for (action, endpoint) in [
+        (ActionId::CloseGame, "/api/native/v1/session/quit-game"),
+        (ActionId::End, "/api/native/v1/session/restore-pc"),
+    ] {
+        let host = serve(move |method, path, body| {
+            assert_eq!((method, path), ("POST", endpoint));
+            let target: GameTarget = serde_json::from_slice(body).unwrap();
+            assert_eq!(
+                target.to_string(),
+                "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2"
+            );
+            (
+                409,
+                error_body(ErrorCode::NoSession, "The running game changed."),
+            )
+        });
+        let client = paired_client(&host);
+        let target = GameTarget::parse("42.30e6ba23-1050-46c1-8c28-994183afe3e0.2").unwrap();
+        let error = client
+            .session_action_for(action, Some(&target))
+            .unwrap_err();
+        assert_eq!(error.http_status(), Some(409));
+        assert!(matches!(
+            client.session_action_for(ActionId::Disconnect, Some(&target)),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(host.seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_separate_quit_names_the_stream_and_cannot_fall_back_to_close_game() {
+    use nightjar_core::http::native_api::session::GameTarget;
+    let mut game = GameTarget::for_stream(42, "30e6ba23-1050-46c1-8c28-994183afe3e0");
+    let expected = game.clone();
+    let host = serve(move |method, path, body| {
+        assert_eq!((method, path), ("POST", "/api/native/v1/session/quit-game"));
+        assert_eq!(
+            serde_json::from_slice::<GameTarget>(body).unwrap(),
+            expected
+        );
+        (
+            409,
+            error_body(ErrorCode::NoSession, "The running game changed."),
+        )
+    });
+    let client = paired_client(&host);
+    let error = client
+        .session_action_for(ActionId::CloseGame, Some(&game))
+        .unwrap_err();
+    assert_eq!(error.http_status(), Some(409));
+    assert!(matches!(
+        client.session_action_for(ActionId::End, Some(&game)),
+        Err(Error::InvalidArgument(_))
+    ));
+    game.returns = 1;
+    assert!(matches!(
+        client.session_action_for(ActionId::CloseGame, Some(&game)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(host.seen.lock().unwrap().len(), 1);
 }
 
 #[test]

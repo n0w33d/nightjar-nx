@@ -283,23 +283,26 @@ def estimate_weight(
     return weight
 
 
-def select_shard(
+def shard_inputs(
     test_files: dict[str, Path],
-    shard_idx: int,
-    shard_total: int,
     timing_map: dict[str, int],
     indirect_activity_tests: set[str] | None = None,
-) -> list[str]:
-    """Mirror TestShardPlanner.selectShard in client/app/build.gradle."""
-    weighted: list[tuple[str, int, set[int]]] = []
+) -> list[tuple[str, int, set[int]]]:
+    """Read each suite's weight and SDKs once per timing mode, independent of the shard count."""
+    return [
+        (rel, estimate_weight(rel, path, timing_map, indirect_activity_tests),
+         extract_config_sdks(path.read_text(encoding="utf-8")))
+        for rel, path in test_files.items()
+    ]
+
+
+def plan_shards(entries: list[tuple[str, int, set[int]]], shard_total: int) -> list[list[str]]:
+    """Mirror TestShardPlanner.selectShard, keeping all buckets from one pass."""
     sdk_candidates: dict[int, list[tuple[str, int, set[int]]]] = {}
-    for rel, path in test_files.items():
-        text = path.read_text(encoding="utf-8")
-        entry = (rel, estimate_weight(rel, path, timing_map, indirect_activity_tests), extract_config_sdks(text))
-        weighted.append(entry)
+    for entry in entries:
         for sdk in entry[2]:
             sdk_candidates.setdefault(sdk, []).append(entry)
-    weighted.sort(key=lambda item: (-item[1], item[0]))
+    weighted = sorted(entries, key=lambda item: (-item[1], item[0]))
     loads = [0] * shard_total
     counts = [0] * shard_total
     buckets: list[list[str]] = [[] for _ in range(shard_total)]
@@ -335,7 +338,7 @@ def select_shard(
         buckets[best].append(rel)
         loads[best] += weight
         counts[best] += 1
-    return sorted(buckets[shard_idx - 1])
+    return [sorted(bucket) for bucket in buckets]
 
 
 def partition_abis(abi_list: list[str], parallelism: int) -> list[list[str]]:
@@ -382,7 +385,24 @@ class WorkflowPhase2Tests(unittest.TestCase):
             s for s in build_job["steps"]
             if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/cache/save@")
         ]
-        self.assertEqual(len(save_steps), 2, f"{label}: expected separate dependency and build-cache saves")
+        if label.startswith("client/"):
+            self.assertEqual(len(save_steps), 2, f"{label}: expected separate dependency and build-cache saves")
+        else:
+            # One dependency cache for the three jobs, saved by the lint job with everything they need.
+            self.assertEqual(len(save_steps), 1, label)
+            keys = {name: _find_step(jobs[name], "gradle-cache")["with"]["key"] for name in ("build", "lint", "unit-tests")}
+            self.assertEqual(len(set(keys.values())), 1, keys)
+            steps = jobs["lint"]["steps"]
+            save = next(i for i, s in enumerate(steps) if "gradle-cache.outputs.cache-primary-key" in str(s.get("with")))
+            fill = steps[save - 1]
+            self.assertIn("--init-script gradle/download-dependencies.init.gradle", fill["run"])
+            self.assertEqual(fill["if"], steps[save]["if"])
+            self.assertFalse(any("cache/save@" in str(s.get("uses")) for s in jobs["unit-tests"]["steps"]))
+            # The Android images are a download, not a cache, and never from the rate-limited repository.
+            self.assertNotIn("robolectric", str([s.get("with") for s in jobs["unit-tests"]["steps"]]))
+            tests = next(s for s in jobs["unit-tests"]["steps"] if "-PtestShard" in s.get("run", ""))
+            self.assertEqual(tests["env"], {"NIGHTJAR_ROBOLECTRIC_MIRROR": "1"})
+            self.assertIn("System.getenv('NIGHTJAR_ROBOLECTRIC_MIRROR') == '1'", APP_BUILD_GRADLE.read_text(encoding="utf-8"))
         bc_save = next(s for s in save_steps if "build-cache-1" in s["with"]["path"])
         self.assertIn("github.ref == 'refs/heads/main'", bc_save["if"], label)
         self.assertIn("steps.gradle-buildcache.outputs.cache-primary-key", bc_save["with"]["key"], label)
@@ -391,11 +411,14 @@ class WorkflowPhase2Tests(unittest.TestCase):
         self.assertLess(build_job["steps"].index(prune), build_job["steps"].index(bc_save))
         self.assertIn("github.ref == 'refs/heads/main'", prune["if"])
         self.assertNotEqual(build_job.get("permissions", {}).get("actions"), "write")
-        cleanup = jobs["trim-cache"]
-        self.assertEqual(cleanup["permissions"], {"actions": "write"})
-        self.assertEqual(cleanup["needs"], "build")
-        self.assertIn("github.ref == 'refs/heads/main'", cleanup["if"])
-        self.assertFalse(any("uses" in step for step in cleanup["steps"]))
+        # Rubylight's trim-caches.yml does this for all of its workflows (tools/test_trim_caches.py).
+        self.assertEqual("trim-cache" in jobs, label.startswith("client/"))
+        if "trim-cache" in jobs:
+            cleanup = jobs["trim-cache"]
+            self.assertEqual(cleanup["permissions"], {"actions": "write"})
+            self.assertEqual(cleanup["needs"], "build")
+            self.assertIn("github.ref == 'refs/heads/main'", cleanup["if"])
+            self.assertFalse(any("uses" in step for step in cleanup["steps"]))
 
         for job_name in ("lint", "unit-tests"):
             job = jobs[job_name]
@@ -459,9 +482,7 @@ class WorkflowPhase2Tests(unittest.TestCase):
           esac
         }
         """
-        for path in (MIRROR_WORKFLOW, ROOT_WORKFLOW):
-            if not path.exists():
-                continue
+        for path in (MIRROR_WORKFLOW,):
             job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["trim-cache"]
             for key, deleted in ((entries[0]["key"], "2"), ("missing", ""), (entries[1]["key"], "")):
                 result = subprocess.run(
@@ -492,13 +513,16 @@ class WorkflowPhase2Tests(unittest.TestCase):
             self.skipTest("Rubylight root workflow absent in standalone mirror checkout")
         data = yaml.safe_load(ROOT_WORKFLOW.read_text(encoding="utf-8"))
         concurrency = data["concurrency"]
-        self.assertEqual(concurrency["group"], "nightjar-android-${{ github.ref }}")
+        self.assertEqual(
+            concurrency["group"],
+            "nightjar-android-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}",
+        )
         self.assertTrue(concurrency["cancel-in-progress"])
         self._assert_split_gradle_caches(data, ".github/workflows/nightjar-android.yml")
         self._assert_four_shards_and_pr_scoping(
             data,
             ".github/workflows/nightjar-android.yml",
-            full_expr="${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}",
+            full_expr="${{ github.event_name != 'pull_request' }}",
         )
 
 
@@ -552,6 +576,11 @@ class GradleScriptContractTests(unittest.TestCase):
         self.assertIn("    void buildSingleAbi(", cargo_section)
         self.assertNotRegex(cargo_section, r"(?m)^\s*private\s+")
 
+    def test_a_changed_engine_runs_the_tests_again(self):
+        # As a mere dependency its content is not in the tests' cache key: old results come back.
+        self.assertNotIn("dependsOn('buildHostNightjarCore')", self.text)
+        self.assertEqual(2, self.text.count(".inputs.files(tasks.named('buildHostNightjarCore'))"))
+
     def test_abi_partitioning_behavior(self):
         all_abis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
         self.assertEqual(partition_abis(["arm64-v8a"], 2), [["arm64-v8a"]])
@@ -573,9 +602,6 @@ class TestShardPlannerTests(unittest.TestCase):
                     result[rel] = path
         return result
 
-    def _discover_repo_tests(self) -> dict[str, Path]:
-        return {rel: path for rel, path in self._discover_repo_sources().items() if rel.endswith("Test")}
-
     def test_real_suite_partition_is_complete_disjoint_deterministic_and_balanced(self):
         all_sources = self._discover_repo_sources()
         test_files = {rel: path for rel, path in all_sources.items() if rel.endswith("Test")}
@@ -595,8 +621,11 @@ class TestShardPlannerTests(unittest.TestCase):
 
         timings = load_timing_map(CLIENT_ROOT / "app/test-shard-timings.properties")
         self.assertTrue(timings.keys() & test_files.keys())
+        measured = shard_inputs(test_files, timings, indirect_activity)
+        estimated = shard_inputs(test_files, {}, indirect_activity)
         for total in (1, 2, 3, 4):
-            shards = [select_shard(test_files, idx, total, timings, indirect_activity) for idx in range(1, total + 1)]
+            shards = plan_shards(measured, total)
+            self.assertEqual(len(shards), total)
             combined = [item for shard in shards for item in shard]
             self.assertEqual(len(combined), len(test_files), f"shard total={total}")
             self.assertEqual(set(combined), set(test_files.keys()), f"shard total={total}")
@@ -695,12 +724,10 @@ class TestShardPlannerTests(unittest.TestCase):
             all_sdks.update(extract_config_sdks(path.read_text(encoding="utf-8")))
         self.assertIn(26, all_sdks)
         self.assertIn(32, all_sdks)
-        reversed_files = dict(reversed(list(test_files.items())))
-        for timing_map in (timings, {}):
+        for entries, timing_map in ((measured, timings), (estimated, {})):
             for total in (2, 3, 4):
-                shards = [select_shard(test_files, idx, total, timing_map, indirect_activity)
-                          for idx in range(1, total + 1)]
-                self.assertEqual(shards[0], select_shard(reversed_files, 1, total, timing_map, indirect_activity))
+                shards = plan_shards(entries, total)
+                self.assertEqual(shards, plan_shards(entries[::-1], total))
                 shard1_sdks: set[int] = set()
                 for rel in shards[0]:
                     shard1_sdks.update(extract_config_sdks(test_files[rel].read_text(encoding="utf-8")))
@@ -712,7 +739,7 @@ class TestShardPlannerTests(unittest.TestCase):
 
         # Without measured runtimes, the heuristics also balance the number of Robolectric suites.
         for total in (2, 4):
-            shards = [select_shard(test_files, idx, total, {}, indirect_activity) for idx in range(1, total + 1)]
+            shards = plan_shards(estimated, total)
             robo_counts = [
                 sum(1 for r in s if classify_tier(test_files[r].read_text(encoding="utf-8"), r, indirect_activity) != "pure")
                 for s in shards
@@ -821,11 +848,11 @@ class TestShardPlannerTests(unittest.TestCase):
                 p = root / (Path(rel).name + ".java")
                 p.write_text(body + "\n", encoding="utf-8")
                 files[rel] = p
-            shard1 = select_shard(files, 1, 4, {})
+            all_shards = plan_shards(shard_inputs(files, {}), 4)
+            shard1 = all_shards[0]
             self.assertIn("com/limelight/RareOreoTest", shard1)
             self.assertIn("com/limelight/Rare32Test", shard1)
             self.assertIn("com/limelight/HeavyBTest", shard1)
-            all_shards = [select_shard(files, idx, 4, {}) for idx in range(1, 5)]
             self.assertEqual(set().union(*all_shards), set(files.keys()))
             self.assertEqual(sum(len(s) for s in all_shards), len(files))
 
@@ -869,8 +896,7 @@ class TestShardPlannerTests(unittest.TestCase):
             self.assertEqual(timings["com/limelight/BHeavyTest"], 44000)
             self.assertNotIn("com/limelight/IgnoredZero", timings)
 
-            shard1 = select_shard(files, 1, 2, timings)
-            shard2 = select_shard(files, 2, 2, timings)
+            shard1, shard2 = plan_shards(shard_inputs(files, timings), 2)
             # Heavy classes must be placed on opposite shards.
             self.assertNotEqual(
                 "com/limelight/AHeavyTest" in shard1,

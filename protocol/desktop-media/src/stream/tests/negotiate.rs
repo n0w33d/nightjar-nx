@@ -31,6 +31,30 @@ fn metered_limit_caps_fixed_auto_and_pyrowave_bitrates() {
 }
 
 #[test]
+fn the_pc_is_told_only_a_screen_rate_the_stream_runs_at() {
+    let told = |window_mode, display, kms| {
+        let settings = Settings {
+            window_mode,
+            ..Default::default()
+        };
+        screen_rate_x100(&settings, display, kms)
+    };
+    use config::WindowMode::{Borderless, Fullscreen, Windowed};
+    assert_eq!(told(Borderless, display(), false), 14390);
+    assert_eq!(told(Windowed, display(), false), 14390);
+    // Both switch the display to a mode picked later.
+    assert_eq!(told(Fullscreen, display(), false), 0);
+    assert_eq!(told(Borderless, display(), true), 0);
+    // The 60 Hz pacing assumes for a silent display is nobody's screen.
+    let silent = Display {
+        refresh_hz: 60.0,
+        refresh_reported: false,
+        ..display()
+    };
+    assert_eq!(told(Borderless, silent, false), 0);
+}
+
+#[test]
 fn native_mode_follows_the_display() {
     let (w, h, fps, kbps) = stream_mode(&Settings::default(), display());
     assert_eq!((w, h, fps), (2560, 1440, 144));
@@ -227,18 +251,14 @@ fn a_chosen_bitrate_below_pyrowaves_minimum_is_warned_in_the_settings() {
     };
     assert_eq!(
         pyrowave_bitrate_warning(&low, 1920, 1080, 60).as_deref(),
-        Some(
-            "Below the level where the project's test scenes kept detail for PyroWave: 187 Mbps or more at 1920x1080, 60 fps. Text and textures may lose detail; raise the bitrate or use HEVC or AV1."
-        )
+        Some("PyroWave may lose fine detail below 187 Mbps at 1920 × 1080 and 60 fps.")
     );
     let german = crate::strings::with_lang(crate::strings::Lang::De, || {
         pyrowave_bitrate_warning(&low, 1920, 1080, 60)
     });
     assert_eq!(
         german.as_deref(),
-        Some(
-            "PyroWave liegt unter dem Niveau, auf dem die Testbilder des Projekts Details behielten: 187 Mbit/s oder mehr bei 1920x1080, 60 fps. Text und Texturen können Details verlieren; erhöhe die Bitrate oder nutze HEVC oder AV1."
-        )
+        Some("PyroWave kann unter 187 Mbps bei 1920 × 1080 und 60 fps feine Details verlieren.")
     );
     assert_eq!(
         pyrowave_bitrate_warning(
@@ -300,14 +320,14 @@ fn a_pyrowave_link_notice_names_the_mode_the_rate_and_the_link() {
     let text = connect::pyrowave_link_text(&notice, 3840, 2160, 120);
     assert_eq!(
         text,
-        "PyroWave at 3840×2160, 120 fps asks for 1493 Mbps; that may be more than this link carries (900 Mbps). Lower the resolution or frame rate, or use HEVC or AV1."
+        "PyroWave at 3840 × 2160 and 120 fps needs 1493 Mbps, which may exceed your connection’s 900 Mbps."
     );
     let german = crate::strings::with_lang(crate::strings::Lang::De, || {
         connect::pyrowave_link_text(&notice, 3840, 2160, 120)
     });
     assert_eq!(
         german,
-        "PyroWave bei 3840×2160 mit 120 fps verlangt 1493 Mbps; das kann mehr sein, als diese Verbindung trägt (900 Mbps). Senke die Auflösung oder Bildrate oder nutze HEVC oder AV1."
+        "PyroWave braucht bei 3840 × 2160 und 120 fps 1493 Mbps. Das kann die 900 Mbps deiner Verbindung übersteigen."
     );
     // 1080p60 is far under the unknown link's cap, and a chosen rate above it is named too.
     assert_eq!(
@@ -329,7 +349,7 @@ fn the_pyrowave_minimum_notice_follows_the_bitrate_actually_sent() {
     assert_eq!(capped, 100_000);
     let notice = pyrowave_minimum_notice(capped, 1920, 1080, 60).expect("100 Mbps is below 187");
     assert!(
-        notice.contains("187 Mbps or more at 1920x1080, 60 fps"),
+        notice == "PyroWave may lose fine detail below 187 Mbps at 1920 × 1080 and 60 fps.",
         "{notice}"
     );
     let automatic_4k = start_bitrate(&Settings::default(), 3840, 2160, 240, true, 0);
@@ -902,7 +922,7 @@ fn a_codec_this_device_does_not_decode_is_told_with_the_one_streamed() {
     });
     assert_eq!(
         german.map(|(_, n)| n).as_deref(),
-        Some("Dieses Gerät decodiert HEVC nicht, daher nutzt Nightjar H.264.")
+        Some("Dieses Gerät dekodiert HEVC nicht, daher nutzt Nightjar H.264.")
     );
 }
 
@@ -972,7 +992,7 @@ fn packed_full_chroma_on_av1_that_streams_hevc_is_told() {
     assert_eq!(
         german.map(|(_, n)| n).as_deref(),
         Some(
-            "4:4:4-Vollfarbe kann AV1 mit diesem PC und Gerät nicht nutzen, daher nutzt Nightjar HEVC."
+            "4:4:4-Vollfarbe geht mit diesem PC und Gerät nicht mit AV1, daher nutzt Nightjar HEVC."
         )
     );
 }
@@ -1280,56 +1300,127 @@ fn a_chosen_pyrowave_that_does_not_stream_is_logged_and_told() {
     );
 }
 
+/// HDR was on and the stream ran in 8-bit SDR, as with a PC set to HEVC without Main10, and the
+/// start said nothing.
 #[test]
-fn the_pyrowave_fallback_is_told_once_per_pc_until_pyrowave_streams_again() {
-    let text = "This PC doesn’t offer PyroWave, so Nightjar uses HEVC.";
+fn a_stream_that_lost_hdr_says_so_once_per_pc() {
+    let hdr = |codec| Settings {
+        codec,
+        hdr: true,
+        ..Default::default()
+    };
+    let text = "The PC and this device share no HDR codec, so the stream is in SDR.";
+    for codec in [
+        CodecPreference::Auto,
+        CodecPreference::Hevc,
+        CodecPreference::Av1,
+        CodecPreference::PyroWave,
+        CodecPreference::PyroWave444,
+    ] {
+        for (negotiated, told) in [
+            (VIDEO_FORMAT_H264, true),
+            (VIDEO_FORMAT_H265, true),
+            (VIDEO_FORMAT_AV1_MAIN8, true),
+            (VIDEO_FORMAT_PYROWAVE, true),
+            (VIDEO_FORMAT_H265_MAIN10, false),
+            (VIDEO_FORMAT_AV1_MAIN10, false),
+            (VIDEO_FORMAT_PYROWAVE_MAIN10, false),
+        ] {
+            assert_eq!(
+                hdr_notice(&hdr(codec), negotiated).as_deref(),
+                told.then_some(text),
+                "{codec:?} streaming {negotiated:#x}"
+            );
+            let sdr = Settings {
+                hdr: false,
+                ..hdr(codec)
+            };
+            assert_eq!(hdr_notice(&sdr, negotiated), None, "HDR off");
+        }
+    }
+    assert_eq!(
+        hdr_notice(&hdr(CodecPreference::H264), VIDEO_FORMAT_H264),
+        None,
+        "H.264 was chosen, which has no HDR"
+    );
+    // Once per PC, until HDR streams from it; a 10-bit SDR stream is no HDR.
     let mut pc = HostRecord::default();
-    let mut other = HostRecord::default();
-    assert_eq!(
-        pyrowave_notice(&mut pc, true, Some(text), VIDEO_FORMAT_H265),
-        (Some(text.to_owned()), true),
-        "the first time"
-    );
-    // A reconnect, automatic or from the menu, and every later stream from this PC: the log only.
-    assert_eq!(
-        pyrowave_notice(&mut pc, true, Some(text), VIDEO_FORMAT_H265),
-        (None, false)
-    );
-    // Kept with the PC's record, so a restart of Nightjar stays quiet too.
-    let mut saved: HostRecord = serde_json::from_str(&serde_json::to_string(&pc).unwrap()).unwrap();
-    assert_eq!(
-        pyrowave_notice(&mut saved, true, Some(text), VIDEO_FORMAT_H265),
-        (None, false)
-    );
-    assert_eq!(
-        pyrowave_notice(&mut other, true, Some(text), VIDEO_FORMAT_H265),
-        (Some(text.to_owned()), true),
-        "another PC is told"
-    );
-    // Streams that say nothing of PyroWave leave it as it is.
-    assert_eq!(
-        pyrowave_notice(&mut pc, false, None, VIDEO_FORMAT_H265),
-        (None, false)
-    );
-    assert_eq!(
-        pyrowave_notice(&mut pc, true, None, VIDEO_FORMAT_H265),
-        (None, false)
-    );
-    // PyroWave streams from the PC again: losing it later is told again.
-    assert_eq!(
-        pyrowave_notice(&mut pc, true, None, VIDEO_FORMAT_PYROWAVE),
-        (None, true)
-    );
-    assert_eq!(
-        pyrowave_notice(&mut pc, true, None, VIDEO_FORMAT_PYROWAVE),
-        (None, false),
-        "nothing to save then"
-    );
-    assert_eq!(
-        pyrowave_notice(&mut pc, true, Some(text), VIDEO_FORMAT_H265),
-        (Some(text.to_owned()), true)
-    );
+    let mut notice = |hdr, lost, format| hdr_lost_notice(&mut pc, hdr, lost, format);
+    let first = (Some(text.to_owned()), true);
+    assert_eq!(notice(true, Some(text), VIDEO_FORMAT_H265), first);
+    let quiet = (None, false);
+    assert_eq!(notice(true, Some(text), VIDEO_FORMAT_H265), quiet);
+    assert_eq!(notice(false, None, VIDEO_FORMAT_H265_MAIN10), quiet);
+    assert_eq!(notice(true, Some(text), VIDEO_FORMAT_H265), quiet);
+    assert_eq!(notice(true, None, VIDEO_FORMAT_H265_MAIN10), (None, true));
+    assert_eq!(notice(true, Some(text), VIDEO_FORMAT_H265), first);
+}
+
+/// A PC tests each PyroWave mode on its own, so one can have 8-bit PyroWave and no 10-bit. The
+/// handshake takes PyroWave first: an HDR stream ran in 8-bit SDR although both ends had HEVC HDR.
+#[test]
+fn hdr_stays_when_the_pcs_pyrowave_has_none() {
+    let offered = |codec, hdr, scm| plain_formats(codec, hdr, scm, color_probe::BASE_FORMATS);
+    let hevc = SCM_H264 | SCM_HEVC | SCM_HEVC_MAIN10;
+    let hevc_formats = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_H265_MAIN10;
+    for codec in [CodecPreference::PyroWave, CodecPreference::PyroWave444] {
+        let scm = hevc | SCM_PYROWAVE | SCM_PYROWAVE_444;
+        let formats = offered(codec, true, scm);
+        assert_eq!(formats, hevc_formats, "HEVC HDR instead of 8-bit PyroWave");
+        let (log, notice) =
+            pyrowave_fallback(codec, (scm, scm), formats, VIDEO_FORMAT_H265_MAIN10).expect("told");
+        assert!(log.contains("the host has no PyroWave HDR"), "{log}");
+        assert!(
+            notice.starts_with("This PC has no PyroWave HDR, so the HDR stream uses HEVC"),
+            "{notice}"
+        );
+        // PyroWave stays without HDR, with a PyroWave HDR mode, and where no codec has HDR.
+        assert_ne!(
+            offered(codec, false, scm) & VIDEO_FORMAT_MASK_PYROWAVE,
+            0,
+            "SDR"
+        );
+        assert_ne!(
+            offered(codec, true, scm | SCM_PYROWAVE_MAIN10) & VIDEO_FORMAT_PYROWAVE_MAIN10,
+            0
+        );
+        assert_ne!(
+            offered(codec, true, scm & !SCM_HEVC_MAIN10) & VIDEO_FORMAT_MASK_PYROWAVE,
+            0
+        );
+        // A PC that lists no codecs may have it.
+        assert_ne!(offered(codec, true, 0) & VIDEO_FORMAT_PYROWAVE_MAIN10, 0);
+    }
+}
+
+#[test]
+fn older_pc_records_have_no_notices() {
     // A record saved before the notices existed reads with none shown.
     let old: HostRecord = serde_json::from_str(r#"{"name":"PC","address":"192.0.2.1"}"#).unwrap();
     assert!(old.notices.is_empty());
+}
+
+// A phone's hotspot seldom carries the default bitrate; what somebody chose is theirs.
+#[test]
+fn only_an_automatic_bitrate_is_lower_on_a_metered_network() {
+    let launch = |settings: &Settings, limit, metered| {
+        launch_bitrate(settings, (3840, 2160, 60), false, 0, limit, metered)
+    };
+    let automatic = Settings::default();
+    assert_eq!(launch(&automatic, 0, false), (80_000, false));
+    assert_eq!(launch(&automatic, 0, true), (20_000, true));
+    // A lower limit counts, and is not the network's doing; a higher one changes nothing.
+    assert_eq!(launch(&automatic, 12_000, true), (12_000, false));
+    assert_eq!(launch(&automatic, 60_000, true), (20_000, true));
+    let chosen = Settings {
+        bitrate_kbps: 60_000,
+        ..Default::default()
+    };
+    assert_eq!(launch(&chosen, 0, true), (60_000, false));
+    assert_eq!(launch(&chosen, 30_000, true), (30_000, false));
+    let pyrowave = launch_bitrate(&automatic, (1920, 1080, 60), true, 0, 0, true);
+    assert_eq!(
+        pyrowave,
+        (start_bitrate(&automatic, 1920, 1080, 60, true, 0), false)
+    );
 }

@@ -130,7 +130,8 @@ public class PinLockActivity extends NightjarActivity {
         if (com.limelight.grid.assets.DiskAssetLoader.isValidCacheKey(artKey)) {
             again.putExtra(Game.EXTRA_APP_ART_KEY, artKey);
         }
-        for (String key : new String[] {Game.EXTRA_APP_HDR, Game.EXTRA_MONITOR_RESUME}) {
+        for (String key : new String[] {Game.EXTRA_APP_HDR, Game.EXTRA_MONITOR_RESUME,
+                ShortcutTrampoline.EXTRA_LIBRARY_ONLY}) {
             if (incoming.hasExtra(key)) again.putExtra(key, incoming.getBooleanExtra(key, false));
         }
         String name = incoming.getStringExtra(AppView.NAME_EXTRA);
@@ -189,6 +190,8 @@ public class PinLockActivity extends NightjarActivity {
         if (purpose == Purpose.APP) PinGate.setScreen(this);
         worker = Executors.newSingleThreadExecutor();
         setContentView(R.layout.activity_pin_lock);
+        // Its keys take no focus, the row does the work. Left focusable, the scroller around them took the first press of a pad.
+        findViewById(R.id.pin_scroll).setFocusable(false);
         title = findViewById(R.id.pin_title);
         subtitle = findViewById(R.id.pin_subtitle);
         status = findViewById(R.id.pin_status);
@@ -343,7 +346,7 @@ public class PinLockActivity extends NightjarActivity {
         if (ready != confirmReady) {
             confirmReady = ready;
             MaterialButton confirm = keys[11];
-            confirm.setBackgroundResource(ready ? R.drawable.dialog_button_moon : R.drawable.dialog_button_control);
+            confirm.setBackgroundResource(ready ? R.drawable.button_moon : R.drawable.button_control);
             confirm.setIconTint(android.content.res.ColorStateList.valueOf(ready
                     ? androidx.core.content.ContextCompat.getColor(this, R.color.nj_color_on_moon)
                     : MaterialColors.getColor(confirm, com.google.android.material.R.attr.colorOnSurface)));
@@ -461,6 +464,7 @@ public class PinLockActivity extends NightjarActivity {
                 break;
             case WRONG:
                 setStatus(getString(R.string.pin_wrong), true);
+                com.limelight.ui.Haptics.feedback(getWindow().getDecorView(), com.limelight.ui.Haptics.Event.REJECT);
                 refreshLockout();
                 break;
             default:

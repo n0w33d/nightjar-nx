@@ -128,7 +128,7 @@ fn a_reconnect_takes_the_pyrowave_decoder_the_stream_before_kept() {
     );
     assert!(second.pyrowave.is_some());
     assert_eq!(
-        *lock(&second.shared.decoder_name),
+        lock(&second.shared.decoder).name,
         "PyroWave (Rust, GPU wavelets)"
     );
 }
@@ -313,6 +313,109 @@ fn a_decoder_that_failed_before_the_stream_ended_is_not_kept() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn vaapi_ineligible_setup() -> VideoSetup {
+    VideoSetup {
+        format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+        width: 128,
+        height: 128,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 128,
+        logical_height: 128,
+        color_space: 1,
+        color_range: 0,
+    }
+}
+
+/// Automatic falls back to FFmpeg without the native-fallback toast when the GPU has no native
+/// VA-API driver for the stream.
+#[cfg(target_os = "linux")]
+#[test]
+fn automatic_vaapi_ineligible_uses_ffmpeg_without_a_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut decoder = Decoder::new(
+        shared.clone(),
+        Hardware::Auto(std::ptr::null_mut(), Some(9999)),
+    )
+    .with_native_decoding(NativeDecoding::Automatic);
+    decoder.dmabuf = true;
+    decoder.setup(&vaapi_ineligible_setup()).unwrap();
+    assert!(decoder.decoder.is_some(), "FFmpeg decodes the stream");
+    assert!(decoder.vaapi_direct.is_none());
+    assert!(!shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        !notices(&shared)
+            .iter()
+            .any(|notice| matches!(notice, Notice::NativeFallback(_))),
+        "Automatic must not show the native-fallback notice for an ineligible device"
+    );
+}
+
+/// Explicit On stays silent and uses FFmpeg when the device has no native VA-API driver.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_vaapi_ineligible_uses_ffmpeg_without_a_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut decoder = Decoder::new(
+        shared.clone(),
+        Hardware::Auto(std::ptr::null_mut(), Some(9998)),
+    )
+    .with_native_decoding(NativeDecoding::On);
+    decoder.dmabuf = true;
+    decoder.setup(&vaapi_ineligible_setup()).unwrap();
+    assert!(decoder.decoder.is_some(), "FFmpeg decodes the stream");
+    assert!(decoder.vaapi_direct.is_none());
+    assert!(!shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        !notices(&shared)
+            .iter()
+            .any(|notice| matches!(notice, Notice::NativeFallback(_))),
+        "On must stay silent when VA-API is not eligible"
+    );
+}
+
+/// With On, an unavailable VA-API device shows no notice when native V4L2 takes the stream.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_vaapi_ineligible_with_v4l2_takeover_shows_no_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut decoder = Decoder::new(
+        shared.clone(),
+        Hardware::Auto(std::ptr::null_mut(), Some(9997)),
+    )
+    .with_native_decoding(NativeDecoding::On);
+    decoder.dmabuf = true;
+    decoder.v4l2_test_node = Some("test-v4l2".into());
+    decoder.setup(&vaapi_ineligible_setup()).unwrap();
+    assert!(decoder.v4l2_direct.is_some(), "V4L2 takes the stream");
+    assert!(decoder.decoder.is_none(), "FFmpeg is not opened");
+    assert!(!shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        notices(&shared).is_empty(),
+        "no notice when V4L2 takes over"
+    );
+}
+
+/// A check that ran and failed still tells the player once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_native_check_still_shows_the_native_fallback_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let key = native_check::Key::new(
+        "native VA-API",
+        "test-device-failed-check",
+        crate::native_decode::Codec::H264,
+    );
+    say_native_check_failed(&shared, "native VA-API", &key, "it decoded a wrong picture");
+    assert!(shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        notices(&shared)
+            .iter()
+            .any(|notice| matches!(notice, Notice::NativeFallback(_)))
+    );
+}
+
 #[test]
 fn a_muted_stream_opens_no_audio_output() {
     use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_OPUS, CODEC_PCM};
@@ -320,11 +423,12 @@ fn a_muted_stream_opens_no_audio_output() {
     // This device's output refuses Dolby before it opens anything, so a muted renderer that
     // takes it is not that output.
     assert_eq!(
-        audio_renderer(shared.clone(), 0, false, String::new()).init(&audio_setup(CODEC_AC3)),
+        audio_renderer(shared.clone(), 0, false, String::new(), false, 0)
+            .init(&audio_setup(CODEC_AC3)),
         Err(-1)
     );
     for codec in [CODEC_OPUS, CODEC_PCM, CODEC_AC3] {
-        let mut muted = audio_renderer(shared.clone(), 0, true, String::new());
+        let mut muted = audio_renderer(shared.clone(), 0, true, String::new(), false, 0);
         assert_eq!(muted.init(&audio_setup(codec)), Ok(()), "codec {codec}");
         muted.start();
         muted.play(Some(&[0; 8]));
@@ -400,6 +504,27 @@ fn a_late_termination_of_a_failed_attempt_does_not_end_the_retry() {
         notices(&shared).as_slice(),
         [Notice::Terminated(6)]
     ));
+}
+
+#[test]
+fn the_end_of_a_stream_carries_what_the_pc_answered_and_a_lost_connection_does_not() {
+    const REMOVED: &str = "The player removed you from the game";
+    let failed = 0x8000_4005_u32 as i32;
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let reason = || lock(&shared.host_reason).clone();
+    let end = |code| {
+        let events = Events::answered(shared.clone(), REMOVED);
+        events.connection_terminated(code);
+    };
+    end(failed);
+    assert_eq!(reason().as_deref(), Some(REMOVED));
+    end(-1);
+    assert_eq!(reason(), None);
+    // An earlier attempt's answer does not describe the stream that follows it.
+    let earlier = Events::answered(shared.clone(), REMOVED);
+    shared.next_attempt();
+    earlier.connection_terminated(failed);
+    assert_eq!(reason(), None);
 }
 
 #[test]
@@ -486,6 +611,7 @@ fn evicting_drops_the_oldest_waiting_picture_first_so_the_decoder_is_never_starv
         late: false,
         uploaded: false,
         phase_sampled: false,
+        host_timed: false,
     };
     assert!(
         !shared.evict_oldest(),
@@ -537,6 +663,7 @@ fn a_hold_spike_with_host_times_keeps_every_picture_and_the_pool_has_a_surface_f
                 late: false,
                 uploaded: false,
                 phase_sampled: false,
+                host_timed: false,
             }
         }));
         for i in 0..shared.queue_limit - 1 {
@@ -583,6 +710,17 @@ fn a_hold_spike_with_host_times_keeps_every_picture_and_the_pool_has_a_surface_f
 }
 
 #[test]
+fn the_largest_texture_ring_holds_every_picture_up_to_1000_fps() {
+    for fps in [60, 240, 360, 480, 540, 1000] {
+        let held = pool_waiting(true, 8, fps) + media::HELD_BEYOND_WAITING;
+        assert!(
+            held < media::MAX_RING_TEXTURES,
+            "{fps} FPS: {held} held and one to decode into"
+        );
+    }
+}
+
+#[test]
 fn at_the_pool_limit_with_nothing_in_the_pacer_the_oldest_queued_picture_goes() {
     use super::super::present::tests::decoded;
     let (_, shared) = decoder();
@@ -607,6 +745,7 @@ fn at_the_pool_limit_with_every_pacer_picture_due_the_oldest_pacer_picture_goes(
         late: false,
         uploaded: false,
         phase_sampled: false,
+        host_timed: false,
     }));
     lock(&shared.frames).push_back(decoded(10));
     shared.queue_pooled(decoded(11), 4);
@@ -632,6 +771,7 @@ fn pooled_insert_accounts_for_both_a_full_queue_and_a_due_surface() {
         late: false,
         uploaded: false,
         phase_sampled: false,
+        host_timed: false,
     });
     shared.queue(decoded(2));
     shared.queue(decoded(3));
@@ -1046,7 +1186,7 @@ fn gpu_mode_without_a_device_never_builds_a_cpu_decoder() {
         // A Mac decodes on the processor instead and says so (no bundled driver beside the tests).
         assert!(decoder.setup(&setup).is_ok());
         assert!(decoder.pyrowave.is_some());
-        assert_eq!(*lock(&shared.decoder_name), MAC_CPU_INSTEAD);
+        assert_eq!(lock(&shared.decoder).name, MAC_CPU_INSTEAD);
         assert!(matches!(
             notices(&shared).as_slice(),
             [Notice::DecoderFallback(_)]
@@ -1138,6 +1278,37 @@ fn d3d11_renderer_lost_drops_decoder_immediately_and_requests_renderer_recovery(
 }
 
 #[test]
+fn failed_vt_fallback_and_cleanup_clear_vt_status() {
+    use super::super::macos_vt::VtAcceleration;
+
+    let (mut decoder, shared) = decoder();
+    decoder.setup = Some(VideoSetup {
+        format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+        width: 192,
+        height: 96,
+        fps: 60,
+        chroma_packing: 1,
+        logical_width: 192,
+        logical_height: 96,
+        color_space: 1,
+        color_range: 0,
+    });
+    shared.set_decoder(
+        "h264 videotoolbox (direct)".into(),
+        Some(VtAcceleration::Hardware),
+    );
+    decoder.fallback_from_vt_direct("test refusal");
+    assert!(decoder.decoder.is_none());
+    assert!(lock(&shared.decoder).name.is_empty());
+    assert_eq!(lock(&shared.decoder).vt_acceleration, None);
+
+    shared.set_decoder("hevc_videotoolbox".into(), Some(VtAcceleration::Unknown));
+    decoder.cleanup();
+    assert!(lock(&shared.decoder).name.is_empty());
+    assert_eq!(lock(&shared.decoder).vt_acceleration, None);
+}
+
+#[test]
 fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_before_frame_one() {
     let _serial = super::super::decoder_cache::serialize();
     let setup = VideoSetup {
@@ -1160,6 +1331,10 @@ fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_befor
     let (mut second, second_shared) = decoder();
     second.setup = Some(setup);
     second.vt_direct_test_fallback = Some("silent stall");
+    second_shared.set_decoder(
+        "h264 videotoolbox (direct)".into(),
+        Some(super::super::macos_vt::VtAcceleration::Hardware),
+    );
 
     // On the fallback submit, `decode_frame` swaps in the cached FFmpeg decoder (`reused = true`)
     // and requests an IDR. `submit` must NOT call `after_frame_checked` against the newly
@@ -1170,7 +1345,11 @@ fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_befor
         taken_before + 1,
         "fallback took the cached FFmpeg decoder"
     );
-    assert!(second.decoder.is_some());
+    assert_eq!(
+        lock(&second_shared.decoder).name,
+        second.decoder.as_ref().unwrap().name
+    );
+    assert_eq!(lock(&second_shared.decoder).vt_acceleration, None);
     assert!(
         second.reused,
         "cached decoder keeps `reused = true` for its actual first frame instead of triggering an immediate reopen on fallback"
@@ -1186,4 +1365,74 @@ fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_befor
         !second.reused,
         "skip_after_frame was one-shot and cleared on the next submit"
     );
+}
+
+/// How many gaps the stream's sound has on a real output, and how much waits for it. Packets of
+/// silence come every 5 ms, as late as the owner's own Wi-Fi brought them: half within 1.5 ms, 95 %
+/// within 5.5 ms, none later than 8.5 ms. `NIGHTJAR_TEST_OUTPUT` names the output, a null sink so
+/// that nobody hears it, `NIGHTJAR_TEST_SECONDS` the time (60).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "plays to a real output for a minute: run by hand with NIGHTJAR_TEST_OUTPUT set"]
+fn sound_plays_without_gaps_on_a_real_output() {
+    use nightjar_core::session::AudioRenderer;
+    use sdl3_sys::everything::*;
+    use std::time::{Duration, Instant};
+    let output = std::env::var("NIGHTJAR_TEST_OUTPUT").expect("NIGHTJAR_TEST_OUTPUT");
+    let seconds: u64 = std::env::var("NIGHTJAR_TEST_SECONDS").map_or(60, |s| s.parse().unwrap());
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: this test alone has SDL while it holds the lock.
+    unsafe { assert!(SDL_InitSubSystem(SDL_INIT_AUDIO), "{}", crate::sdl::error()) };
+    crate::sdl::set_hint(
+        SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
+        crate::sdl::AUDIO_FRAMES,
+    );
+    let names = playback_device_names();
+    assert!(names.contains(&output), "no output {output:?} in {names:?}");
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut audio = Audio::new(shared.clone(), 0, output);
+    let codec = rubylight_protocol::audio_ext::CODEC_PCM;
+    audio.init(&audio_setup(codec)).unwrap();
+    // 5 ms of 16-bit stereo at 48 kHz.
+    let silence = [0_u8; 240 * 4];
+    let counters = &shared.counters;
+    let (mut state, mut queued) = (0x2545_f491_4f6c_dd1d_u64, Vec::new());
+    let (mut settled, mut concealed) = (0, 0);
+    let begun = Instant::now();
+    let packets = seconds * 200;
+    for n in 0..packets {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let share = (state >> 11) as f64 / (1_u64 << 53) as f64;
+        let late_ms = match share {
+            s if s < 0.5 => 3.0 * s,
+            s if s < 0.95 => 1.5 + (s - 0.5) / 0.45 * 4.0,
+            s => 5.5 + (s - 0.95) / 0.05 * 3.0,
+        };
+        let at = Duration::from_millis(n * 5) + Duration::from_secs_f64(late_ms / 1000.0);
+        std::thread::sleep(at.saturating_sub(begun.elapsed()));
+        audio.play(Some(&silence[..]));
+        if n == packets / 10 {
+            // The reserve has learned the packets' lateness by then.
+            settled = counters.audio_underruns.load(Ordering::Relaxed);
+            concealed = counters.audio_concealed.load(Ordering::Relaxed);
+        } else if n > packets / 10 {
+            queued.push(counters.audio_queued_us.load(Ordering::Relaxed));
+        }
+    }
+    let gaps = counters.audio_underruns.load(Ordering::Relaxed) - settled;
+    let concealed = counters.audio_concealed.load(Ordering::Relaxed) - concealed;
+    let mean = queued.iter().sum::<u64>() as f64 / queued.len() as f64 / 1000.0;
+    queued.sort_unstable();
+    let [low, high] = [5, 95].map(|share| queued[queued.len() * share / 100] as f64 / 1000.0);
+    println!(
+        "SOUND gaps {gaps}, concealed {concealed}, dropped {}, waiting in SDL {mean:.2} ms ({low:.2} to {high:.2}), {} packets",
+        counters.audio_dropped.load(Ordering::Relaxed),
+        queued.len()
+    );
+    audio.cleanup();
+    drop(audio);
+    // SAFETY: as above; every stream is closed.
+    unsafe { SDL_QuitSubSystem(SDL_INIT_AUDIO) };
 }

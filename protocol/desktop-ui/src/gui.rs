@@ -33,18 +33,22 @@ fn follow_focus_inset(ui: &mut egui::Ui, last: &mut Option<egui::Id>, top_inset:
     if let Some(response) = focused.and_then(|id| ui.ctx().read_response(id))
         && holds(ui, &response)
     {
-        // Clear of the screen's bottom safe area too (a TV's overscan, a phone's home indicator),
-        // and a little more, so the focus ring is not cut at the edge.
-        let below = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
-        let below = if below > 0.0 { below + 16.0 } else { 0.0 };
-        ui.scroll_to_rect(
-            response
-                .rect
-                .with_min_y(response.rect.top() - top_inset)
-                .with_max_y(response.rect.bottom() + below),
-            None,
-        );
+        scroll_into_view(ui, response.rect, top_inset);
     }
+}
+
+/// Scrolls just as far as `rect` needs to stand whole in the enclosing scroll area, `top_inset` below its
+/// top edge.
+pub fn scroll_into_view(ui: &egui::Ui, rect: egui::Rect, top_inset: f32) {
+    // Clear of the screen's bottom safe area too (a TV's overscan, a phone's home indicator),
+    // and a little more, so the focus ring is not cut at the edge.
+    let below = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
+    let below = if below > 0.0 { below + 16.0 } else { 0.0 };
+    ui.scroll_to_rect(
+        rect.with_min_y(rect.top() - top_inset)
+            .with_max_y(rect.bottom() + below),
+        None,
+    );
 }
 
 fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
@@ -68,14 +72,65 @@ pub fn follow_focus_under(
 ) {
     let key = egui::Id::unique(("follow-focus", area));
     let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
+    if focus_is_apart(ui) {
+        last = ui.memory(|m| m.focused());
+    } else {
+        follow_focus_inset(ui, &mut last, top_inset);
+    }
+    ui.data_mut(|d| d.insert_temp(key, last));
+}
+
+/// The part of a page that scrolls by itself, and the frame it was last drawn in.
+#[derive(Clone, Copy)]
+struct Apart(egui::Rect, u64);
+
+/// [`follow_focus_under`] for a part of a page with a scroll of its own: the page around it leaves the
+/// focus in there alone.
+pub fn follow_focus_apart(
+    ui: &mut egui::Ui,
+    area: impl std::hash::Hash + std::fmt::Debug,
+    top_inset: f32,
+) {
+    let apart = Apart(ui.clip_rect(), ui.ctx().cumulative_frame_nr());
+    ui.data_mut(|d| d.insert_temp(egui::Id::NULL, apart));
+    let key = egui::Id::unique(("follow-focus", area));
+    let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
     follow_focus_inset(ui, &mut last, top_inset);
     ui.data_mut(|d| d.insert_temp(key, last));
+}
+
+fn focus_is_apart(ui: &egui::Ui) -> bool {
+    let Some(Apart(area, frame)) = ui.data(|d| d.get_temp::<Apart>(egui::Id::NULL)) else {
+        return false;
+    };
+    frame + 1 >= ui.ctx().cumulative_frame_nr()
+        && ui
+            .memory(|m| m.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|r| {
+                r.layer_id == ui.layer_id() && area.x_range().contains(r.rect.center().x)
+            })
 }
 
 /// Whether Text and button size is Auto, kept in egui's memory by the launcher for the passes that
 /// run without it.
 #[derive(Clone, Copy, Default)]
 pub struct AutoZoom(pub bool);
+
+#[derive(Clone, Copy, Default)]
+struct Unseen(bool);
+
+/// Says whether nobody sees the launcher move: another window has the focus or covers this one. It then draws
+/// no further frames for what only moves, so a picture that comes in has to be whole at once or stays pale.
+pub fn set_unseen(ctx: &egui::Context, unseen: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, Unseen(unseen)));
+}
+
+/// What [`set_unseen`] said last.
+pub fn unseen(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Unseen>(egui::Id::NULL))
+        .is_some_and(|u| u.0)
+}
 
 /// The arrows on a TV, as a TV's focus engine moves them: Left and Right go along the row only;
 /// Up and Down take the column first, the nearest of it, else the nearest anything that way, with

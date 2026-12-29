@@ -208,7 +208,8 @@ fn offline_recovery_is_readable_on_a_handheld_and_when_zoomed() {
         let id = f.hosts.list[0].id;
         f.l.pc_recheck_started(id, "");
         f.settle();
-        assert_fits(&f, "handheld retry", true);
+        // The page may scroll on to its last line; the card and what to do are in the window.
+        assert_fits(&f, "handheld retry", false);
         let retry = f
             .ctx
             .read_response(Id::unique(("pc-action", id)))
@@ -220,8 +221,26 @@ fn offline_recovery_is_readable_on_a_handheld_and_when_zoomed() {
             .unwrap()
             .rect;
         assert!(retry.height() >= 48. && more.width() >= 48. && !more.intersects(retry));
+        let advice = f.placed.iter().find(|(t, ..)| t == tr(OFFLINE_STEP));
+        let advice = advice.expect("what to do").1;
+        assert!(
+            retry.bottom() <= size.y && advice.bottom() <= size.y,
+            "{retry:?} {advice:?}"
+        );
+        let page: Vec<String> = f.drawn.clone();
         f.press(Key::F2);
-        assert_fits(&f, "handheld recovery menu", true);
+        assert_fits(&f, "handheld recovery menu", false);
+        // The page goes on under the window's edge as before; the menu over it is whole.
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let menu = |t: &str| !t.trim().is_empty() && !page.iter().any(|was| was == t);
+        for (text, rect, clip) in f.placed.iter().filter(|(t, ..)| menu(t)) {
+            assert!(
+                !must_stay_in_window(*rect, *clip, screen)
+                    || screen.expand(1.0).contains_rect(*rect),
+                "{text:?} leaves the window: {rect:?} in {screen:?}"
+            );
+        }
+        assert!(areas_past_window(&f.ctx, screen).is_empty());
         assert!(focus_shows(&f, tr("Check again")) && !shows(&f, tr("Pair")));
         f.select_pc_option(HostOption::Details);
         assert_eq!(f.l.screen, Screen::HostDetails(id));
@@ -326,17 +345,26 @@ fn freshly_paired_pc_options_prioritise_the_library_and_hide_locked_power_detail
     }
 }
 
-/// The hint offers Options on the gear too, so F2, X and a held OK open them there.
+/// The hint offers Options on the card's smaller buttons too, so F2, X and a held OK open them there.
 #[test]
-fn a_pcs_options_open_from_its_gear() {
-    let mut f = paired_menu_state(false).frames();
-    let gear = Id::unique(("pc-action", f.hosts.list[0].id)).with("settings");
-    assert!(f.ctx.read_response(gear).is_some(), "{:?}", f.drawn);
-    f.ctx.memory_mut(|m| m.request_focus(gear));
-    f.settle();
-    assert!(crate::ui::focus_has_options(&f.ctx));
-    f.press(Key::F2);
-    assert!(f.options_open(), "{:?}", f.drawn);
+fn a_pcs_options_open_from_its_gear_and_its_update_button() {
+    let offered = every_state()
+        .into_iter()
+        .find(|s| s.name == "power")
+        .unwrap()
+        .frames();
+    for (mut f, button) in [
+        (paired_menu_state(false).frames(), "settings"),
+        (offered, "update-host"),
+    ] {
+        let button = Id::unique(("pc-action", f.hosts.list[0].id)).with(button);
+        assert!(f.ctx.read_response(button).is_some(), "{:?}", f.drawn);
+        f.ctx.memory_mut(|m| m.request_focus(button));
+        f.settle();
+        assert!(crate::ui::focus_has_options(&f.ctx));
+        f.press(Key::F2);
+        assert!(f.options_open(), "{:?}", f.drawn);
+    }
 }
 
 #[test]
@@ -1617,11 +1645,7 @@ fn quit_game_questions_open_with_focus_on_cancel() {
     ] {
         f.l.ask(dialog);
         f.settle();
-        assert!(
-            shows(&f, "Quit game") || shows(&f, "Quit and start"),
-            "{:?}",
-            f.drawn
-        );
+        assert!(shows(&f, "Quit game"), "{:?}", f.drawn);
         assert!(
             !shows(&f, "Quit app"),
             "one name for the action: {:?}",
@@ -1736,54 +1760,43 @@ fn a_pc_that_never_reported_a_name_starts_the_rename_empty() {
     assert_eq!(f.hosts.list[0].record.alias, None);
 }
 
+/// The bar is the same on every page: the destinations beside the brand, then Search, the PC and the tools
+/// at the right edge, each one stop for Tab, in the order they are read.
 #[test]
-fn tab_walks_the_header_left_to_right_and_the_actions_sit_at_the_right_edge() {
-    // PCs: Home stays though no library is in yet, so the bar does not change under the pointer;
-    // the destinations sit together beside the brand, and Add PC at the right edge, where the
-    // search and the PC capsule are elsewhere.
-    let mut f = Frames::new(record("Paired", true, false), Reach::Online);
-    let stops = header_stops(&mut f);
-    assert_eq!(
-        stops.len(),
-        6,
-        "Home, PCs, Settings, Help, Add PC and Power: {stops:?}"
-    );
-    assert!(
-        stops.windows(2).all(|w| w[0].right() <= w[1].left()),
-        "in reading order: {stops:?}"
-    );
-    assert!(
-        stops[3].right() < 640.0,
-        "the destinations sit at the left: {stops:?}"
-    );
-    assert!(
-        1280.0 - stops[5].right() < 80.0,
-        "Power is at the right edge: {:?}",
-        stops[5]
-    );
-    assert!(shows(&f, "Add PC") && !shows(&f, "Ctrl K"), "{:?}", f.drawn);
-    // Hit targets a finger or a pointer finds: no destination is shorter than 36 points.
-    assert!(stops.iter().all(|r| r.height() >= 36.0), "{stops:?}");
-
-    // Home keeps a single set of tools. Help is available from Settings.
-    let mut f = Frames::new(record("Paired", true, false), Reach::Online);
-    f.l.go(Screen::Home);
-    f.settle();
-    let stops = header_stops(&mut f);
-    let tools = [
-        Id::unique("top-search-button"),
+fn tab_walks_the_same_bar_on_every_page() {
+    let bar = [
+        Id::unique(("nav", "Games")),
         Id::unique(("nav", "PCs")),
-        Id::unique("top-pc"),
         Id::unique(("nav", "Settings")),
+        Id::unique("top-search-button"),
+        Id::unique("top-pc"),
+        Id::unique(("nav", "Help")),
         Id::unique("top-power"),
     ];
-    assert_eq!(
-        stops,
-        tools.map(|id| f.ctx.read_response(id).unwrap().rect),
-        "one stop per tool, in reading order"
-    );
-    assert!(stops.windows(2).all(|w| w[0].right() < w[1].left()));
-    assert!(stops.iter().all(|r| r.height() >= 48.0));
+    for screen in [Screen::Hosts, Screen::Home] {
+        let mut f = Frames::new(record("Paired", true, false), Reach::Online);
+        f.l.go(screen);
+        f.settle();
+        let stops = header_stops(&mut f);
+        assert_eq!(
+            stops,
+            bar.map(|id| f.ctx.read_response(id).expect("in the bar").rect),
+            "{screen:?}: one stop per tool, in reading order"
+        );
+        assert!(
+            stops.windows(2).all(|w| w[0].right() <= w[1].left()),
+            "{screen:?}: {stops:?}"
+        );
+        assert!(
+            stops[2].right() < 640.0,
+            "the destinations sit at the left: {stops:?}"
+        );
+        assert!(
+            1280.0 - stops[6].right() < 80.0,
+            "Power is at the right edge: {stops:?}"
+        );
+        assert!(stops.iter().all(|r| r.height() >= 48.0), "{stops:?}");
+    }
 }
 
 /// The page shown marks its destination in the top bar, below the top level too: a PC's library
@@ -1796,10 +1809,10 @@ fn the_top_bar_marks_the_destination_of_the_page_shown() {
     assert_eq!(Screen::Game { host: 1, app: 2 }.destination(), Screen::Home);
     assert_eq!(Screen::AllGames.destination(), Screen::Home);
     assert_eq!(Screen::Profiles.destination(), Screen::Settings);
-    for (_, screen) in DESTINATIONS {
+    for screen in [Screen::Home, Screen::Hosts, Screen::Settings, Screen::Help] {
         assert_eq!(screen.destination(), screen, "a destination marks itself");
     }
-    // Drawn: the marked tab is filled, the others are not.
+    // Drawn: the marked destination is filled, the others are not.
     let mut f = Frames::new(record("Desk", true, true), Reach::Online);
     let id = f.hosts.list[0].id;
     f.l.open(Screen::HostDetails(id));
@@ -1814,12 +1827,37 @@ fn the_top_bar_marks_the_destination_of_the_page_shown() {
     let pcs = tab(&f, "PCs");
     let settings = tab(&f, "Settings");
     let filled = |f: &Frames, at: Rect| {
-        rects_filled(f, *SURFACE_HIGH)
+        meshes_holding(&f.shapes, shade::TINT_SELECTED_FILL.get())
             .iter()
             .any(|r| r.contains_rect(at))
     };
     assert!(filled(&f, pcs), "PCs is marked on a PC's page");
     assert!(!filled(&f, settings), "Settings is not");
+}
+
+/// An install from before the setup card that never saved its settings keeps leaving the stream with
+/// Start+Select+LB+RB, the default it had. A saved choice stays, and a new install starts with Off.
+#[test]
+fn an_old_install_without_saved_settings_keeps_its_exit_shortcut() {
+    use crate::config::GamepadQuitCombo as Quit;
+    let mut l = launcher(true, true);
+    assert_eq!(l.settings.gamepad_quit_combo, Quit::Off);
+    assert!(l.paired_before_setup_card(true), "to be saved");
+    assert_eq!(l.settings.gamepad_quit_combo, Quit::StartSelectLbRb);
+    // Turned off afterwards, it stays off.
+    l.settings.gamepad_quit_combo = Quit::Off;
+    assert!(!l.paired_before_setup_card(true));
+    assert_eq!(l.settings.gamepad_quit_combo, Quit::Off);
+
+    for saved in [Quit::Off, Quit::LbRbAB] {
+        let mut l = launcher(true, true);
+        l.settings.gamepad_quit_combo = saved;
+        assert!(l.paired_before_setup_card(false));
+        assert_eq!(l.settings.gamepad_quit_combo, saved);
+    }
+    let mut l = launcher(true, true);
+    assert!(l.offer_setup_card(5, 1));
+    assert_eq!(l.settings.gamepad_quit_combo, Quit::Off);
 }
 
 /// The first pairing on an install offers Home's setup card for that PC; a later pairing, or an
@@ -1836,8 +1874,8 @@ fn the_first_pairing_offers_the_setup_card_once() {
     assert_eq!(l.settings.setup_card_host, None);
     // An install from before the card starts with its PC paired: pairing it again offers nothing.
     let mut l = launcher(true, true);
-    assert!(l.paired_before_setup_card(), "to be saved");
-    assert!(!l.paired_before_setup_card());
+    assert!(l.paired_before_setup_card(false), "to be saved");
+    assert!(!l.paired_before_setup_card(false));
     assert!(!l.offer_setup_card(5, 1) && l.settings.setup_card_host.is_none());
     let mut l = launcher(true, true);
     assert!(
@@ -1889,6 +1927,7 @@ fn multiple_copies_on_same_or_other_pc_get_distinct_click_targets_and_labels() {
         last_played: None,
         playtime_minutes: None,
         collections: Vec::new(),
+        update: None,
     };
     let mut f = home_with_games(1);
     let mut hosts = Hosts::without_discovery(
@@ -1914,6 +1953,8 @@ fn multiple_copies_on_same_or_other_pc_get_distinct_click_targets_and_labels() {
         ],
     }));
     f.hosts = hosts;
+    // Every copy is in the window, to be clicked.
+    f.size = vec2(1280.0, 1400.0);
     let pc0 = f.hosts.list[0].id;
     let pc1 = f.hosts.list[1].id;
     f.l.go(Screen::Game {
@@ -1971,43 +2012,253 @@ fn multiple_copies_on_same_or_other_pc_get_distinct_click_targets_and_labels() {
     );
 }
 
-/// The controller editor is reachable from a game's page: its Controller row opens Settings at the Controller section.
-#[test]
-fn a_games_page_opens_the_controller_editor() {
-    use rubylight_native_api::library::{Artwork, Game, Library};
-    let mut f = home_with_games(1);
+/// The page of the second of two games whose PC's app list is here, in a window of `size`.
+fn listed_game_page(size: Vec2) -> (Frames, u64, Screen) {
+    let mut f = home_with_games(2);
+    f.size = size;
     let pc = f.hosts.list[0].id;
-    f.hosts.list[0].native.library = Some(std::sync::Arc::new(Library {
-        revision: "r1".into(),
-        games: vec![Game {
-            install_id: "install-100".into(),
-            app_id: 100,
-            title: "Game A".into(),
-            game_id: None,
-            store: None,
-            installed: Some(true),
-            running: false,
-            artwork: Artwork {
-                cover: None,
-                hero: None,
-                version: String::new(),
-            },
-            last_played: None,
-            playtime_minutes: None,
-            collections: Vec::new(),
-        }],
-    }));
-    f.l.go(Screen::Game { host: pc, app: 100 });
+    let page = Screen::Game {
+        host: pc,
+        app: 1001,
+    };
+    f.hosts.list[0].apps = Apps::Loaded(Arc::new(
+        (0..2)
+            .map(|n| nightjar_policy::http::App {
+                name: format!("Game {n:02}"),
+                uuid: format!("install-{n}"),
+                ..game(1000 + n)
+            })
+            .collect(),
+    ));
+    f.l.go(page);
     f.settle();
-    assert!(
-        shows(&f, "Sticks, triggers, motion, vibration and buttons"),
-        "{:?}",
-        f.drawn
-    );
+    assert!(!shows(&f, "Controller"));
+    click_text(&mut f, "Stream settings");
+    f.settle();
+    assert!(shows(&f, "Controller"), "{:?}", f.drawn);
+    (f, pc, page)
+}
+
+/// The Controller row of a game's page opens that game's settings at their Controller section, on a wide
+/// window and on a phone, where it goes past the list of sections. One Back returns to the row: with the
+/// focus on Play another press would start the game.
+#[test]
+fn a_games_page_opens_that_games_controller_settings() {
+    for (size, pointer) in [
+        (vec2(1280.0, 1600.0), true),
+        (vec2(1280.0, 1600.0), false),
+        (vec2(390.0, 1600.0), true),
+        (vec2(390.0, 1600.0), false),
+    ] {
+        let (mut f, pc, page) = listed_game_page(size);
+        if pointer {
+            click_text(&mut f, "Controller");
+        } else {
+            f.l.restore_key = Some("controller-editor".into());
+            f.settle();
+            f.press(Key::Enter);
+        }
+        f.settle();
+        assert_eq!(f.l.screen, Screen::AppSettings(pc), "{size:?}");
+        assert_eq!(
+            f.l.editing_app.as_ref().map(|app| app.uuid.as_str()),
+            Some("install-1")
+        );
+        assert_eq!(f.l.settings_view.section, "Controller");
+        assert!(
+            shows(&f, "Button remapping"),
+            "{size:?}: its rows show: {:?}",
+            f.drawn
+        );
+        f.press(Key::Escape);
+        assert_eq!(f.l.screen, page, "{size:?}: one Back");
+        assert_eq!(f.l.focused_key.as_deref(), Some("controller-editor"));
+        let commands = f.press(Key::Enter);
+        assert!(!commands.iter().any(|c| matches!(c, Command::Launch { .. })));
+        assert_eq!(f.l.screen, Screen::AppSettings(pc), "the row again");
+    }
+}
+
+/// Stream settings go the same way back, from the list of sections on a phone, also after another
+/// game's Controller section was open.
+#[test]
+fn back_from_a_games_stream_settings_returns_to_their_row() {
+    for size in [vec2(1280.0, 1600.0), vec2(390.0, 1600.0)] {
+        let (mut f, pc, page) = listed_game_page(size);
+        click_text(&mut f, "Controller");
+        f.settle();
+        f.press(Key::Escape);
+        f.l.restore_key = Some("play".into());
+        f.settle();
+        let row = last_text_at(&f, "Game settings");
+        let commands = f.click_at(row, egui::PointerButton::Primary);
+        let app = commands
+            .into_iter()
+            .find_map(|c| match c {
+                Command::AppSettings { app, .. } => Some(app),
+                _ => None,
+            })
+            .expect("the row asks for the game's settings");
+        f.l.open_app_settings(pc, &f.hosts.list[0], app);
+        f.settle();
+        assert_eq!(f.l.settings_view.page_open, size.x > 500.0, "{size:?}");
+        f.press(Key::Escape);
+        assert_eq!(f.l.screen, page);
+        assert_eq!(f.l.focused_key.as_deref(), Some("settings"), "{size:?}");
+    }
+}
+
+/// Leaving a linked section closes it: on a phone the main settings then open on their list.
+#[test]
+fn the_main_settings_open_on_their_list_after_a_games_controller_settings() {
+    let (mut f, pc, page) = listed_game_page(vec2(390.0, 844.0));
+    // The expanded controller row sits below the artwork and game details.
+    f.scroll_to_end();
+    f.settle();
+    let row = last_text_at(&f, "Controller");
+    assert!((0.0..f.size.y).contains(&row.y), "{row:?}");
+    f.click_at(row, egui::PointerButton::Primary);
+    f.settle();
+    assert_eq!(f.l.screen, Screen::AppSettings(pc));
+    f.press(Key::Escape);
+    assert_eq!(f.l.screen, page);
+    f.l.go(Screen::Settings);
+    f.settle();
+    assert!(!f.l.settings_view.page_open);
+}
+
+/// The page opens at its top, whatever the window's height, and its way back is there and names the game.
+#[test]
+fn a_games_controller_settings_open_at_the_top_with_the_way_back_to_the_game() {
+    for size in [
+        vec2(1210.0, 834.0),
+        vec2(1280.0, 800.0),
+        vec2(1280.0, 720.0),
+        vec2(700.0, 700.0),
+        vec2(390.0, 700.0),
+    ] {
+        let (mut f, _, page) = listed_game_page(size);
+        f.l.restore_key = Some("controller-editor".into());
+        f.settle();
+        f.press(Key::Enter);
+        for _ in 0..30 {
+            f.frame(Vec::new());
+        }
+        assert_eq!(f.l.page_scrolled, 0.0, "{size:?}");
+        let back = back_rect(&f).unwrap_or_else(|| panic!("{size:?}: a way back"));
+        assert!(back.top() >= 0.0 && back.bottom() < size.y, "{size:?}");
+        if size.x > 500.0 {
+            let words = f
+                .placed
+                .iter()
+                .find(|(_, r, _)| back.contains(r.center()))
+                .map(|(t, ..)| t.as_str());
+            assert_eq!(words, Some("Game 01"), "{size:?}");
+        }
+        assert!(
+            f.ctx.memory(|m| m.focused()).is_some(),
+            "{size:?}: a controller has somewhere to start"
+        );
+        f.click_at(back.center(), egui::PointerButton::Primary);
+        f.settle();
+        assert_eq!(f.l.screen, page, "{size:?}");
+    }
+}
+
+/// Leaving a stream for Controller settings opens them, though a game's settings showed since the main
+/// ones were on another section.
+#[test]
+fn a_link_to_a_section_of_the_main_settings_holds_after_a_games() {
+    let (mut f, _, page) = listed_game_page(vec2(1280.0, 1600.0));
+    f.l.open_settings_section("Audio");
+    f.settle();
+    f.l.go(page);
+    f.settle();
     click_text(&mut f, "Controller");
+    f.settle();
+    f.press(Key::Escape);
+    f.l.open_settings_section("Controller");
     f.settle();
     assert_eq!(f.l.screen, Screen::Settings);
     assert_eq!(f.l.settings_view.section, "Controller");
+}
+
+/// While the PC's app list does not identify the game its Controller row is off, as Stream settings is:
+/// the main settings would change every game.
+#[test]
+fn an_unknown_games_controller_row_opens_nothing() {
+    let (mut f, _, page) = listed_game_page(vec2(1280.0, 1600.0));
+    f.hosts.list[0].apps = Apps::NotLoaded;
+    f.settle();
+    for row in ["Controller", "Game settings"] {
+        let at = last_text_at(&f, row);
+        let commands = f.click_at(at, egui::PointerButton::Primary);
+        f.settle();
+        let opens = |c: &Command| matches!(c, Command::AppSettings { .. });
+        assert!(!commands.iter().any(opens), "{row}");
+        assert_eq!(f.l.screen, page, "{row}");
+    }
+}
+
+/// The row's line says whose controller settings the game plays with; what is no controller setting
+/// does not count.
+#[test]
+fn a_games_controller_row_says_whose_settings_apply() {
+    use crate::config::{Overrides, Settings};
+    let set = |key: &str| {
+        let mut values = Overrides::default();
+        values.capture(&Settings::default(), &[key]);
+        values
+    };
+    let remapped = || {
+        let mut maps = crate::controller_layers::ScopeMaps::new();
+        maps.entry("pad".into()).or_default().set_button(
+            0,
+            Some(nightjar_policy::controller::map_layers::Target::To(0)),
+        );
+        maps
+    };
+    let mut f = home_with_games(1);
+    f.size = vec2(1280.0, 1600.0);
+    let pc = f.hosts.list[0].id;
+    f.l.go(Screen::Game {
+        host: pc,
+        app: 1000,
+    });
+    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App {
+        name: "Game 00".into(),
+        uuid: "install-0".into(),
+        ..game(1000)
+    }]));
+    f.settle();
+    click_text(&mut f, "Stream settings");
+    let says = |f: &mut Frames, line: &str| {
+        f.settle();
+        // The whole line. The Game settings row goes on after it.
+        assert!(shows(f, line), "{line}: {:?}", f.drawn);
+    };
+    says(&mut f, "Use default");
+    let profile = f.l.profiles.create("Couch", set("deadzone")).unwrap();
+    f.l.profiles.active = Some(profile);
+    says(&mut f, "From profile Couch");
+    f.l.profiles.active = None;
+    f.hosts.list[0].record.settings = Some(set("fps"));
+    says(&mut f, "Use default");
+    f.hosts.list[0].record.settings = Some(set("deadzone"));
+    says(&mut f, "Uses settings for this PC");
+    f.hosts.list[0].record.settings = None;
+    f.hosts.list[0].record.save_pc_maps(remapped());
+    says(&mut f, "Uses settings for this PC");
+    let record = &mut f.hosts.list[0].record;
+    record.save_app_settings("install-0", 1000, set("fps"));
+    says(&mut f, "Uses settings for this PC");
+    let record = &mut f.hosts.list[0].record;
+    record.save_app_settings("install-0", 1000, set("deadzone"));
+    says(&mut f, "Custom for this game");
+    let record = &mut f.hosts.list[0].record;
+    record.save_app_settings("install-0", 1000, Overrides::default());
+    record.save_game_maps("install-0", 1000, remapped());
+    says(&mut f, "Custom for this game");
 }
 
 #[test]

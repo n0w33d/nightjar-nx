@@ -16,7 +16,7 @@ fn every_file_dialog_has_its_ios_counterpart() {
         let name = body.split('(').next().unwrap_or(body);
         assert!(body.contains("cfg!(target_os = \"ios\")"), "{name}");
     }
-    assert_eq!(dialogs, 5);
+    assert_eq!(dialogs, 8);
 }
 
 #[test]
@@ -30,6 +30,19 @@ fn an_ios_save_goes_into_the_apps_folder_or_says_that_there_is_none() {
     assert!(in_folder(None, None).is_err());
 }
 
+/// No dialog asks before an iPhone's export replaces the last one.
+#[test]
+fn an_ios_export_leaves_the_files_before_it_alone() {
+    let folder = std::env::temp_dir().join(format!("nightjar-exports-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["shortcuts.json", "shortcuts (2).json", "shortcuts (3).json"] {
+        let path = in_folder(Some(folder.clone()), Some("shortcuts.json")).unwrap();
+        assert_eq!(path, Some(folder.join(name)));
+        std::fs::write(folder.join(name), b"kept").unwrap();
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn a_wheel_turn_keeps_sdls_values_on_every_platform() {
     // SAFETY: an all-zero SDL_MouseWheelEvent is a valid value.
@@ -39,6 +52,35 @@ fn a_wheel_turn_keeps_sdls_values_on_every_platform() {
     w.direction = SDL_MOUSEWHEEL_FLIPPED;
     assert_eq!(wheel_turn(&w), (1.5, -2.0),
         "macOS and Wayland already adjusted the values to the system setting, the flag only reports it");
+}
+
+#[test]
+fn a_mouse_wheel_turned_under_shift_on_macos_stays_vertical() {
+    assert_eq!(
+        wheel_turn_under_shift((-1.0, 0.0)),
+        (0.0, 1.0),
+        "a notch up, which macOS turned sideways"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((3.0, 0.0)),
+        (0.0, -3.0),
+        "three notches down"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((0.4, 0.0)),
+        (0.4, 0.0),
+        "a trackpad's sideways swipe stays sideways"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((0.0, 2.0)),
+        (0.0, 2.0),
+        "a vertical turn macOS left alone"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((1.0, 1.0)),
+        (1.0, 1.0),
+        "a diagonal turn is no Shift shortcut"
+    );
 }
 
 #[test]
@@ -116,6 +158,54 @@ fn a_display_hdr_state_that_arrives_after_the_display_is_seen() {
     }
 }
 
+// What Windows' choice of scRGB rests on (win_renderer.rs), in SDL itself: a window is created with
+// its display's HDR, and its flag follows when HDR is switched while it is open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_has_the_hdr_of_its_display_from_its_creation_on() {
+    unsafe extern "C" {
+        fn SDL_GetVideoDisplay(display: SDL_DisplayID) -> *mut std::ffi::c_void;
+        fn SDL_SetDisplayHDRProperties(display: *mut std::ffi::c_void, hdr: *const [f32; 2]);
+    }
+    let state = |hdr: bool| if hdr { [2.5_f32, 4.0] } else { [1.0, 1.0] };
+    let _sdl = TEST_LOCK.lock().unwrap();
+    // SAFETY: as in the test above; each window is destroyed before the next one.
+    unsafe {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, c"dummy".as_ptr());
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", error());
+        let id = SDL_GetPrimaryDisplay();
+        let display = SDL_GetVideoDisplay(id);
+        assert!(!display.is_null(), "{}", error());
+        for hdr in [false, true] {
+            SDL_SetDisplayHDRProperties(display, &state(hdr));
+            let window = SDL_CreateWindow(c"HDR switch".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+            assert!(!window.is_null(), "{}", error());
+            assert_eq!(compositor_window_hdr(window), hdr, "as created");
+            SDL_SetDisplayHDRProperties(display, &state(!hdr));
+            // Stock SDL, as on Windows, leaves the display's property as it was.
+            SDL_SetBooleanProperty(SDL_GetDisplayProperties(id), SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, hdr);
+            assert_eq!(compositor_window_hdr(window), !hdr, "switched while it is open");
+            assert_eq!(window_display_hdr(window), hdr, "the display's property would be out of date");
+            SDL_DestroyWindow(window);
+        }
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    }
+}
+
+#[test]
+fn on_windows_hdr_is_offered_only_where_a_stream_can_start() {
+    for (window_hdr, own, another, offered, case) in [
+        (false, false, false, false, "HDR off everywhere"),
+        (true, true, false, true, "HDR on here"),
+        (false, true, false, false, "HDR on here, no brighter than Windows' SDR white"),
+        (false, false, true, true, "HDR on another monitor: move the window"),
+        (false, true, true, true, "no headroom here, HDR on another monitor"),
+    ] {
+        assert_eq!(windows_display_hdr_for(window_hdr, (own, another)), offered, "{case}");
+    }
+}
+
 // nightjar#132: SDL kept the screen awake from the first window until Nightjar quit.
 #[test]
 fn the_screen_is_kept_awake_only_while_streaming() {
@@ -133,14 +223,18 @@ fn the_screen_is_kept_awake_only_while_streaming() {
         // In the launcher, controller input holds it for a while: the desktop does not see it.
         let mut launcher = LauncherAwake::default();
         let now = std::time::Instant::now();
-        launcher.apply(now);
+        launcher.apply(now, false);
         assert!(SDL_ScreenSaverEnabled(), "no controller input yet");
+        launcher.apply(now, true);
+        assert!(!SDL_ScreenSaverEnabled(), "a transfer needs it");
+        launcher.apply(now, false);
+        assert!(SDL_ScreenSaverEnabled(), "and is done");
         launcher.active(now);
-        launcher.apply(now);
+        launcher.apply(now, false);
         assert!(!SDL_ScreenSaverEnabled(), "a controller was used");
-        launcher.apply(now + LAUNCHER_AWAKE - std::time::Duration::from_secs(1));
+        launcher.apply(now + LAUNCHER_AWAKE - std::time::Duration::from_secs(1), false);
         assert!(!SDL_ScreenSaverEnabled());
-        launcher.apply(now + LAUNCHER_AWAKE);
+        launcher.apply(now + LAUNCHER_AWAKE, false);
         assert!(SDL_ScreenSaverEnabled(), "free to sleep once it has been idle");
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
@@ -629,4 +723,212 @@ fn macos_skips_display_mode_switches_on_scaled_or_matching_modes_and_checks_boun
     // Degenerate bounds fail safely.
     assert!(!fullscreen_covers_display((0, 0), (0, 0), (0, 0, 2240, 1260)));
     assert!(!fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 0, 0)));
+}
+
+/// What SDL lists on a Wayland desktop for a 3840x2160 screen at `scale` (read with SDL 3.4.22 under
+/// KWin 6.8): the screen's pixels, the scaled desktop's points with their density, and the sizes it
+/// can have the compositor enlarge. The desktop's own mode comes first here.
+fn wayland_modes(scale: f32) -> (FullscreenModeCandidate, Vec<FullscreenModeCandidate>) {
+    let mode = |w, h, pixel_density| FullscreenModeCandidate { w, h, pixel_density, refresh_rate: 120.0 };
+    let desktop = match scale {
+        2.0 => mode(1920, 1080, 2.0),
+        1.75 => mode(2194, 1234, 3840.0 / 2194.0),
+        1.5 => mode(2560, 1440, 1.5),
+        _ => mode(3840, 2160, 1.0),
+    };
+    let mut modes = vec![mode(3840, 2160, 1.0)];
+    if scale != 1.0 {
+        modes.push(desktop);
+    }
+    modes.extend([(3200, 1800), (2880, 1620), (2560, 1600), (2560, 1440), (1920, 1080), (1280, 720)].map(|(w, h)| mode(w, h, 1.0)));
+    (desktop, modes)
+}
+
+/// The surface a stream gets: SDL makes a fullscreen window with a mode exactly its `w` x `h`
+/// pixels, and one without a mode the whole screen.
+fn wayland_surface(scale: f32, stream: (i32, i32)) -> ((i32, i32), bool) {
+    let (desktop, modes) = wayland_modes(scale);
+    let picked = exclusive_mode(FullscreenModes::Surface, Some(desktop), &modes, (stream.0, stream.1, 120.0));
+    (picked.map_or(desktop.backing_pixels(), |i| (modes[i].w, modes[i].h)), picked.is_none())
+}
+
+#[test]
+fn a_scaled_wayland_desktop_shows_a_fullscreen_stream_in_all_its_pixels() {
+    // At 200 % the stream got 1920x1080 pixels, at 175 % 2194x1234 and at 150 % 2560x1440.
+    for scale in [2.0, 1.75, 1.5] {
+        let (surface, borderless) = wayland_surface(scale, (3840, 2160));
+        assert_eq!(surface, (3840, 2160), "scale {scale}");
+        // Borderless keeps the desktop's density: menus and pointer keep their size.
+        assert!(borderless, "scale {scale}");
+        // An ultrawide stream takes the screen's width too.
+        assert_eq!(wayland_surface(scale, (3440, 1440)).0, (3840, 2160), "scale {scale}");
+        // Larger than the screen: borderless, as before.
+        assert_eq!(wayland_surface(scale, (5120, 2880)), ((3840, 2160), true), "scale {scale}");
+    }
+    // Unscaled, the mode was always the screen's.
+    assert_eq!(wayland_surface(1.0, (3840, 2160)), ((3840, 2160), false));
+}
+
+#[test]
+fn a_smaller_wayland_stream_keeps_a_surface_of_its_own_size() {
+    for scale in [2.0, 1.75, 1.5, 1.0] {
+        for stream in [(2560, 1440), (1920, 1080), (1280, 720)] {
+            assert_eq!(wayland_surface(scale, stream), (stream, false), "scale {scale}");
+        }
+    }
+    // A screen SDL has no list for (2880x1800 at 200 %) has all its pixels as well.
+    let mode = |w, h, pixel_density| FullscreenModeCandidate { w, h, pixel_density, refresh_rate: 120.0 };
+    let desktop = mode(1440, 900, 2.0);
+    let modes = [mode(2880, 1800, 1.0), desktop, mode(2560, 1600, 1.0), mode(1920, 1200, 1.0)];
+    let picked = |w, h| exclusive_mode(FullscreenModes::Surface, Some(desktop), &modes, (w, h, 120.0));
+    assert_eq!(picked(2880, 1800), None);
+    assert_eq!(picked(1920, 1200), Some(3));
+}
+
+#[test]
+fn displays_that_switch_keep_their_choice_of_modes() {
+    let mode = |w, h, pixel_density| FullscreenModeCandidate { w, h, pixel_density, refresh_rate: 120.0 };
+    // Windows and X11: pixels at density 1 whatever the scaling, and always the chosen mode.
+    let modes = [mode(1920, 1080, 1.0), mode(3840, 2160, 1.0)];
+    let picked = exclusive_mode(FullscreenModes::Switch, Some(modes[1]), &modes, (3840, 2160, 120.0));
+    assert_eq!(picked, Some(1));
+    // A Mac stays on a scaled desktop, and on one that shows all of the stream.
+    let scaled = mode(1920, 1080, 2.0);
+    assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(scaled), &modes, (3840, 2160, 120.0)), None);
+    assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(modes[1]), &modes, (3840, 2160, 120.0)), None);
+    assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(modes[0]), &modes, (3840, 2160, 120.0)), Some(1));
+}
+
+fn audio_category_hint() -> Option<String> {
+    // SAFETY: SDL returns a static/NUL-terminated string or null; copied before returning.
+    let value = unsafe { SDL_GetHint(SDL_HINT_AUDIO_CATEGORY) };
+    (!value.is_null()).then(|| {
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+#[test]
+fn the_interface_category_is_ambient_only_while_that_device_opens() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: serialized under `TEST_LOCK`; both strings are static and NUL-terminated.
+    unsafe { SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, c"ambient".as_ptr()) };
+    let media_seen = with_default_audio_category(audio_category_hint);
+    assert_eq!(
+        media_seen, None,
+        "stream, microphone and Work opens start from SDL's default category"
+    );
+    assert_eq!(audio_category_hint(), None);
+    let interface_seen = with_interface_audio_category(audio_category_hint);
+    assert_eq!(interface_seen.as_deref(), Some("ambient"));
+    assert_eq!(audio_category_hint(), None);
+    // SAFETY: serialized under `TEST_LOCK`.
+    unsafe { SDL_ResetHint(SDL_HINT_AUDIO_CATEGORY) };
+}
+
+#[test]
+fn audio_category_wrappers_serialize_concurrent_opens() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (media_tx, media_rx) = std::sync::mpsc::channel();
+
+    let interface_thread = std::thread::spawn(move || {
+        with_interface_audio_category(|| {
+            assert_eq!(audio_category_hint().as_deref(), Some("ambient"));
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            // No concurrent default-category open may have cleared the hint mid-open.
+            assert_eq!(audio_category_hint().as_deref(), Some("ambient"));
+        });
+    });
+
+    entered_rx.recv().unwrap();
+
+    let media_thread = std::thread::spawn(move || {
+        with_default_audio_category(|| {
+            let hint = audio_category_hint();
+            media_tx.send(hint).unwrap();
+        });
+    });
+
+    assert!(
+        media_rx
+            .recv_timeout(std::time::Duration::from_millis(30))
+            .is_err(),
+        "default-category open must wait while interface-category open holds the lock"
+    );
+
+    release_tx.send(()).unwrap();
+    interface_thread.join().unwrap();
+    let media_hint = media_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("default-category open must proceed once interface open finishes");
+    media_thread.join().unwrap();
+    assert_eq!(media_hint, None);
+    assert_eq!(audio_category_hint(), None);
+
+    // Parallel interleaving across threads must never cross-contaminate hints.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..200 {
+                let seen = with_interface_audio_category(audio_category_hint);
+                assert_eq!(seen.as_deref(), Some("ambient"));
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..200 {
+                let seen = with_default_audio_category(audio_category_hint);
+                assert_eq!(seen, None);
+            }
+        });
+    });
+    assert_eq!(audio_category_hint(), None);
+}
+
+#[test]
+fn external_audio_session_keeps_external_hint_across_default_and_interface_opens() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetExternal;
+    impl Drop for ResetExternal {
+        fn drop(&mut self) {
+            set_external_audio_session(false);
+        }
+    }
+    let _reset = ResetExternal;
+
+    set_external_audio_session(true);
+    assert_eq!(audio_category_hint().as_deref(), Some("external"));
+
+    // Stream playback, microphone, and controller opens must keep "external" while `ios_bridge`
+    // owns AVAudioSession so SDL CoreAudio never overwrites category/mode/AllowBluetooth.
+    let stream_seen = with_default_audio_category(audio_category_hint);
+    assert_eq!(stream_seen.as_deref(), Some("external"));
+    assert_eq!(audio_category_hint().as_deref(), Some("external"));
+
+    // Even if an interface open ran defensively, dropping its guard restores "external".
+    let interface_seen = with_interface_audio_category(audio_category_hint);
+    assert_eq!(interface_seen.as_deref(), Some("ambient"));
+    assert_eq!(audio_category_hint().as_deref(), Some("external"));
+
+    // Once the stream session deactivates, non-interface opens return to SDL's default category.
+    set_external_audio_session(false);
+    assert_eq!(audio_category_hint(), None);
+    let work_seen = with_default_audio_category(audio_category_hint);
+    assert_eq!(work_seen, None);
+    assert_eq!(audio_category_hint(), None);
+}
+
+#[test]
+fn ios_audio_session_close_patch_is_wired_for_ios_and_tvos_only() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/ios-audio-session-close.patch");
+    assert!(patch.contains("a/src/audio/coreaudio/SDL_coreaudio.m"));
+    assert!(patch.contains("data.closing = open ? NULL : device;"));
+    assert!(patch.contains("device != data->closing"));
+    assert!(patch.contains("SDL_strcasecmp(hint, \"external\") == 0"));
+    assert!(patch.contains("open || session_active"));
+    assert!(patch.contains("AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation"));
+    assert!(include_str!("../../ios-deps.sh").contains("ios-audio-session-close.patch"));
+    assert!(!include_str!("../../macos-deps.sh").contains("ios-audio-session-close.patch"));
 }

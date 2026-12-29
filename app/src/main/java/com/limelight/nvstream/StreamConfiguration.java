@@ -29,11 +29,13 @@ public class StreamConfiguration {
     }
     
     private NvApp app;
+    private String pauseAndPlay;
     private int width, height;
     private int refreshRate;
     private int launchRefreshRate;
     private int launchRefreshRateX100;
     private int clientRefreshRateX100;
+    private int screenRateX100;
     private boolean virtualDisplay;
     private int virtualDisplayScale = 100;
     // The virtual display's Windows scale (rlDisplayScale); 0 keeps the PC's own.
@@ -55,7 +57,12 @@ public class StreamConfiguration {
     private boolean hdrStaticOnly;
     private boolean frameWarp;
     private boolean motionCover;
+    private boolean spatialSound;
+    private String audioOutputDevice;
+    private boolean soundAsMedia;
     private boolean rateChange;
+    // A foldable's screen that is not in use, {width, height} in the stream's orientation; null for none.
+    private int[] otherScreen;
     private HdrBrightness displayLuminance;
     private HdrCalibrationStore.Volume hdrCalibration;
     private int bitrate;
@@ -63,6 +70,7 @@ public class StreamConfiguration {
     private boolean probeFirstBitrate;
     // The user did not choose the bitrate, so a PyroWave stream starts at PyroWave's own default.
     private boolean automaticBitrate;
+    boolean measuredStart;
     // This client's cap on the bitrate (the mobile data limit), 0 for none; PyroWave's start stays under it.
     private int bitrateLimitKbps;
     private boolean sops;
@@ -88,15 +96,30 @@ public class StreamConfiguration {
     private int colorSpace;
     private boolean persistGamepadsAfterDisconnect;
     private boolean resumeOnly;
+    String shortcutTitle;
     private boolean joinRunning;
     private boolean allowIdleSessionEnd = true;
+    private boolean automaticReconnect;
+    private boolean returnsAfterSessionSwitch;
     private boolean neverReplace;
 
     public static class Builder {
         private StreamConfiguration config = new StreamConfiguration();
         
+        /** Opaque offer for this one launch, never a setting or permission to replace a game. */
+        public StreamConfiguration.Builder setPauseAndPlay(String generation) {
+            config.pauseAndPlay = generation;
+            return this;
+        }
+
         public StreamConfiguration.Builder setApp(NvApp app) {
             config.app = app;
+            return this;
+        }
+
+        /** Null for ordinary starts, empty for a shortcut without a name, which starts by its UUID or its number alone. */
+        public StreamConfiguration.Builder setShortcutTitle(String title) {
+            config.shortcutTitle = title;
             return this;
         }
 
@@ -126,6 +149,18 @@ public class StreamConfiguration {
         /** Joins whatever game the PC runs, also another device's: {@code /resume} starts nothing, and fails when no game runs. */
         public StreamConfiguration.Builder setJoinRunning(boolean joinRunning) {
             config.joinRunning = joinRunning;
+            return this;
+        }
+
+        /** Nobody pressed anything: a lost stream comes back by itself. */
+        public StreamConfiguration.Builder setAutomaticReconnect(boolean automaticReconnect) {
+            config.automaticReconnect = automaticReconnect;
+            return this;
+        }
+
+        /** This stream reconnects by itself, so a Windows session switch on the PC may bring it back with its game. */
+        public StreamConfiguration.Builder setReturnsAfterSessionSwitch(boolean returns) {
+            config.returnsAfterSessionSwitch = returns;
             return this;
         }
 
@@ -178,6 +213,12 @@ public class StreamConfiguration {
             return this;
         }
 
+        /** The stream may use earlier speed measurements. This never runs a new probe. */
+        public StreamConfiguration.Builder setMeasuredStart(boolean measured) {
+            config.measuredStart = measured;
+            return this;
+        }
+
         /** This client's cap on the bitrate, 0 for none: PyroWave's default or floor never starts above it. */
         public StreamConfiguration.Builder setBitrateLimit(int kbps) {
             config.bitrateLimitKbps = kbps;
@@ -187,6 +228,14 @@ public class StreamConfiguration {
         /** "HDR10 only": asks a PC that can for a stream without HDR10+ and HDR Vivid. */
         public StreamConfiguration.Builder setHdrStaticOnly(boolean staticOnly) {
             config.hdrStaticOnly = staticOnly;
+            return this;
+        }
+
+        /** Place this stream's sound around the player ({@code binding.audio.SpatialSound}), who listens on the preferred output. */
+        public StreamConfiguration.Builder setSpatialSound(boolean spatialSound, String audioOutputDevice, boolean soundAsMedia) {
+            config.spatialSound = spatialSound;
+            config.audioOutputDevice = audioOutputDevice;
+            config.soundAsMedia = soundAsMedia;
             return this;
         }
 
@@ -205,6 +254,15 @@ public class StreamConfiguration {
         /** Asks for mid-stream rate changes (0x553C), which only the Rust engine sends. */
         public StreamConfiguration.Builder setRateChange(boolean rateChange) {
             config.rateChange = rateChange;
+            return this;
+        }
+
+        /**
+         * A foldable's other screen, {width, height} in the stream's orientation, for a PC whose
+         * virtual display can take that size during the stream (0x555E); null asks for nothing.
+         */
+        public StreamConfiguration.Builder setOtherScreen(int[] size) {
+            config.otherScreen = size == null ? null : size.clone();
             return this;
         }
 
@@ -253,6 +311,12 @@ public class StreamConfiguration {
 
         public StreamConfiguration.Builder setClientRefreshRateX100(int refreshRateX100) {
             config.clientRefreshRateX100 = refreshRateX100;
+            return this;
+        }
+
+        /** The rate x 100 the screen shows the stream at, apart from the stream's own; 0 when it shows none. */
+        public StreamConfiguration.Builder setScreenRateX100(int screenRateX100) {
+            config.screenRateX100 = screenRateX100;
             return this;
         }
 
@@ -399,6 +463,18 @@ public class StreamConfiguration {
         return hdrStaticOnly;
     }
 
+    public boolean getSpatialSound() {
+        return spatialSound;
+    }
+
+    public String getAudioOutputDevice() {
+        return audioOutputDevice;
+    }
+
+    public boolean getSoundAsMedia() {
+        return soundAsMedia;
+    }
+
     public boolean getMotionCover() {
         return motionCover;
     }
@@ -416,6 +492,10 @@ public class StreamConfiguration {
         return rateChange;
     }
 
+    public int[] getOtherScreen() {
+        return otherScreen == null ? null : otherScreen.clone();
+    }
+
     public HdrBrightness getDisplayLuminance() {
         return displayLuminance;
     }
@@ -427,6 +507,8 @@ public class StreamConfiguration {
     public int getMaxPacketSize() {
         return maxPacketSize;
     }
+
+    public String getPauseAndPlay() { return pauseAndPlay; }
 
     public NvApp getApp() {
         return app;
@@ -450,6 +532,14 @@ public class StreamConfiguration {
 
     public boolean isJoinRunning() {
         return joinRunning;
+    }
+
+    public boolean isAutomaticReconnect() {
+        return automaticReconnect;
+    }
+
+    public boolean getReturnsAfterSessionSwitch() {
+        return returnsAfterSessionSwitch;
     }
 
     public boolean isIdleSessionEndAllowed() {
@@ -518,6 +608,10 @@ public class StreamConfiguration {
 
     public int getClientRefreshRateX100() {
         return clientRefreshRateX100;
+    }
+
+    public int getScreenRateX100() {
+        return screenRateX100;
     }
 
     public boolean getVirtualDisplay() {

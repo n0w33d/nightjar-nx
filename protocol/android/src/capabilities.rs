@@ -85,12 +85,17 @@ fn feature_key(feature: Feature) -> &'static str {
         Feature::SharedFolders => "shared_folders",
         Feature::Coop => "coop",
         Feature::MicOnly => "mic_only",
+        Feature::SpeakersOnly => "speakers_only",
         Feature::ContinueHere => "continue_here",
         Feature::InternetPlay => "internet_play",
         Feature::QuickSuspend => "quick_suspend",
+        Feature::PauseAndPlay => "pause_and_play",
+        Feature::TargetedQuit => "targeted_quit",
+        Feature::TargetedEnd => "targeted_end",
         Feature::StreamDvr => "stream_dvr",
         Feature::StreamDoctorV2 => "stream_doctor_v2",
         Feature::LaunchCurtain => "launch_curtain",
+        Feature::HeadphoneSurround => "headphone_surround",
         Feature::HubSync => "hub_sync",
         Feature::PartyAudio => "party_audio",
         Feature::Gf16Fec => "gf16_fec",
@@ -100,6 +105,7 @@ fn feature_key(feature: Feature) -> &'static str {
         Feature::ChaChaCipher => "chacha_cipher",
         Feature::AeadAudio => "aead_audio",
         Feature::AckedLtr => "acked_ltr",
+        Feature::InputRepeat => "input_repeat",
         Feature::HdrCalibration => "hdr_calibration",
         Feature::GamepadOverride => "gamepad_override",
         Feature::WorkstationWorkspaces => "workstation_workspaces",
@@ -108,8 +114,11 @@ fn feature_key(feature: Feature) -> &'static str {
         Feature::WifiKeepAwake => "wifi_keep_awake",
         Feature::PrivacyCurtain => "privacy_curtain",
         Feature::MonitorSwitch => "monitor_switch",
+        Feature::FrameGeneration => "frame_generation",
         Feature::DvrDownload => "dvr_download",
         Feature::WorkstationAgent => "workstation_agent",
+        Feature::GameUpdates => "game_updates",
+        Feature::ScreenChange => "screen_change",
     }
 }
 
@@ -134,6 +143,7 @@ fn reason_name(reason: Reason) -> &'static str {
 }
 
 pub(crate) fn snapshot(caps: &HostCapabilities) -> Value {
+    let target = caps.quit_target();
     let mut features = Map::new();
     for &feature in &Feature::ALL {
         let entry = match caps.availability(feature) {
@@ -156,6 +166,9 @@ pub(crate) fn snapshot(caps: &HostCapabilities) -> Value {
         "max_video_packet": caps.max_video_packet(),
         "nvidia_enhancements": caps.nvidia_enhancements(),
         "native_features": caps.native_features(),
+        "targeted_quit": caps.targeted_quit(),
+        "game_quit_target": target.as_ref().map(ToString::to_string),
+        "game_quit_app_id": target.map(|target| target.app_id),
         "offers_rtx_hdr": caps.offers_enhancement(RTX_HDR),
         "offers_rtx_video": caps.offers_enhancement(RTX_VIDEO),
         "one_byte_server_commands": caps.one_byte_server_commands(),
@@ -277,6 +290,7 @@ mod tests {
                 "pairing.approve",
                 "session.privacy_curtain",
                 "session.monitor_switch",
+                "session.frame_generation",
                 "stream.dvr.download",
                 "workstation_agent"
             ],
@@ -304,6 +318,7 @@ mod tests {
         assert_eq!(ok["features"]["wifi_keep_awake"]["state"], "supported");
         assert_eq!(ok["features"]["privacy_curtain"]["state"], "supported");
         assert_eq!(ok["features"]["monitor_switch"]["state"], "supported");
+        assert_eq!(ok["features"]["frame_generation"]["state"], "supported");
         assert_eq!(ok["features"]["dvr_download"]["state"], "supported");
         assert_eq!(ok["features"]["workstation_agent"]["state"], "supported");
 

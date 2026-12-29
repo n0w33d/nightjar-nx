@@ -82,6 +82,28 @@ final class ControllerGamepadRouter {
         }
     }
 
+    /**
+     * The on-screen keyboard takes the pads. A USB pad's release goes to the PC from its own thread with its next
+     * report, which a pad held still does not send; its trigger effects end at once.
+     */
+    void releaseUsbTriggers() {
+        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
+            releaseTriggers(context);
+        }
+    }
+
+    private void releaseTriggers(ControllerHandler.GenericControllerContext context) {
+        // Not between a USB report storing its trigger positions and handing them to the effects.
+        synchronized (context) {
+            if (context.leftTrigger != 0 || context.rightTrigger != 0) {
+                context.leftTrigger = context.rightTrigger = 0;
+                // The game's trigger effects feel the release too, or a buzz stays when the triggers are let go
+                // while the input goes elsewhere.
+                handler.rumble.onTriggersReleased(context);
+            }
+        }
+    }
+
     void releaseUsbInput(ControllerHandler.UsbDeviceContext context) {
         releaseInput(context);
         // A pad whose capabilities have not reached the host yet has nothing to release there,
@@ -104,7 +126,7 @@ final class ControllerGamepadRouter {
 
     private void releaseInput(ControllerHandler.GenericControllerContext context) {
         context.inputMap = 0;
-        context.leftTrigger = context.rightTrigger = 0;
+        releaseTriggers(context);
         context.leftStickX = context.leftStickY = 0;
         context.rightStickX = context.rightStickY = 0;
         releaseMouseButtons(context);
@@ -116,6 +138,7 @@ final class ControllerGamepadRouter {
         if (context.guideHold.cancelPending()) {
             handler.mainThreadHandler.removeCallbacks(context.guideHoldRunnable);
         }
+        context.guideHeldDown = null;
         if (context.guideTapEnd != null) {
             handler.mainThreadHandler.removeCallbacks(context.guideTapEnd);
             context.guideTapEnd = null;
@@ -127,6 +150,7 @@ final class ControllerGamepadRouter {
         }
         context.startTapping = false;
         context.startHeldDown = null;
+        handler.padShortcuts.release(context);
         if (context instanceof ControllerHandler.InputDeviceContext) {
             ControllerHandler.InputDeviceContext inputContext = (ControllerHandler.InputDeviceContext) context;
             inputContext.pressedButtons.clear();
@@ -298,6 +322,14 @@ final class ControllerGamepadRouter {
         }
     }
 
+    /** {@code removed} left a slot it shared: the PC goes on with what the others there hold. */
+    void sendInputLeftOnSlot(ControllerHandler.GenericControllerContext removed) {
+        // Their gamepad input, whether or not this one was the mouse
+        removed.mouseEmulationActive = false;
+        fuseAndSendControllerInput(removed, removed.controllerNumber, true, handler.usbDeviceContexts.valuesSnapshot(),
+                false, handler.slots.topologyGeneration());
+    }
+
     private boolean fuseAndSendControllerInput(ControllerHandler.GenericControllerContext originalContext,
                                                short controllerNumber,
                                                boolean physical,
@@ -443,16 +475,18 @@ final class ControllerGamepadRouter {
                 context.rightTriggerAxisUsed,
                 context.hatXAxisUsed,
                 context.hatYAxisUsed,
-                context.inputMap,
-                axisSetOut);
+                context.inputMap, context.leftTrigger, context.rightTrigger, axisSetOut);
         context.inputMap = axisSetOut[0];
-        // The native call starts from zeroed triggers and sticks and only fills the axes this
-        // device has. Keep the current values for the rest, as the Java code before 6.4.0 did:
-        // a pad with digital ZL/ZR (no trigger axes) otherwise has its held trigger cleared by
-        // every stick event until the key repeat sets it again.
         if (hasTriggers) {
-            context.leftTrigger = (byte) axisSetOut[1];
-            context.rightTrigger = (byte) axisSetOut[2];
+            int left = axisSetOut[1], right = axisSetOut[2];
+            byte previousLeft = context.leftTrigger, previousRight = context.rightTrigger;
+            // A pulled trigger is a button to a Select that waits for a combo: Select goes to the PC first.
+            if (handler.padShortcuts.watches(context)) handler.padShortcuts.triggers(context, left, right);
+            context.leftTrigger = (byte) left;
+            context.rightTrigger = (byte) right;
+            if (context.leftTrigger != previousLeft || context.rightTrigger != previousRight) {
+                handler.rumble.onInputTriggersMoved(context, context.leftTrigger & 0xFF, context.rightTrigger & 0xFF);
+            }
         }
         if (hasLeftStick) {
             context.leftStickX = (short) axisSetOut[3];
@@ -517,6 +551,9 @@ final class ControllerGamepadRouter {
         boolean isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE);
         if (!isTouchpad && !isMouse) {
             return false;
+        }
+        if (handler.stopped || !handler.inputEnabled) {
+            return true;
         }
 
         // Only get a context if one already exists. We want to ensure we don't report non-gamepads.
@@ -626,6 +663,9 @@ final class ControllerGamepadRouter {
     }
 
     boolean handleMotionEvent(MotionEvent event) {
+        if (handler.stopped || !handler.inputEnabled) {
+            return true;
+        }
         ControllerHandler.InputDeviceContext context = handler.getContextForEvent(event);
         if (context == null) {
             return true;
@@ -677,6 +717,12 @@ final class ControllerGamepadRouter {
                 }
             }
             return true;
+        }
+
+        if (handler.padShortcuts.watches(context)) {
+            int hidden = handler.padShortcuts.hat(context, hatX, hatY);
+            if ((hidden & (ControllerPacket.LEFT_FLAG | ControllerPacket.RIGHT_FLAG)) != 0) hatX = 0;
+            if ((hidden & (ControllerPacket.UP_FLAG | ControllerPacket.DOWN_FLAG)) != 0) hatY = 0;
         }
 
         if (hatX != 0 || hatY != 0) {
@@ -819,6 +865,7 @@ final class ControllerGamepadRouter {
         int flags = ControllerMouseTick.compute(
                 context.leftStickX, context.leftStickY, context.rightStickX, context.rightStickY,
                 scrollStickMode, fixedStep, handler.prefConfig.mouseEmulationSensitivity,
+                handler.gestures != null ? handler.gestures.controllerMouseLines() : 0,
                 context.mouseTickFloatOut);
         if ((flags & 1) != 0) {
             short dx;
@@ -863,7 +910,7 @@ final class ControllerGamepadRouter {
 
     private void sendMouseMove(short dx, short dy) {
         handler.conn.sendMouseMove(dx, dy);
-        if (handler.gestures != null) handler.gestures.onControllerMouseMove();
+        if (handler.gestures != null) handler.gestures.onControllerMouseMove(dx, dy);
     }
 
     void toggleMouseEmulation(ControllerHandler.GenericControllerContext context) {

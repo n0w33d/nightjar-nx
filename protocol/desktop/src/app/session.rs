@@ -50,6 +50,7 @@ impl App {
                 (cfg!(target_os = "tvos") && source == input_source::InputSource::Remote)
                     .then(|| tr("Play/Pause on the remote opens the Control Center").to_owned())
             })
+            .or_else(|| self.finger_menu_hint(settings))
             .or_else(|| {
                 // A finger on iOS reads as no source, which elsewhere is a mouse beside a keyboard.
                 let keys = source.names_keys()
@@ -61,25 +62,39 @@ impl App {
             })
     }
 
+    /// How a finger opens the Control Center, when one started the stream on Windows or Linux.
+    fn finger_menu_hint(&self, settings: &config::Settings) -> Option<String> {
+        (self.launcher.finger && self.launcher.touch_screen)
+            .then(|| {
+                finger_menu_hint(
+                    stream::finger_taps::actions(settings),
+                    self.launcher.taps_kept,
+                    settings.floating_stream_button,
+                )
+            })
+            .flatten()
+            .map(str::to_owned)
+    }
+
     pub(crate) fn begin_stream(
         &mut self,
         connecting: Connecting,
         session: nightjar_core::session::Session,
         facts: stream::Facts,
     ) {
-        // Drop the previous stream's handle first: on macOS its observers must be gone
-        // before the new ones install, or the old tokens are overwritten and lost.
-        drop(self.session_lock.take());
-        self.session_lock = Some(stream::session_lock::SessionLock::start());
-        self.session_locked = false;
-        self.lock_mic_was_muted = false;
+        // Split screen: the side playing beside this start steps aside for it.
+        self.split_park_for(&connecting.settings);
+        let locked = self.lock_watch.stream_begins();
         self.ui_feedback.suspend_for_stream();
         self.work.set_stream_audio_suppressed(true);
         ui::feedback_hook::set_stream_active(&self.gui.ctx, true);
+        let magnifier = std::mem::take(&mut self.overlay.magnifier);
         self.overlay = StreamOverlay::default();
+        self.overlay.magnifier = magnifier;
         // Connection can finish before the next launcher frame. A queued
         // Back press must not escape to the overlay or the returning launcher.
         self.gui.cancel_launcher_nav();
+        self.launcher.stream_takes_controllers();
         self.stick_nav.clear();
         self.trigger_nav.clear();
         self.nav_repeat.clear();
@@ -90,6 +105,8 @@ impl App {
         Sc26StreamPointerButtons::default().store(&self.gui);
         // The Control Center's hints start with what started the stream.
         self.overlay.input = self.launcher.input_source;
+        self.overlay.finger = self.launcher.finger;
+        self.launcher.taps_kept = stream::finger_taps::system_keeps_taps();
         if let Some(auto) = self.autostream.as_mut() {
             auto.streaming_began();
         }
@@ -97,7 +114,9 @@ impl App {
             cli.streaming_began();
         }
         let settings = connecting.settings.clone();
+        self.pads.set_layers(connecting.plan().controller_layers());
         self.pads.configure(&settings);
+        self.pads.set_shortcuts(self.launcher.combo_shortcuts());
         let display = display_of(self.window);
         self.overlay.cached_display = Some(display);
         let pacing = connecting.pacing;
@@ -117,10 +136,13 @@ impl App {
         // A VRR stream with `vrr_tear_free = false` ("Fastest") presents `IMMEDIATE` on Wayland
         // unless `NIGHTJAR_WAYLAND_VRR_TEARING=0` overrides it (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
-        sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            settings.vrr_tear_free,
-            stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
-        ));
+        sdl::stream_begins(
+            self.renderer,
+            stream::wl_scanout::vrr_tearing(
+                settings.vrr_tear_free,
+                stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
+            ),
+        );
         // "HDR brightness follows the desktop": an installed description follows it in place.
         #[cfg(target_os = "linux")]
         stream::wl_scanout::set_brightness(stream::wl_scanout::Brightness::of_setting(
@@ -201,29 +223,22 @@ impl App {
         }
         // A bitrate the player set before a reconnect keeps automatic bitrate off, as it was.
         let manual_bitrate = connecting.plan().bitrate_before_manual.is_some();
-        let mut streaming = Streaming::new(connecting, session, facts, display);
-        streaming.clear_sc26_pending_warps();
+        let mut streaming = Streaming::new(connecting, session, facts, display, locked);
+        streaming.clear_pending_warps();
         self.overlay.disconnect_quits = self.disconnect_quits(&streaming);
-        self.overlay.privacy_curtain.reset();
-        self.overlay.monitor_switch.reset();
+        self.overlay.forget_pc();
         self.overlay.radial_wheel = nightjar_policy::radial_wheel::RadialWheelState::new();
         self.overlay.screenshot_after_menu = false;
         self.overlay.pending_radial_action = None;
         self.overlay.pending_radial_start_tap = None;
         self.pads.stop_rumble();
-        // Load custom mobile virtual pad layouts if saved in the config folder.
-        let osc_land_path = self.store.dir().join("osc_layout_landscape.json");
-        if let Ok(bytes) = std::fs::read(&osc_land_path)
-            && let Ok(layout) = serde_json::from_slice(&bytes)
-        {
-            streaming.mobile.pad_layout_landscape = layout;
-        }
-        let osc_port_path = self.store.dir().join("osc_layout_portrait.json");
-        if let Ok(bytes) = std::fs::read(&osc_port_path)
-            && let Ok(layout) = serde_json::from_slice(&bytes)
-        {
-            streaming.mobile.pad_layout_portrait = layout;
-        }
+        (
+            streaming.mobile.pad_layout_landscape,
+            streaming.mobile.pad_layout_portrait,
+        ) = self.store.osc_layouts();
+        self.overlay
+            .magnifier
+            .begin(streaming.plan.reconnecting, || self.store.magnifier());
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
@@ -238,9 +253,6 @@ impl App {
             ios_bridge::configure_audio_session(with_mic, settings.mic_allow_bluetooth);
             streaming.mobile.ios_audio_mic_state = Some((with_mic, settings.mic_allow_bluetooth));
             ios_bridge::request_orientation(ui_win, settings.stream_orientation);
-            if settings.hdr && settings.hdr_max_brightness {
-                ios_bridge::set_hdr_brightness(ui_win, true);
-            }
             if settings.gamepad_motion_fallback && settings.controller_motion {
                 ios_bridge::set_device_motion_enabled(true);
             }
@@ -257,7 +269,8 @@ impl App {
         }
         streaming.watch_microphone_busy(self.waker.clone());
         self.pads.prepare_audio(
-            settings.controllers
+            !streaming.audio_only()
+                && settings.controllers
                 && settings.controller_audio
                 && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor,
         );
@@ -272,12 +285,13 @@ impl App {
             manual_bitrate,
             settings.lower_bitrate.keeps(),
             settings.lower_bitrate.busy_controller(),
-            streaming.quality_mode != config::QualityMode::Off,
+            streaming.quality_mode() != config::QualityMode::Off,
             streaming.facts.link_notice,
         ) {
             streaming.enable_adaptive_bitrate(true);
         }
-        if settings.controllers
+        if !streaming.audio_only()
+            && settings.controllers
             && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
         {
             self.pads.set_limit(streaming.facts.controller_limit);
@@ -302,15 +316,9 @@ impl App {
             unsafe { SDL_ShowCursor() };
             self.pointer.shown();
         }
-        let (pyrowave, notices_changed) = match self.hosts.get_mut(streaming.host_id) {
-            Some(host) => stream::pyrowave_notice(
-                &mut host.record,
-                settings.codec.is_pyrowave(),
-                streaming.facts.pyrowave_fallback.as_deref(),
-                streaming.facts.format,
-            ),
-            None => (None, false),
-        };
+        let pyrowave = streaming
+            .plan
+            .pyrowave_notice(streaming.facts.pyrowave_fallback.as_deref());
         let (frame_warp, frame_warp_changed) = match self.hosts.get_mut(streaming.host_id) {
             Some(host) => stream::frame_warp_notice(
                 &mut host.record,
@@ -319,7 +327,7 @@ impl App {
             ),
             None => (None, false),
         };
-        // Color lines once per PC per kind, like PyroWave above: a reconnect from this PC
+        // Color lines once per PC per kind: a reconnect from this PC
         // does not repeat what its first stream already said.
         let (color, color_changed) = match self.hosts.get_mut(streaming.host_id) {
             Some(host) => stream::claimed_color_notice(
@@ -329,10 +337,19 @@ impl App {
             ),
             None => (streaming.facts.color_notice.clone(), false),
         };
-        if notices_changed || frame_warp_changed || color_changed {
+        let (hdr_lost, hdr_changed) = match self.hosts.get_mut(streaming.host_id) {
+            Some(host) => stream::hdr_lost_notice(
+                &mut host.record,
+                settings.hdr,
+                streaming.facts.hdr_lost.as_deref(),
+                streaming.facts.format,
+            ),
+            None => (streaming.facts.hdr_lost.clone(), false),
+        };
+        if frame_warp_changed || color_changed || hdr_changed {
             self.save_hosts();
         }
-        let hdr_note = self.hdr_note.take();
+        let hdr_note = self.hdr_note.take().or(hdr_lost);
         #[cfg(target_os = "linux")]
         let decoder_notes =
             self.linux_stream_start(&settings, pacing == stream::present::PacingMode::Vsync);
@@ -357,7 +374,7 @@ impl App {
             .chain(steamos_vrr_overlay_note.as_deref())
             .chain(dock_vrr_note.as_deref())
             .chain(decoder_notes.iter().map(String::as_str))
-            .chain(pyrowave.as_deref())
+            .chain(pyrowave)
             .chain(streaming.facts.pyrowave_link.as_deref())
             .chain(streaming.facts.pyrowave_minimum.as_deref())
             .chain(streaming.facts.codec_fallback.as_deref())
@@ -377,7 +394,7 @@ impl App {
             ))
         } else if selected.is_some_and(|id| !profiles.entries.iter().any(|p| p.id == id)) {
             Some(tr(
-                "The selected profile is missing; main settings and PC/game overrides apply.",
+                "This profile is missing, so Nightjar uses your defaults and custom PC and game settings.",
             ))
         } else if profiles.automatic
             && profiles.home.is_some()
@@ -406,18 +423,40 @@ impl App {
         .or_else(|| {
             (cfg!(target_os = "tvos") && source == input_source::InputSource::Remote)
                 .then(|| tr("Play/Pause on the remote opens the Control Center").to_owned())
-        });
+        })
+        .or_else(|| self.finger_menu_hint(&settings));
         if let Some(toast) = stream_start_toast(
             settings.hide_connection_warnings,
             warning,
             (!notices.is_empty()).then_some(notices.as_str()),
             pad,
             source.names_keys(),
-        )
-        // HDR was asked for and is off: said also where the start's notices are hidden.
-        .or(hdr_note)
-        {
+            (hdr_note.as_deref(), pyrowave),
+        ) {
             streaming.show_toast(toast);
+        }
+        // It is about the player's money: said also where the start's notices are hidden.
+        if let Some(metered) = crate::metered_notice::take(
+            self.store.dir(),
+            &self.launcher.network,
+            settings
+                .mobile_bitrate_kbps
+                .max(self.launcher.profiles.mobile_limit_kbps),
+            streaming.facts.bitrate_lowered,
+        ) {
+            streaming.add_toast(metered);
+        }
+        if let Some(restored) = streaming
+            .plan
+            .recovery
+            .as_mut()
+            .and_then(|budget| budget.take_video_restored())
+        {
+            streaming.add_toast(if restored {
+                tr("Nightjar undid the last automatic change after video stopped.")
+            } else {
+                tr("Video stopped, so Nightjar reconnected with simpler picture settings.")
+            });
         }
         // Controllers this PC has no player slot for: said below the start's own notice.
         if !settings.hide_connection_warnings
@@ -462,13 +501,7 @@ impl App {
         // Surface an available in-app host update silently inside the Control Center only when
         // leaving the stream returns to the launcher (otherwise exiting kills the background
         // update worker); stream-start toast is opt-in only (hidden by default).
-        self.overlay.host_update_version = (!closes_app && !second_screen::this_process())
-            .then(|| {
-                self.hosts
-                    .get(streaming.host_id)
-                    .and_then(|h| h.ui_view().update_offer().map(str::to_owned))
-            })
-            .flatten();
+        self.overlay.host_update_version = self.host_update_offer(&streaming);
         if let Some(toast) = host_update_start_toast(
             settings.hide_connection_warnings,
             self.overlay.host_update_version.as_deref(),
@@ -495,8 +528,18 @@ impl App {
             }
         }
         self.loop_times = LoopTimes::default();
+        let by_hand = input_source::starts_by_hand(
+            self.overlay.input,
+            self.overlay.finger,
+            handheld::gamescope(),
+        );
+        streaming.note_hand(by_hand, false);
+        // A shortcut held behind a launch dialog must not change the return page after play.
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.links.discard_if(crate::apple_page_link::is_page_link);
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
+        self.split_began();
     }
 
     /// Dual screen mode: a stream of a game, with a second monitor and a PC that keeps a second
@@ -508,7 +551,7 @@ impl App {
         let Some((streaming, _)) = &self.streaming else {
             return;
         };
-        if streaming.mic_only() || streaming.facts.role != nightjar_core::http::AppRole::Stream {
+        if streaming.audio_only() || streaming.facts.role != nightjar_core::http::AppRole::Stream {
             return;
         }
         let Some(host) = self.hosts.get(streaming.host_id) else {
@@ -539,9 +582,13 @@ impl App {
                 }),
                 joined,
             );
-            second_screen::pick_display(&window_place::display_bounds(), main)
+            let displays = window_place::display_bounds();
+            second_screen::pick_display(&displays, main)
                 .ok_or_else(|| "no second monitor".to_owned())
                 .and_then(|point| {
+                    let other = window_place::holding(&displays, point)
+                        .filter(|&id| id != main)
+                        .ok_or_else(|| "no separate second monitor".to_owned())?;
                     let (pc, game) = second_screen::target(&host.record, streaming.app(), apps, running)?;
                     // This stream got past the PIN lock: the second screen's does not ask again.
                     let hand_over = match self.launcher.pin.as_ref().map(pin_ui::PinLock::hand_over) {
@@ -553,7 +600,10 @@ impl App {
                         }
                     };
                     second_screen::Companion::start(&pc, &game, point, joined, &hand_over)
-                        .map(|companion| (companion, pc, game, point))
+                        .map(|mut companion| {
+                            companion.monitors = [main.0, other.0];
+                            (companion, pc, game, point)
+                        })
                         .map_err(|e| format!("could not start: {e}"))
                 })
         };
@@ -568,9 +618,18 @@ impl App {
             Err(why) => {
                 eprintln!("nightjar: dual screen: no second screen: {why}");
                 if let Some((streaming, _)) = self.streaming.as_mut() {
-                    streaming.show_toast(tr("The second screen could not be opened."));
+                    streaming.add_toast(tr("The second screen could not be opened."));
                 }
             }
+        }
+    }
+
+    /// A monitor of one of the two streams is gone: the first stays, the second ends.
+    fn second_screen_lost_monitor(&mut self, gone: u32) {
+        if let Some(companion) = self.second_screen.take_if(|c| c.monitors.contains(&gone)) {
+            eprintln!("nightjar: dual screen: a monitor is gone, the second screen ends");
+            companion.end();
+            self.second_screen_gone();
         }
     }
 
@@ -618,13 +677,24 @@ impl App {
         self.second_screen = None;
         self.second_screen_gone();
         if failed && let Some((streaming, _)) = self.streaming.as_mut() {
-            streaming.show_toast(tr("The second screen could not be opened."));
+            streaming.add_toast(tr("The second screen could not be opened."));
         }
+    }
+
+    /// The host update the Control Center offers during this stream, if leaving it returns to the
+    /// launcher, which installs it.
+    pub(crate) fn host_update_offer(&self, streaming: &Streaming) -> Option<String> {
+        if streaming.closes_app || second_screen::this_process() {
+            return None;
+        }
+        self.hosts
+            .get(streaming.host_id)
+            .and_then(|h| h.ui_view().update_offer().map(str::to_owned))
     }
 
     /// Use the same choice for the Control Center's warning and the actual
     /// disconnect. An explicit CLI choice wins over this game's saved preference.
-    fn disconnect_quits(&self, streaming: &Streaming) -> bool {
+    pub(crate) fn disconnect_quits(&self, streaming: &Streaming) -> bool {
         let host = streaming.host_id;
         let app = streaming.app();
         let given = self
@@ -639,7 +709,7 @@ impl App {
                     .is_some_and(|h| h.record.quits_on_leave(&app.uuid, app.id))
             });
         nightjar_policy::launch::quits_on_leave(
-            chosen,
+            chosen && streaming.can_quit_game(),
             ui::policy_role(streaming.facts.role),
             true,
             second_screen::this_process(),
@@ -652,6 +722,13 @@ impl App {
         let Some((mut streaming, _timer)) = self.streaming.take() else {
             return;
         };
+        // The launcher, and a stream after this one, play with the main mappings again.
+        self.pads.set_layers(Default::default());
+        // Chosen in the pass that ended the stream, as a step that reconnects is.
+        if streaming.keep_menu_changes(&mut self.launcher.settings) {
+            let disk_io = &mut self.overlay.disk_io;
+            disk_io.schedule_settings(Instant::now(), true, false);
+        }
         self.overlay.disk_io.flush_and_join(
             &self.launcher.settings,
             &self.store,
@@ -667,9 +744,6 @@ impl App {
                 );
             }
         }
-        // The lock watch belongs to the stream: stop it with the stream, so no
-        // observer or poller outlives the stream it was started for.
-        drop(self.session_lock.take());
         self.launcher.lowest_latency_paced |= streaming.paced_by_lowest_latency();
         // Left for the controller editor: Settings opens at its section, and the game keeps running.
         let settings_after = streaming.settings_after.take();
@@ -679,23 +753,48 @@ impl App {
         // The launcher didn't see the window move while the stream had it.
         self.gui.set_refresh(display_of(self.window).refresh_hz);
         self.refresh_hdr_display();
+        #[cfg(target_os = "ios")]
+        {
+            self.launcher.display = startup::duo_inner(display_of(self.window));
+        }
         self.open_play.left_by_player = matches!(exit, Exit::User | Exit::CloseWindow);
         let renderer_lost = self.note_stream_end_device(&exit, &mut streaming);
         // Microphone only has no video; it is going once connected.
-        let reconnect = if matches!(exit, Exit::Reconnect)
-            || exit.retryable(streaming.video_started() || streaming.mic_only())
+        let local_video = matches!(exit, Exit::DecoderFailed(_));
+        let reconnect = if local_video
+            || matches!(exit, Exit::Reconnect)
+            || exit.retryable(streaming.video_started() || streaming.audio_only())
         {
             // SAFETY: the window lives as long as the app.
             let away = unsafe {
                 SDL_GetWindowFlags(self.window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0
             };
-            streaming.reconnect_plan(!matches!(exit, Exit::Reconnect), away)
+            let plan = streaming.reconnect_plan(!matches!(exit, Exit::Reconnect), away);
+            if local_video {
+                plan.and_then(|plan| self.recover_video(plan))
+            } else {
+                plan
+            }
         } else {
             None
         };
+        // A reconnect keeps the black window on the monitor, so it does not switch to mirroring
+        // and back; `App::follow_monitor_want` takes it away when that start ends too.
+        if reconnect.is_none() {
+            ios_bridge::monitor::hide();
+        } else {
+            ios_bridge::monitor::note_hdr(None);
+        }
         // The stream doctor's report when it found something, unless the stream goes on.
         let health = streaming.health_summary().filter(|_| reconnect.is_none());
+        if !local_video {
+            self.keep_tip_stream(&mut streaming);
+        }
+        // Whatever Home said was about the streams before this one.
+        self.launcher.tip = None;
         let http_port = streaming.http_port();
+        let jumbo_untested = streaming.facts.jumbo_untested;
+        let host_reason = streaming.host_reason();
         let again = StreamAgain::of(&streaming).filter(|_| reconnect.is_none());
         eprintln!(
             "nightjar: stream ended ({})",
@@ -706,7 +805,7 @@ impl App {
                 Exit::NetworkReturned =>
                     "the network is back where the connection cannot carry on, reconnecting"
                         .to_owned(),
-                Exit::RenderDeviceLost(m) => m.clone(),
+                Exit::RenderDeviceLost(m) | Exit::DecoderFailed(m) => m.clone(),
                 Exit::Terminated(code) => format!("host or transport error {code}"),
                 Exit::Ended(None) => "ended by the PC".to_owned(),
                 Exit::Ended(Some(m)) => m.clone(),
@@ -731,9 +830,24 @@ impl App {
             self.launcher
                 .toast(trf("Quitting {} on the PC…", &[&app.name]));
             self.quitting_on_leave = Some((host, app.name.clone()));
-            self.hosts.quit_app(host);
+            self.hosts.quit_app(host, streaming.quit_target());
         }
         let streaming_app = streaming.app().id;
+        if !streaming.closes_app
+            && !second_screen::this_process()
+            && !streaming.audio_only()
+            && streaming.facts.role == nightjar_core::http::AppRole::Stream
+            && let Some((ids, finishing)) = streaming.recent_clips()
+            && let Some(pc) = self.hosts.get(host)
+        {
+            self.launcher.remember_clips(
+                host,
+                &pc.record,
+                &streaming.facts.app_name,
+                ids,
+                (finishing > 0).then(|| (streaming.since_start(), finishing)),
+            );
+        }
         // Settings → Advanced → Export latency CSV saves this file: the measurements of the last
         // stream, written once now.
         let csv = self
@@ -747,11 +861,16 @@ impl App {
         // A reconnect of the same stream starts on the decoder this one leaves when its
         // parameters still hold and the render device is still alive: never keep a decoder on a
         // lost device.
-        streaming.keep_decoder_for_reconnect(reconnect.is_some() && !renderer_lost);
+        streaming.keep_decoder_for_reconnect(reconnect.is_some() && !renderer_lost && !local_video);
         // Kept for the next stream, which turns the PC's automatic bitrate on only after it is off.
         let stopped_host = streaming.host_id;
         let closes_app = streaming.closes_app;
         self.overlay.floating_orb_finger = None;
+        if let Some(saved) = self.overlay.magnifier.unsaved()
+            && let Err(e) = self.store.save_magnifier(&saved)
+        {
+            eprintln!("nightjar: the magnifier's place not saved: {e}");
+        }
         let mut released_pc_mods = Vec::new();
         self.overlay.pc_keyboard.close(&mut released_pc_mods);
         Self::send_pc_keyboard_events(&mut streaming, &released_pc_mods);
@@ -762,8 +881,7 @@ impl App {
         self.overlay.agent_hud = None;
         self.overlay.agent_banner_rect = None;
         let _ = self.overlay.reset_agent_banner_all();
-        self.overlay.privacy_curtain.reset();
-        self.overlay.monitor_switch.reset();
+        self.overlay.forget_pc();
         if let Some((which, _)) = self.overlay.pending_radial_start_tap.take() {
             let up_ev = Self::synthetic_start_event(which, false);
             streaming.handle(&up_ev, self.window, self.renderer, &mut self.pads);
@@ -775,8 +893,15 @@ impl App {
         // launcher, cancel any held SC26 menu click cleanly, and clear pending warps (`nightjar#418`).
         let _ = self.pads.take_sc26_pointer_events();
         self.cancel_sc26_stream_pointer_buttons();
-        streaming.clear_sc26_pending_warps();
+        streaming.clear_pending_warps();
+        let client_commands = streaming.plan.client_commands.clone();
         let (stop, teardown) = streaming.finish(self.window, &mut self.pads);
+        if reconnect.is_none() {
+            client_commands.end();
+        }
+        if self.split.as_ref().is_some_and(|split| split.ends) {
+            self.split_over();
+        }
         self.ui_feedback.resume_after_stream();
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
@@ -823,9 +948,12 @@ impl App {
         } else {
             self.push_teardown(teardown);
             // A failure the PC ended the stream on: the message waits for the poll just started,
-            // which carries the PC's own words for it where it says them.
+            // which carries the PC's own words for it where it says them. After a silence the
+            // session has asked already.
             let reason_poll = match exit {
-                Exit::Terminated(code) if stream::host_ended_stream(code) => {
+                Exit::Terminated(code)
+                    if host_reason.is_none() && stream::host_ended_stream(code) =>
+                {
                     self.hosts.polling_seq(host)
                 }
                 _ => None,
@@ -840,13 +968,27 @@ impl App {
                     None
                 }
                 Exit::User | Exit::Reconnect | Exit::Ended(None) => None,
+                Exit::Terminated(nightjar_core::session::error::NO_VIDEO_TRAFFIC)
+                    if jumbo_untested =>
+                {
+                    stream::termination_text(
+                        nightjar_core::session::error::NO_VIDEO_TRAFFIC,
+                        http_port,
+                    )
+                    .map(|text| format!("{text}\n\n{}", stream::jumbo_untested_text()))
+                }
                 Exit::Terminated(code) => stream::termination_text(code, http_port),
                 // Not reconnecting after all (minimized since the network came back): the connection is lost.
                 Exit::NetworkReturned => {
                     stream::termination_text(nightjar_core::session::error::FAILED, http_port)
                 }
-                Exit::RenderDeviceLost(message) | Exit::Ended(Some(message)) => Some(message),
+                Exit::RenderDeviceLost(message)
+                | Exit::DecoderFailed(message)
+                | Exit::Ended(Some(message)) => Some(message),
             };
+            if self.running && reason_poll.is_none() && ended.is_none() {
+                self.refresh_tip();
+            }
             match reason_poll {
                 Some(seq) if self.running => {
                     self.pending_end = Some(PendingEnd {
@@ -858,7 +1000,9 @@ impl App {
                         until: Instant::now() + REASON_WAIT,
                     });
                 }
-                _ if self.running => self.show_stream_end(ended, health, None, again),
+                _ if self.running => {
+                    self.show_stream_end(ended, health, host_reason.as_deref(), again)
+                }
                 _ => {}
             }
         }
@@ -866,8 +1010,34 @@ impl App {
         // SAFETY: the launcher owns the same live SDL window on the main thread.
         let (flags, has_keyboard) = unsafe { (SDL_GetWindowFlags(self.window), SDL_HasKeyboard()) };
         self.gui
-            .set_launcher_focus(launcher::launcher_focus_after_stream(flags, has_keyboard));
+            .launcher_after_stream(launcher::launcher_focus_after_stream(flags, has_keyboard));
         self.launcher.refocus();
+    }
+
+    /// Puts a friend's request to join the game of the side that presents on screen: its Control
+    /// Center opens on the Guests page.
+    pub(crate) fn show_join_request(&mut self, name: &str) {
+        let window = self.window;
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        if !streaming.menu_visible {
+            streaming.toggle_menu(window, &mut self.pads);
+        }
+        if streaming.menu_visible
+            && self.overlay.menu.page == stream_menu::Page::Grid
+            && self.overlay.session_page.is_none()
+            && streaming.shortcut_sheet.is_none()
+        {
+            // Who waits to join is on the Control Center's Guests page.
+            self.overlay.menu.select(
+                &self.gui.ctx,
+                nightjar_policy::control_center::Module::Guests,
+            );
+            streaming.needs_redraw = true;
+        } else {
+            streaming.show_toast(trf("{} wants to join your game", &[&name]));
+        }
     }
 
     pub(crate) fn stream_frame(&mut self) {
@@ -876,6 +1046,8 @@ impl App {
         // only run again once the stream has ended.
         self.second_screen_step();
         self.follow_steam_overlay();
+        // Split screen: the other side runs on, and the keyboard's side presents.
+        self.split_step();
         let window = self.window;
         let renderer = self.renderer;
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -995,25 +1167,22 @@ impl App {
         let sc26_route_local = launcher::sc26_stream_local_routing_allowed(
             focused,
             away,
-            streaming.menu_visible || streaming.curtain_down() || local_overlay_open,
+            // Split screen: these controllers play on under a menu the other side's drive.
+            (streaming.menu_visible && !streaming.split_pads_play())
+                || streaming.curtain_down()
+                || local_overlay_open,
         );
         streaming.drain_notices(&mut self.pads, away, local_overlay_open);
         // Session locked or unlocked since the last frame: mute and restore once, on
         // the edge — the microphone through `mute_microphone`, playback through the
         // background-mute path (`audio_follows_focus`), each restored as it was.
-        let locked_now = stream::session_lock::is_locked();
-        if locked_now != self.session_locked {
-            self.session_locked = locked_now;
-            if locked_now {
-                self.lock_mic_was_muted = streaming.microphone_muted;
-                streaming.mute_microphone(true, &mut self.pads);
-            } else {
-                let was_muted = self.lock_mic_was_muted;
-                streaming.mute_microphone(was_muted, &mut self.pads);
-            }
+        if let Some(locked_now) = self.lock_watch.news() {
             // SAFETY: a live window.
             let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
-            streaming.set_session_locked(locked_now, focused);
+            streaming.follow_session_lock(locked_now, focused, &mut self.pads);
+            if let Some((other, pads)) = self.split.as_mut().and_then(|s| s.other_with_pads()) {
+                other.follow_session_lock(locked_now, focused, pads);
+            }
         }
         let sc26_events = self.pads.take_sc26_events();
         let sc26_pointer = self.pads.take_sc26_pointer_events();
@@ -1024,23 +1193,13 @@ impl App {
                 input_source::InputSource::Pad(nightjar_desktop_ui::glyphs::Style::Xbox);
         }
         if let Some(name) = streaming.open_guide_menu(window, &mut self.pads) {
-            if !streaming.menu_visible {
-                streaming.toggle_menu(window, &mut self.pads);
-            }
-            if streaming.menu_visible
-                && self.overlay.menu.page == stream_menu::Page::Grid
-                && self.overlay.session_page.is_none()
-                && streaming.shortcut_sheet.is_none()
-            {
-                // Who waits to join is on the Control Center's Guests page.
-                self.overlay.menu.center.select(
-                    &self.gui.ctx,
-                    nightjar_policy::control_center::Module::Guests,
-                );
-                streaming.needs_redraw = true;
-            } else {
-                streaming.show_toast(trf("{} wants to join your game", &[&name]));
-            }
+            self.show_join_request(&name);
+        }
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        for event in &sc26_events {
+            note_hand(streaming, &self.pads, event);
         }
         if !sc26_events.is_empty() {
             if self.overlay.pc_keyboard.visible && !streaming.menu_visible {
@@ -1058,7 +1217,7 @@ impl App {
         let has_os_osk = unsafe { SDL_HasScreenKeyboardSupport() };
         let kb_suppressed = streaming.menu_visible
             || streaming.curtain_down()
-            || streaming.mic_only()
+            || streaming.audio_only()
             || streaming.facts.role == nightjar_core::http::AppRole::RemoteMonitor;
         let kb_field_focused = streaming.text_field_focused();
         let kb_follow_enabled = streaming.settings.keyboard_follows_text_fields;
@@ -1115,7 +1274,9 @@ impl App {
         #[cfg(windows)]
         streaming.follow_tab_chord(window);
         streaming.pump();
-        streaming.follow_display(startup::duo_inner(display));
+        let device = startup::duo_inner(display);
+        streaming.follow_monitor(window, renderer, device);
+        streaming.follow_display(streaming.picture_display(device));
         if streaming.export_statistics {
             streaming.save_statistics(&self.store.dir().join("statistics"));
         }
@@ -1137,11 +1298,7 @@ impl App {
         // Under a Steam overlay they are still read, and dropped: what is pressed in it must not
         // arrive together once it closes.
         let pad_active = handheld::overlay::has_controllers()
-            || super::controllers_allowed_for(
-                streaming,
-                self.window,
-                self.launcher.settings.background_controllers,
-            );
+            || super::controllers_allowed_for(streaming, self.window);
         self.poll_mcp_bridge_streaming();
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
@@ -1152,6 +1309,9 @@ impl App {
         if let Some(toast) = self.overlay.monitor_switch.poll() {
             streaming.show_toast(toast);
         }
+        if let Some(Some(toast)) = self.overlay.frame_generation.poll() {
+            streaming.show_toast(toast);
+        }
         self.flush_due_radial_start_tap(Instant::now());
         let radial_enabled = self.radial_wheel_enabled();
         let radial_now = self.overlay.radial_now_ms();
@@ -1160,10 +1320,8 @@ impl App {
                 self.flush_pending_radial_start_tap();
                 self.sync_radial_overlay_isolation();
             }
-            nightjar_policy::radial_wheel::PollAction::DisconnectReady => {
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    streaming.exit = Some(Exit::User);
-                }
+            nightjar_policy::radial_wheel::PollAction::DisconnectReady(place) => {
+                self.leave_by_wheel(place);
             }
             nightjar_policy::radial_wheel::PollAction::None => {
                 self.sync_radial_overlay_isolation();
@@ -1182,11 +1340,19 @@ impl App {
                 .direct_motion
                 .keep_pads_in_use(|| self.pads.held());
         }
+        self.pads.pause_shortcuts(
+            self.overlay.osc_editor.active
+                || self.overlay.pc_keyboard.visible
+                || self.overlay.radial_wheel.phase() != nightjar_policy::radial_wheel::Phase::Idle,
+        );
         let direct_pad_us = streaming.direct_motion.last_pad_activity_us();
         // The launch curtain's ring turns as the menu animates; PC keyboard, radial wheel, and MCP
         // agent banner also drive interactive local UI.
         let radial_visible = self.overlay.radial_wheel.is_overlay_visible();
+        // A minimized window drew nothing of the closing menu's fade: it ends here.
+        streaming.needs_redraw |= streaming.menu_turn.overdue(Instant::now());
         let menu_visible = streaming.menu_visible
+            || streaming.menu_turn.going()
             || streaming.curtain_down()
             || self.overlay.pc_keyboard.visible
             || radial_visible
@@ -1210,6 +1376,16 @@ impl App {
             stream::Wait::Now
         } else {
             streaming.wait()
+        };
+        // Split screen: until either side's next picture.
+        let wait = match self
+            .split
+            .as_ref()
+            .filter(|s| s.both_play())
+            .and_then(SplitScreen::other)
+        {
+            Some(other) => split_wait(wait, other.wait()),
+            None => wait,
         };
         let wait = match wait {
             stream::Wait::For(d) => {
@@ -1251,16 +1427,34 @@ impl App {
             stream::Wait::For(d) => d,
         };
         let before_events = Instant::now();
-        self.wait_stream_events(wait, menu_frame, menu_visible, pad_active, direct_pad_us);
+        let other = self
+            .split
+            .as_ref()
+            .and_then(SplitScreen::other_with_sdl_pads);
+        let (poll_pads, direct_pad_us) = PadPoll::for_sides(
+            (pad_active, direct_pad_us),
+            other.map(|s| {
+                (
+                    super::controllers_allowed_for(s, self.window),
+                    s.direct_motion.last_pad_activity_us(),
+                )
+            }),
+        );
+        self.wait_stream_events(wait, menu_frame, menu_visible, poll_pads, direct_pad_us);
         let after_events = Instant::now();
         self.flush_due_radial_start_tap(after_events);
         self.sync_radial_overlay_isolation();
+        #[cfg(target_os = "tvos")]
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.service_remote_pointer(self.window, self.renderer, crate::ios_main::wake);
+        }
         // Service due 250 Hz controller-mouse ticks immediately after event waiting, before any
         // presentation or render pass can delay packet transmission.
         if !self.overlay.pc_keyboard.visible
             && let Some((streaming, _)) = self.streaming.as_mut()
         {
             streaming.tick_controller_mouse(&mut self.pads);
+            streaming.follow_stick(self.window);
         }
         // A held D-pad or stick steps the stream menu or PC keyboard again, as in the launcher.
         if self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible) {
@@ -1297,6 +1491,7 @@ impl App {
         // or agent banner draws when egui asks (and the disconnect countdown repaints smoothly).
         if self.overlay.radial_wheel.is_disconnect_countdown_active()
             || ((streaming.menu_visible
+                || streaming.menu_turn.going()
                 || streaming.curtain_down()
                 || self.overlay.pc_keyboard.visible
                 || self.overlay.radial_wheel.is_overlay_visible()
@@ -1321,6 +1516,14 @@ impl App {
                         streaming.needs_redraw = true;
                     }
                 }
+                // Windows has no keyboard an app can open: the PC keyboard types there.
+                // SAFETY: a query without arguments, on the main thread.
+                FingerTapAction::Keyboard
+                    if stream::finger_taps::OFFERED
+                        && !unsafe { SDL_HasScreenKeyboardSupport() } =>
+                {
+                    self.toggle_pc_keyboard();
+                }
                 FingerTapAction::Keyboard => {
                     if let Some((streaming, _)) = self.streaming.as_mut() {
                         streaming.toggle_screen_keyboard(window);
@@ -1336,16 +1539,7 @@ impl App {
                 }
                 FingerTapAction::RightClick => {
                     if let Some((streaming, _)) = self.streaming.as_mut() {
-                        streaming.session.input(|q| {
-                            let _ = q.send_mouse_button(
-                                nightjar_core::input::packets::mouse_button::RIGHT,
-                                true,
-                            );
-                            let _ = q.send_mouse_button(
-                                nightjar_core::input::packets::mouse_button::RIGHT,
-                                false,
-                            );
-                        });
+                        streaming.right_click(window, self.renderer);
                     }
                 }
                 FingerTapAction::Escape => {
@@ -1364,11 +1558,13 @@ impl App {
         };
         streaming.pump();
         if let Some(host) = self.hosts.get(streaming.host_id) {
-            self.overlay.hints = host.native.session_hints();
+            self.overlay.session_snapshot.update(host);
             self.overlay.curtain_art = streaming
                 .curtain_down()
                 .then(|| host.art.get(&streaming.app().id).cloned())
                 .flatten();
+        } else {
+            self.overlay.session_snapshot = Default::default();
         }
         if std::mem::take(&mut streaming.close_session_page_requested) {
             self.overlay.close_session_page(streaming);
@@ -1384,6 +1580,7 @@ impl App {
                 streaming,
                 self.waker.clone(),
                 self.overlay.pending_exit.take(),
+                &self.overlay.session_snapshot,
             ));
         }
         self.overlay.sync_to_stream(streaming);
@@ -1431,10 +1628,10 @@ impl App {
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
-            &mut self.overlay.disk_io,
+            &mut self.overlay,
             streaming,
+            self.split.is_some(),
             || self.gui.ctx.dragged_id().is_some(),
-            self.overlay.osc_editor.active,
             &self.waker,
         );
         if let Some(err) = self.overlay.disk_io.take_settings_error() {
@@ -1480,6 +1677,7 @@ impl App {
                 streaming.needs_redraw = true;
             }
         }
+        streaming.follow_software_badge(launcher::picture_seen(win_flags));
         if self.overlay.pc_keyboard.visible || self.overlay.radial_wheel.is_overlay_visible() {
             streaming.pause_deck_imu(&mut self.pads);
         } else {
@@ -1490,6 +1688,9 @@ impl App {
                 "The Steam Deck’s motion sensor is off, so the PC gets no motion. In Steam’s controller layout for Nightjar, choose a gyro behavior other than None and assign it to an unused back button.",
             ));
         }
+        // A native callback may have queued motion while this pass was preparing the frame.
+        #[cfg(target_os = "tvos")]
+        streaming.service_remote_pointer(window, renderer, crate::ios_main::wake);
         let gui = &mut self.gui;
         // The input filter sends controller input while the present waits (direct_motion.rs).
         // While the built-in PC keyboard or Hold-Start radial wheel is active/pending, keep
@@ -1528,6 +1729,8 @@ impl App {
             sdl::read_back_frames(renderer, false);
         } else {
             if screenshot || agent_capture {
+                // Not with a closed Control Center halfway gone.
+                streaming.menu_turn.is_gone();
                 streaming.needs_redraw = true;
             }
             sdl::read_back_frames(renderer, screenshot || agent_capture);
@@ -1545,18 +1748,37 @@ impl App {
         // banner) BEFORE presentation so Linux KMS and video-only paths draw and display the
         // overlay plane even when performance stats, Control Center, and toasts are all off.
         streaming.set_interactive_hud_visible(
-            overlay.pc_keyboard.visible || overlay.radial_wheel.is_overlay_visible(),
+            overlay.pc_keyboard.visible
+                || overlay.radial_wheel.is_overlay_visible()
+                || overlay.split_panel_shown(),
             overlay.agent_banner_visible(),
         );
-        let before_present = Instant::now();
+        overlay.magnifier.follow(streaming, window);
         streaming.capture_wanted = screenshot || agent_capture;
+        // Split screen: the other side draws into its half of this frame (`stream::split`).
+        let mut split_other = split_views(self.split.as_mut(), streaming, renderer);
+        // Its controllers leave from the input filter while this frame waits to present, as the
+        // side that presents lends its own (`direct_motion`).
+        let split_loan = split_other.as_mut().map(|(other, pads)| {
+            let loan = other.direct_motion.lend(std::mem::take(*pads));
+            other.split_beside(window, true);
+            loan
+        });
+        let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
+            // On display planes the other side is on a plane of its own (`split_planes_peer`).
+            if let Some((other, _)) = split_other.as_mut()
+                && !s.kms_engaged()
+            {
+                split_draw_other(other, s, renderer);
+            }
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
             released_textures |=
                 switch_overlay_target(gui_overlay, main_renderer, renderer, gui, overlay);
             // In a video-only frame on a PQ output the overlay's meshes write PQ themselves.
             gui.set_window_state(s.ui_state(renderer));
+            let other = split_other.as_ref().map(|(other, _)| &**other);
             if let Some(ref lent) = lent_pads {
                 shortcuts_changed = draw_overlay(
                     gui,
@@ -1566,10 +1788,12 @@ impl App {
                     overlay,
                     &mut lent.pads(),
                     shortcuts,
+                    other,
                 );
             } else {
-                shortcuts_changed =
-                    draw_overlay(gui, window, renderer, s, overlay, local_pads, shortcuts);
+                shortcuts_changed = draw_overlay(
+                    gui, window, renderer, s, overlay, local_pads, shortcuts, other,
+                );
             }
             gui.set_window_state(std::ptr::null_mut());
             // Complete screenshots and MCP frame captures ONLY from a readable composited video
@@ -1603,6 +1827,18 @@ impl App {
         });
         if screenshot || agent_capture {
             sdl::read_back_frames(main_renderer, false);
+            // It was left out of that picture.
+            streaming.needs_redraw |= overlay.magnifier.is_shown();
+        }
+        // The present that carried the other side's picture counts it, or keeps it for the next.
+        if let Some((other, pads)) = split_other {
+            other.split_beside(window, false);
+            if let Some(loan) = split_loan {
+                *pads = loan.take_back();
+            }
+            if let Some(flip) = streaming.split_last_flip() {
+                other.split_presented(flip);
+            }
         }
         let kms_engaged_now = streaming.kms_overlay_engaged();
         if agent_capture && !agent_capture_done {
@@ -1659,18 +1895,60 @@ impl App {
         if let Some(action) = self.overlay.pending_radial_action.take() {
             self.apply_radial_pointer_action(action);
         }
+        if self.overlay.take_turn_off_native()
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
+            let saved = match streaming.plan.turn_off_native(
+                &mut streaming.settings,
+                self.hosts
+                    .get_mut(streaming.host_id)
+                    .map(|host| &mut host.record),
+                &mut self.launcher.profiles,
+                &mut self.launcher.settings,
+            ) {
+                Some(config::DecoderOverrideFile::Hosts) => save_hosts(&self.store, &self.hosts),
+                Some(config::DecoderOverrideFile::Profiles) => {
+                    self.store.save_profiles(&self.launcher.profiles)
+                }
+                None => Ok(()),
+            };
+            self.overlay
+                .disk_io
+                .schedule_settings(Instant::now(), true, false);
+            if let Err(error) = saved {
+                eprintln!("nightjar: saving the decoder override failed: {error}");
+                streaming.show_toast(save_failed_text(self.store.dir()));
+            } else {
+                streaming.show_toast(tr(
+                    "Native decoders are off. FFmpeg will decode the next stream.",
+                ));
+            }
+        }
         if std::mem::take(&mut self.overlay.screenshot_after_menu) {
             self.screenshot_requested = true;
             if let Some((s, _)) = self.streaming.as_mut() {
                 s.needs_redraw = true;
             }
         }
+        // A shortcut saved or deleted in the stream menu lands in the same file as the settings' list.
+        let saved = if shortcuts_changed {
+            self.save_shortcuts()
+        } else {
+            Ok(())
+        };
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
-        // A shortcut saved or deleted in the stream menu lands in the same file as the settings' list.
-        if shortcuts_changed && let Err(e) = self.store.save_shortcuts(&self.launcher.shortcuts) {
+        if let Err(e) = saved {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
+        }
+        // Groups of keys shown or hidden in the PC keyboard's header, for the next stream too.
+        if let Some(shown) = self.overlay.pc_keyboard.take_shown_change() {
+            shown.store(&mut self.launcher.settings);
+            shown.store(&mut streaming.settings);
+            self.overlay
+                .disk_io
+                .schedule_settings(Instant::now(), true, false);
         }
         let dirty = std::mem::take(&mut self.overlay.osc_layout_dirty);
         if dirty || self.overlay.disk_io.has_pending_saves() {
@@ -1741,7 +2019,18 @@ impl App {
             if queued.is_expired_or_cancelled() {
                 continue;
             }
-            dispatch_idle_mcp_command(bridge, queued.cmd);
+            match queued.cmd {
+                mcp_bridge::BridgeCommand::Assist { call, reply } => {
+                    let _ = reply.send(assist::need(
+                        call,
+                        &self.launcher,
+                        &self.hosts.list,
+                        None,
+                        self.window,
+                    ));
+                }
+                cmd => dispatch_idle_mcp_command(bridge, cmd),
+            }
         }
         self.overlay.agent_hud = None;
         self.overlay.agent_banner_rect = None;
@@ -1800,7 +2089,9 @@ impl App {
                     let status = bridge.build_session_status(
                         true,
                         "stream",
-                        Some(streaming.facts.app_name.clone()),
+                        bridge
+                            .control_enabled()
+                            .then(|| streaming.facts.app_name.clone()),
                         geom,
                         streaming.mcp_held_counts(),
                     );
@@ -1934,6 +2225,15 @@ impl App {
                         mcp_bridge::McpBridge::ok_telemetry(id, snap),
                     ));
                 }
+                BridgeCommand::Assist { call, reply } => {
+                    let _ = reply.send(assist::need(
+                        call,
+                        &self.launcher,
+                        &self.hosts.list,
+                        Some(&mut *streaming),
+                        window,
+                    ));
+                }
                 BridgeCommand::DevWatchdogs { id, reply } => {
                     let report = bridge.build_watchdog_report(streaming.mcp_held_counts());
                     let _ = reply.send(OutgoingResponse::plain(McpIpcResponse::ok(
@@ -1978,12 +2278,29 @@ impl App {
     pub(super) fn dispatch_stream_event(&mut self, event: &SDL_Event) {
         // The stream ends on it (`render_device_ended`); the launcher then makes the renderer again.
         // SAFETY: reading the event type.
-        self.note_render_device(SDL_EventType(unsafe { event.r#type }));
+        let kind = SDL_EventType(unsafe { event.r#type });
+        self.note_render_device(kind);
+        self.note_display_colors(kind);
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.take_pairing_url(event) {
             return;
         }
         self.follow_steam_overlay();
+        if self.streaming.as_mut().is_some_and(|(streaming, _)| {
+            streaming.handle_remote_pointer_event(event, self.window, self.renderer)
+        }) {
+            return;
+        }
+        // Split screen: the selector takes what moves the inputs, and the other side's
+        // controllers play there.
+        if self.split_selector_event(event)
+            || self.split_question_event(event)
+            || self.split_panel_event(event)
+            || self.split_route_event(event)
+        {
+            self.split_release(event);
+            return;
+        }
         self.dispatch_stream_event_inner(event);
         // A click or wheel turn has gone out (or the menu took it): later motion may pass it.
         if let Some((s, _)) = self.streaming.as_ref() {
@@ -2081,6 +2398,10 @@ impl App {
             }
             return;
         }
+        if kind == SDL_EVENT_DISPLAY_REMOVED {
+            // SAFETY: a display event's member.
+            self.second_screen_lost_monitor(unsafe { event.display.displayID.0 });
+        }
         if self.streaming.is_none() {
             return;
         }
@@ -2110,6 +2431,7 @@ impl App {
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED
                 | SDL_EVENT_WINDOW_DISPLAY_CHANGED
                 | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+                | SDL_EVENT_DISPLAY_ORIENTATION
         ) && !headroom_only
             && let Some((streaming, _)) = self.streaming.as_mut()
         {
@@ -2136,11 +2458,31 @@ impl App {
                 // The fingers were on the other screen, and the orb lay in another place: both start over.
                 streaming.forget_fingers(&self.pads);
             }
+            let mut released = Vec::new();
+            self.overlay.pc_keyboard.release_modifiers(&mut released);
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                Self::send_pc_keyboard_events(streaming, &released);
+            }
             self.gui.clear_touch_state();
+            self.overlay.magnifier.let_go();
             self.overlay.floating_orb_finger = None;
             self.overlay.floating_orb.last_rect = None;
             if self.overlay.floating_orb.reset_interaction() {
                 self.gui.pointer_gone();
+            }
+        }
+        if (kind != SDL_EVENT_GAMEPAD_BUTTON_DOWN || self.stream_controllers_allowed())
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
+            note_hand(streaming, &self.pads, event);
+        }
+        if let Some(finger) = input_source::finger(event, input_source::is_touch_screen)
+            && finger != self.overlay.finger
+        {
+            self.overlay.finger = finger;
+            // The round button may come or go with it.
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                streaming.needs_redraw = true;
             }
         }
         if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
@@ -2148,13 +2490,13 @@ impl App {
             self.drop_stream_pad_holds();
         }
         if kind == SDL_EVENT_MOUSE_MOTION {
-            // Consume SDL motion echoes generated by our own SC26 `SDL_WarpMouseInWindow` calls
-            // using the same shared guard as `DirectMotion`'s event filter — catching echoes even
+            // Consume SDL motion echoes generated by our own `SDL_WarpMouseInWindow` calls using the
+            // same shared guard as `DirectMotion`'s event filter — catching echoes even
             // when `NIGHTJAR_DIRECT_MOTION=0` disables the filter (`nightjar#418`).
             if self
                 .streaming
                 .as_ref()
-                .is_some_and(|(streaming, _)| streaming.consume_sc26_warp_echo(event))
+                .is_some_and(|(streaming, _)| streaming.consume_warp_echo(event))
             {
                 return;
             }
@@ -2188,6 +2530,9 @@ impl App {
                     streaming.release_agent_held(&held);
                 }
             }
+            return;
+        }
+        if self.lens_takes_beside_menu(event, kind) {
             return;
         }
         if self
@@ -2266,16 +2611,9 @@ impl App {
         }
         // Optional draggable floating ruby Control Center orb: when visible and targeted by the
         // mouse or touch (or mid-drag), route events to egui without leaking stray clicks to the PC.
-        let orb_visible = !self.overlay.osc_editor.active
-            && ui::stream_hud::floating_button_visible_for(
-                cfg!(target_os = "ios"),
-                streaming.floating_button_enabled(),
-                streaming.is_captured_relative(),
-                streaming.is_focused(),
-                streaming.menu_visible,
-                streaming.curtain_down(),
-                streaming.mic_only(),
-            );
+        let orb_visible = self
+            .overlay
+            .floating_button_visible(streaming, streaming.curtain_down());
         if !orb_visible
             || matches!(
                 kind,
@@ -2373,7 +2711,22 @@ impl App {
                 }
             }
         }
+        // A captured mouse has no place on the screen, so it never meets the button a finger brought;
+        // the mouse SDL makes of that finger does.
+        let placed = cfg!(target_os = "ios")
+            || !streaming.is_captured_relative()
+            // SAFETY: each member is read for its own event type.
+            || unsafe {
+                match kind {
+                    SDL_EVENT_MOUSE_MOTION => event.motion.which == SDL_TOUCH_MOUSEID,
+                    SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                        event.button.which == SDL_TOUCH_MOUSEID
+                    }
+                    _ => false,
+                }
+            };
         if orb_visible
+            && placed
             && matches!(
                 kind,
                 SDL_EVENT_MOUSE_MOTION | SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP
@@ -2413,6 +2766,13 @@ impl App {
                 ui::stream_hud::OrbPointerRouting::PassToStream => {}
             }
         }
+        if self
+            .overlay
+            .magnifier
+            .takes(event, kind, scale, streaming.is_captured_relative())
+        {
+            return;
+        }
         // Microphone only's window has its own buttons; its chords still reach the stream. The
         // launch curtain's buttons take the pointer while it is down.
         let curtain = streaming.curtain_takes_pointer()
@@ -2425,7 +2785,7 @@ impl App {
                     | SDL_EVENT_WINDOW_MOUSE_LEAVE
             );
         if curtain
-            || (streaming.mic_only()
+            || (streaming.audio_only()
                 && !matches!(
                     kind,
                     SDL_EVENT_QUIT
@@ -2452,6 +2812,27 @@ impl App {
         }
     }
 
+    /// With the Control Center open the lens beside its panel is still the player's to move: the
+    /// only way to reach it for a mouse the game holds otherwise. A press there that is not on the
+    /// lens closes the Control Center, as ever.
+    fn lens_takes_beside_menu(&mut self, event: &SDL_Event, kind: SDL_EventType) -> bool {
+        let Some((streaming, _)) = self.streaming.as_ref() else {
+            return false;
+        };
+        if !streaming.menu_visible
+            || !self.overlay.magnifier.is_shown()
+            || streaming.shortcut_sheet.is_some()
+            || egui::Popup::is_any_open(&self.gui.ctx)
+        {
+            return false;
+        }
+        let points = self.gui.ctx.pixels_per_point();
+        let panel = ui::control_center::panel(&self.gui.ctx) * points;
+        self.overlay
+            .magnifier
+            .takes_beside(event, kind, Scale::of(self.window), panel)
+    }
+
     fn send_pc_keyboard_events(streaming: &mut Streaming, events: &[ui::pc_keyboard::PcKeyEvent]) {
         if events.is_empty() {
             return;
@@ -2467,7 +2848,7 @@ impl App {
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
-        if streaming.mic_only()
+        if streaming.audio_only()
             || streaming.facts.role == nightjar_core::http::AppRole::RemoteMonitor
         {
             return;
@@ -2478,7 +2859,14 @@ impl App {
         streaming.session.input(|q| self.pads.release(q));
         streaming.pause_deck_imu(&mut self.pads);
         streaming.set_virtual_keyboard_open(self.window, true);
+        let mut released = Vec::new();
+        self.overlay.pc_keyboard.set_shown(
+            ui::pc_keyboard::KeyGroups::from_settings(&streaming.settings),
+            &mut released,
+        );
+        Self::send_pc_keyboard_events(streaming, &released);
         self.overlay.pc_keyboard.open(auto);
+        self.overlay.fingers_beside_keyboard.clear();
         self.stick_nav.clear();
         self.nav_repeat.clear();
         streaming.needs_redraw = true;
@@ -2516,7 +2904,7 @@ impl App {
             && !streaming.menu_visible
             && !streaming.curtain_down()
             && !self.overlay.pc_keyboard.visible
-            && !streaming.mic_only()
+            && !streaming.audio_only()
             && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
             && streaming.settings.gamepad_radial_wheel
     }
@@ -2556,7 +2944,9 @@ impl App {
         if visible {
             self.pads.stop_rumble();
             streaming.raise_all_keys();
-            streaming.session.input(|q| self.pads.release(q));
+            if !streaming.audio_only() {
+                streaming.session.input(|q| self.pads.release(q));
+            }
             streaming.pause_deck_imu(&mut self.pads);
             streaming.set_radial_wheel_open(self.window, true);
         } else {
@@ -2671,6 +3061,13 @@ impl App {
                                 .pads
                                 .has_other_button_held(gb.which, SDL_GAMEPAD_BUTTON_START);
                         let allow_hold = radial_allow_start_hold(enabled, phase, other_held);
+                        if phase == Phase::Idle {
+                            let slots = &self.launcher.settings.radial_wheel_slots;
+                            self.overlay.wheel = nightjar_policy::wheel_slots::Wheel::parse(slots);
+                            self.overlay
+                                .radial_wheel
+                                .set_countdown_places(self.overlay.wheel.countdown_places());
+                        }
                         match self
                             .overlay
                             .radial_wheel
@@ -2711,9 +3108,8 @@ impl App {
                                     Some((gb.which, Instant::now() + RADIAL_START_TAP_HOLD));
                                 return true;
                             }
-                            StartUpAction::Commit(sector) => {
-                                self.execute_radial_sector(sector);
-                                self.sync_radial_overlay_isolation();
+                            StartUpAction::Commit(place) => {
+                                self.run_wheel_place(place);
                                 return true;
                             }
                             StartUpAction::StartDisconnectCountdown
@@ -2824,7 +3220,7 @@ impl App {
         match action {
             ui::radial_wheel::Action::None => {}
             ui::radial_wheel::Action::Hover(sector) => {
-                if self.overlay.radial_wheel.set_selected_sector(sector)
+                if self.overlay.radial_wheel.set_selected_place(sector)
                     && let Some((s, _)) = self.streaming.as_mut()
                 {
                     s.needs_redraw = true;
@@ -2835,12 +3231,9 @@ impl App {
                 match self
                     .overlay
                     .radial_wheel
-                    .select_sector_directly(sector, now_ms)
+                    .select_place_directly(sector, now_ms)
                 {
-                    StartUpAction::Commit(picked) => {
-                        self.execute_radial_sector(picked);
-                        self.sync_radial_overlay_isolation();
-                    }
+                    StartUpAction::Commit(picked) => self.run_wheel_place(picked),
                     StartUpAction::StartDisconnectCountdown
                     | StartUpAction::Cancel
                     | StartUpAction::Swallow => {
@@ -2857,77 +3250,153 @@ impl App {
         }
     }
 
+    /// Runs what sits in `place` of the wheel, which has just closed.
+    fn run_wheel_place(&mut self, place: nightjar_policy::radial_wheel::Place) {
+        use nightjar_policy::wheel_slots::Seat;
+        let platform = self
+            .streaming
+            .as_ref()
+            .map_or(Default::default(), |(s, _)| s.facts.host_platform);
+        let saved = &self.launcher.shortcuts.data;
+        let shortcut = match self.overlay.wheel.seat(place, saved, platform) {
+            Seat::Action(sector) => {
+                self.execute_radial_sector(sector);
+                self.sync_radial_overlay_isolation();
+                return;
+            }
+            Seat::Tile(id) => {
+                self.sync_radial_overlay_isolation();
+                self.run_wheel_tile(id);
+                return;
+            }
+            Seat::BuiltIn {
+                id,
+                keys: Some(keys),
+            } => shortcuts::Shortcut {
+                id: id.to_owned(),
+                name: String::new(),
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            },
+            Seat::Shortcut(shortcut) => shortcut.clone(),
+            Seat::BuiltIn { keys: None, .. } | Seat::Empty => {
+                self.sync_radial_overlay_isolation();
+                return;
+            }
+        };
+        // The keys go to the game again first: a shortcut is sent only while they do.
+        self.sync_radial_overlay_isolation();
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.send_shortcut(&shortcut);
+        }
+    }
+
+    /// Runs a Control Center tile from the wheel, if the stream has it now: what needs the menu
+    /// opens it at the tile's page, the rest happens at once.
+    fn run_wheel_tile(&mut self, id: &str) {
+        let Some((s, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        let offers = control_center::wheel_offers(s, &self.overlay, &self.pads);
+        let Some(id) = control_center::wheel_tile(&offers, id) else {
+            return;
+        };
+        if control_center::run_action(
+            s,
+            &mut self.pads,
+            self.window,
+            &mut self.overlay.screenshot_after_menu,
+            id,
+        ) {
+            return;
+        }
+        match id {
+            "shortcuts" => {
+                s.toggle_menu(self.window, &mut self.pads);
+                self.overlay.menu.page = stream_menu::Page::Shortcuts;
+            }
+            "bitrate" => {
+                s.toggle_menu(self.window, &mut self.pads);
+                self.overlay.menu.select(
+                    &self.gui.ctx,
+                    nightjar_policy::control_center::Module::Picture,
+                );
+            }
+            "native_page" => {
+                s.toggle_menu(self.window, &mut self.pads);
+                self.overlay.session_page_requested = true;
+            }
+            "keyboard" => s.open_screen_keyboard(self.window),
+            "magnifier" => {
+                self.overlay.magnifier.toggle(s, self.window);
+            }
+            other => eprintln!("nightjar: the wheel has no action for the tile {other}"),
+        }
+        s.needs_redraw = true;
+    }
+
+    /// The countdown of the way out in `place` ran out: leaves the stream, or quits the game too.
+    fn leave_by_wheel(&mut self, place: nightjar_policy::radial_wheel::Place) {
+        use nightjar_policy::wheel_slots::Slot;
+        let Some((s, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        let Slot::Tile(id) = self.overlay.wheel.slot(place) else {
+            s.exit = Some(Exit::User);
+            return;
+        };
+        let offers = control_center::wheel_offers(s, &self.overlay, &self.pads);
+        let exit = match control_center::wheel_tile(&offers, id) {
+            Some("close_game") => session_page::HostExit::CloseGame,
+            Some("quit_game") => session_page::HostExit::QuitApp,
+            _ => return,
+        };
+        self.sync_radial_overlay_isolation();
+        let Some((s, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        if s.session_page_available() && !s.menu_visible {
+            // The page with the PC's answer stands in the Control Center.
+            s.toggle_menu(self.window, &mut self.pads);
+        }
+        control_center::end_game(s, &mut self.overlay, exit);
+        s.needs_redraw = true;
+    }
+
     fn execute_radial_sector(&mut self, sector: nightjar_policy::radial_wheel::Sector) {
         use nightjar_policy::radial_wheel::Sector;
-        match sector {
+        let Some((s, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        let id = match sector {
             Sector::ControlCenter => {
-                if let Some((streaming, _)) = self.streaming.as_mut()
-                    && !streaming.menu_visible
-                {
-                    streaming.toggle_menu(self.window, &mut self.pads);
+                if !s.menu_visible {
+                    s.toggle_menu(self.window, &mut self.pads);
                 }
+                return;
             }
-            Sector::ControllerMouse => {
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    streaming.toggle_controller_mouse(&mut self.pads);
-                }
-            }
-            Sector::VirtualKeyboard => {
-                self.toggle_pc_keyboard();
-            }
-            Sector::StatsOverlay => {
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    streaming.overlay_visible = !streaming.overlay_visible;
-                    streaming.needs_redraw = true;
-                }
-            }
-            Sector::Screenshot => {
-                // Capture runs on the next clean video frame after the radial wheel closes.
-                self.overlay.screenshot_after_menu = true;
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    streaming.needs_redraw = true;
-                }
-            }
-            Sector::SaveClip => {
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    if let Some(entries) = streaming.dvr_menu() {
-                        if entries[0].enabled {
-                            streaming.dvr_request(rubylight_protocol::stream_dvr::Op::SaveClip);
-                        } else if !entries[0].detail.is_empty() {
-                            streaming.show_toast(entries[0].detail.clone());
-                        }
-                    } else {
-                        streaming.show_toast(tr(strings::en(
-                            "Instant Replay is not available on this PC.",
-                        )));
-                    }
-                }
-            }
-            Sector::MicMute => {
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    if streaming.microphone_available() {
-                        let muted = !streaming.microphone_muted;
-                        streaming.mute_microphone(muted, &mut self.pads);
-                        streaming.show_toast(tr(if muted {
-                            strings::en("Microphone muted")
-                        } else {
-                            strings::en("Microphone unmuted")
-                        }));
-                    } else {
-                        streaming.show_toast(tr(strings::en(
-                            "Microphone is not active in this stream.",
-                        )));
-                    }
-                }
-            }
+            Sector::VirtualKeyboard => return self.toggle_pc_keyboard(),
             Sector::Disconnect => {
                 let now_ms = self.overlay.radial_now_ms();
-                self.overlay.radial_wheel.start_disconnect_countdown(now_ms);
-                if let Some((streaming, _)) = self.streaming.as_mut() {
-                    streaming.needs_redraw = true;
-                }
+                self.overlay
+                    .radial_wheel
+                    .start_disconnect_countdown(sector.place(), now_ms);
+                s.needs_redraw = true;
+                return;
             }
-        }
+            Sector::ControllerMouse if s.controller_mouse_offered(&self.pads) => "controller_mouse",
+            Sector::StatsOverlay => "overlay",
+            Sector::Screenshot if control_center::screenshot_available(s) => "screenshot",
+            Sector::SaveClip if s.dvr_menu().is_some() => "save_clip",
+            Sector::MicMute if s.microphone_available() => "microphone",
+            _ => return,
+        };
+        control_center::run_action(
+            s,
+            &mut self.pads,
+            self.window,
+            &mut self.overlay.screenshot_after_menu,
+            id,
+        );
     }
 
     fn dispatch_pc_keyboard_event(
@@ -3020,9 +3489,45 @@ impl App {
         {
             self.overlay.input = source;
         }
+        if self.finger_beside_pc_keyboard(event, kind) {
+            return true;
+        }
         self.gui.handle(event, Scale::of(self.window));
         if let Some((s, _)) = self.streaming.as_mut() {
             s.needs_redraw = true;
+        }
+        true
+    }
+
+    /// Hands a finger that landed beside the open PC keyboard to the stream, until it lifts, so that
+    /// a player without a mouse can type in one window and tap the next. A finger on the keyboard is
+    /// the keyboard's, wherever it slides.
+    fn finger_beside_pc_keyboard(&mut self, event: &SDL_Event, kind: SDL_EventType) -> bool {
+        if !stream::finger_taps::OFFERED
+            || !matches!(
+                kind,
+                SDL_EVENT_FINGER_DOWN
+                    | SDL_EVENT_FINGER_MOTION
+                    | SDL_EVENT_FINGER_UP
+                    | SDL_EVENT_FINGER_CANCELED
+            )
+        {
+            return false;
+        }
+        // SAFETY: the union member matches the finger event checked above.
+        let f = unsafe { event.tfinger };
+        let scale = Scale::of(self.window);
+        let at = self
+            .gui
+            .sdl_point_to_egui(f.x * scale.size.x, f.y * scale.size.y, scale);
+        if !self
+            .overlay
+            .takes_finger_beside_keyboard((f.touchID, f.fingerID), kind, at)
+        {
+            return false;
+        }
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.handle(event, self.window, self.renderer, &mut self.pads);
         }
         true
     }
@@ -3194,7 +3699,7 @@ impl App {
     /// controller. When local routing is inactive (or transitions `true -> false`), drops all
     /// drained events and cleanly cancels any trackpad click still held in `self.gui` without
     /// activating hovered buttons (`nightjar#418`).
-    fn handle_sc26_stream_pointer(
+    pub(super) fn handle_sc26_stream_pointer(
         &mut self,
         events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
         sc26_route_local: bool,
@@ -3210,7 +3715,7 @@ impl App {
             focused,
             has_sc26: self.pads.has_sc26(),
             sends_controllers: streaming.sends_controllers(),
-            mic_only: streaming.mic_only(),
+            audio_only: streaming.audio_only(),
             menu_visible: streaming.menu_visible,
             curtain_takes_pointer: streaming.curtain_takes_pointer(),
             pc_keyboard_visible: self.overlay.pc_keyboard.visible,
@@ -3280,11 +3785,9 @@ impl App {
             && focused
             && !streaming.is_captured()
         {
-            // Record BEFORE `SDL_WarpMouseInWindow` so synchronous `DirectMotion` event-filter
-            // callbacks inside the warp call see and drop the echo immediately (`nightjar#418`).
-            streaming.record_sc26_warp(x, y);
-            // SAFETY: live focused stream window with capture released on the main thread.
-            unsafe { SDL_WarpMouseInWindow(self.window, x, y) };
+            // A live focused stream window with capture released, on the main thread; the filter
+            // and this loop drop the motion it makes (`nightjar#418`).
+            streaming.warp_pointer(self.window, x, y);
         }
         if outcome.gui_changed || pad_drop_cancelled {
             streaming.needs_redraw = true;
@@ -3463,7 +3966,7 @@ struct Sc26StreamPointerGate {
     focused: bool,
     has_sc26: bool,
     sends_controllers: bool,
-    mic_only: bool,
+    audio_only: bool,
     menu_visible: bool,
     curtain_takes_pointer: bool,
     pc_keyboard_visible: bool,
@@ -3477,7 +3980,7 @@ impl Sc26StreamPointerGate {
             && self.focused
             && self.has_sc26
             && self.sends_controllers
-            && !self.mic_only
+            && !self.audio_only
             && sc26_stream_pointer_local_active(
                 self.menu_visible,
                 self.curtain_takes_pointer,
@@ -4089,6 +4592,22 @@ pub(crate) enum PcKeyboardKeyDownDecision {
     ConsumeInKeyboard,
 }
 
+/// Tells the stream what the player uses: a keyboard opens by itself only for a finger or a
+/// controller.
+fn note_hand(streaming: &mut Streaming, pads: &Gamepads, event: &SDL_Event) {
+    let Some(by_hand) = input_source::by_hand(
+        event,
+        |id| pads.real_pad_type(id),
+        input_source::is_touch_screen,
+        handheld::gamescope(),
+    ) else {
+        return;
+    };
+    // SAFETY: reading the event type.
+    let key = SDL_EventType(unsafe { event.r#type }) == SDL_EVENT_KEY_DOWN;
+    streaming.note_hand(by_hand, key);
+}
+
 pub(crate) fn pc_keyboard_keydown_decision(
     auto_opened: bool,
     scancode: SDL_Scancode,
@@ -4128,6 +4647,7 @@ pub(crate) fn pc_keyboard_gamepad_button(
         SDL_GAMEPAD_BUTTON_LEFT_SHOULDER => Some(PcGamepadAction::ToggleShift),
         SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER => Some(PcGamepadAction::SwitchLayout),
         SDL_GAMEPAD_BUTTON_START => Some(PcGamepadAction::Enter),
+        SDL_GAMEPAD_BUTTON_BACK => Some(PcGamepadAction::ChooseKeys),
         _ => None,
     }
 }
@@ -4143,11 +4663,12 @@ fn pc_keyboard_repeat_key(action: ui::pc_keyboard::PcGamepadAction) -> Option<eg
     }
 }
 
+/// Every command but an assistant's, which [`App::poll_mcp_bridge_idle`] answers itself.
 fn dispatch_idle_mcp_command(bridge: &mcp_bridge::McpBridge, cmd: mcp_bridge::BridgeCommand) {
     use mcp_bridge::{BridgeCommand, OutgoingResponse};
     use nightjar_core::http::native_api::mcp_ipc::{McpErrorCode, McpIpcResponse, McpResult};
     match cmd {
-        BridgeCommand::ReleaseHeld(_) => {}
+        BridgeCommand::ReleaseHeld(_) | BridgeCommand::Assist { .. } => {}
         BridgeCommand::SessionStatus { id, reply } => {
             let status = bridge.build_session_status(
                 false,
@@ -4235,24 +4756,25 @@ pub(crate) fn kms_no_hdr(work: Option<&'static str>, planes: bool) -> String {
             &[&tr(work)],
         ),
         None if planes => tr("HDR10 is not available on this display.").to_owned(),
-        None => tr("The GPU renderer has no HDR output here. Set Renderer to Automatic for HDR.")
-            .to_owned(),
+        None => tr("HDR is unavailable on this display with the current renderer.").to_owned(),
     }
 }
 
-/// Stream-start toast gated on `!hide_warnings` (`Settings::hide_connection_warnings`, on by
-/// default). Returns `None` when warnings/hints are hidden or nothing would be shown.
+/// With warnings hidden, keep only the lines about losing HDR or the chosen PyroWave codec.
+/// Both are already in the full list when warnings are visible.
 pub(crate) fn stream_start_toast(
     hide_warnings: bool,
     warning: Option<&str>,
     color: Option<&str>,
     pad: Option<String>,
     keys: bool,
+    (hdr, pyrowave): (Option<&str>, Option<&str>),
 ) -> Option<String> {
-    if hide_warnings {
-        return None;
-    }
-    let text = start_toast(warning, color, pad, keys);
+    let text = if hide_warnings {
+        start_toast(hdr, pyrowave, None, false)
+    } else {
+        start_toast(warning, color, pad, keys)
+    };
     (!text.is_empty()).then_some(text)
 }
 
@@ -4288,6 +4810,25 @@ pub(crate) fn start_toast(
         lines.join("\n")
     } else {
         pad.or_else(|| keys.then(controls_hint)).unwrap_or_default()
+    }
+}
+
+/// How a finger opens the Control Center: the tap set to it, or the round button where the system
+/// keeps such taps (`kept`) or the player has it on (`button`).
+pub(crate) fn finger_menu_hint(
+    taps: nightjar_policy::finger_taps::TapActions,
+    kept: bool,
+    button: bool,
+) -> Option<&'static str> {
+    use nightjar_policy::touch_modes::FingerTapAction::ControlCenter;
+    if button || (kept && taps.opens_control_center()) {
+        Some(tr("The round button opens the Control Center"))
+    } else if taps.three == ControlCenter {
+        Some(tr("A tap with three fingers opens the Control Center"))
+    } else if taps.four == ControlCenter {
+        Some(tr("A tap with four fingers opens the Control Center"))
+    } else {
+        None
     }
 }
 
@@ -4337,7 +4878,7 @@ fn controls_hint() -> String {
     let keys = |action| chord_for(Scope::Stream, action).map(Chord::text);
     let parts = [
         controls_key_hint(),
-        keys(Action::Disconnect).map(|k| trf("{} disconnects", &[&k])),
+        keys(Action::Disconnect).map(|k| trf("{} leaves the stream", &[&k])),
         keys(Action::Capture).map(|k| trf("{} frees the mouse", &[&k])),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
@@ -4404,7 +4945,65 @@ mod pc_keyboard_routing_tests {
         );
         assert_eq!(
             pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_BACK, false),
+            Some(PcGamepadAction::ChooseKeys)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_GUIDE, false),
             None
+        );
+    }
+
+    /// The new stream of a reconnect is built from the plan of the start, with what the player chose
+    /// in the stream laid over it (`Streaming::reconnect_plan`).
+    #[test]
+    fn hidden_keys_stay_hidden_after_a_reconnect_and_the_next_choice_keeps_them() {
+        use ui::pc_keyboard::{KeyGroups, PcKeyboardState};
+        let press = |kb: &mut PcKeyboardState, right: usize| {
+            let mut out = Vec::new();
+            kb.handle_gamepad_action(PcGamepadAction::ChooseKeys, &mut out);
+            for _ in 0..right {
+                kb.handle_gamepad_action(PcGamepadAction::Right, &mut out);
+            }
+            kb.handle_gamepad_action(PcGamepadAction::PressFocused, &mut out);
+            kb.handle_gamepad_action(PcGamepadAction::ChooseKeys, &mut out);
+        };
+        let open = |settings: &config::Settings| {
+            let mut kb = PcKeyboardState::default();
+            kb.set_shown(KeyGroups::from_settings(settings), &mut Vec::new());
+            kb.open(false);
+            kb
+        };
+        let plan = config::Settings::default();
+        let (mut saved, mut stream) = (plan.clone(), plan.clone());
+
+        // The function keys go in the first stream.
+        let mut kb = open(&stream);
+        press(&mut kb, 0);
+        let hidden = kb.take_shown_change().expect("a choice to save");
+        hidden.store(&mut saved);
+        hidden.store(&mut stream);
+        assert!(!saved.pc_keyboard_function_keys);
+
+        // The reconnect.
+        let mut again = plan;
+        stream::MenuSettings::of(&stream).apply(&mut again);
+        let mut kb = open(&again);
+        assert_eq!(kb.take_shown_change(), None, "opening saves nothing");
+        assert_eq!(KeyGroups::from_settings(&again), hidden);
+        assert_eq!(KeyGroups::from_settings(&saved), hidden);
+
+        // Hiding the navigation keys as well leaves the function keys hidden.
+        press(&mut kb, 2);
+        kb.take_shown_change()
+            .expect("a choice to save")
+            .store(&mut saved);
+        assert_eq!(
+            KeyGroups::from_settings(&saved),
+            KeyGroups {
+                function: false,
+                numbers: true,
+                navigation: false,
+            }
         );
     }
 
@@ -6565,9 +7164,9 @@ mod pc_keyboard_routing_tests {
         let background_controllers = true;
         let focused = false;
         let sends_controllers = true;
-        let mic_only = false;
+        let audio_only = false;
         // Background controller permission would allow gameplay controllers when unfocused...
-        assert!(sends_controllers && !mic_only && (focused || background_controllers));
+        assert!(sends_controllers && !audio_only && (focused || background_controllers));
 
         // ...but local SC26 pointer routing MUST require actual SDL input focus across every
         // local overlay surface (Control Center, Launch Curtain, PC keyboard, Radial Wheel).
@@ -6583,7 +7182,7 @@ mod pc_keyboard_routing_tests {
                 focused,
                 has_sc26: true,
                 sends_controllers,
-                mic_only,
+                audio_only,
                 menu_visible: menu,
                 curtain_takes_pointer: curtain,
                 pc_keyboard_visible: kb,
@@ -6615,7 +7214,7 @@ mod pc_keyboard_routing_tests {
             focused: false,
             has_sc26: true,
             sends_controllers: true,
-            mic_only: false,
+            audio_only: false,
             menu_visible: true,
             curtain_takes_pointer: false,
             pc_keyboard_visible: false,
@@ -6676,9 +7275,9 @@ mod pc_keyboard_routing_tests {
 
     #[test]
     fn sc26_warp_echo_consumed_across_capture_restoration_and_expires_cleanly() {
-        use nightjar_desktop_media::stream::direct_motion::{SC26_WARP_ECHO_TTL, Sc26PendingWarps};
+        use nightjar_desktop_media::stream::direct_motion::{PendingWarps, WARP_ECHO_TTL};
 
-        let warps = Sc26PendingWarps::new();
+        let warps = PendingWarps::new();
         let t0 = Instant::now();
 
         // 1. SC26 warps cursor while virtual keyboard is open; keyboard then auto-closes and
@@ -6721,7 +7320,7 @@ mod pc_keyboard_routing_tests {
         assert!(
             !warps.consume_event_echo(
                 &late_real_motion,
-                t0 + Duration::from_millis(30) + SC26_WARP_ECHO_TTL + Duration::from_millis(10)
+                t0 + Duration::from_millis(30) + WARP_ECHO_TTL + Duration::from_millis(10)
             ),
             "unmatched pending SC26 warp must expire cleanly past TTL"
         );
@@ -6760,7 +7359,7 @@ mod pc_keyboard_routing_tests {
                         egui::Pos2::new(640.0, 360.0),
                         egui::Vec2::new(200.0, 64.0),
                     );
-                    if ui.put(rect, egui::Button::new("Disconnect")).clicked() {
+                    if ui.put(rect, egui::Button::new("Leave")).clicked() {
                         *clicked = true;
                     }
                 },
@@ -6859,7 +7458,7 @@ mod pc_keyboard_routing_tests {
             focused: true,
             has_sc26: false,
             sends_controllers: true,
-            mic_only: false,
+            audio_only: false,
             menu_visible: true,
             curtain_takes_pointer: false,
             pc_keyboard_visible: false,

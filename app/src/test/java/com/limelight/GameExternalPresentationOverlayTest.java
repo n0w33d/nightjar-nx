@@ -117,14 +117,16 @@ public class GameExternalPresentationOverlayTest {
         ReflectionHelpers.setField(game.overlays, "microPerformanceText", "● 60 · 5ms · 0%");
         ReflectionHelpers.callInstanceMethod(game.overlays, "setPerformanceOverlayMode",
                 ReflectionHelpers.ClassParameter.from(String.class, PerformanceOverlay.MODE_MICRO));
-        assertEquals("tnum", extView.getFontFeatureSettings());
+        assertNull("with a font feature Android shapes the whole text anew in every pass (nightjar#7)", extView.getFontFeatureSettings());
+        assertNull(extCol2.getFontFeatureSettings());
         assertEquals("● 60 · 5ms · 0%", extView.getText().toString());
         assertTrue(extScroll.getBackground() instanceof GlassPanelDrawable);
         int alphaAt50 = Color.alpha(ReflectionHelpers.<Integer>callInstanceMethod(extScroll.getBackground(), "fillColor"));
         assertEquals(PerformanceOverlay.textAlpha(50, false), extView.getAlpha(), 0.001f);
         game.overlays.setPerformanceOverlayOpacity(100);
         int alphaAt100 = Color.alpha(ReflectionHelpers.<Integer>callInstanceMethod(extScroll.getBackground(), "fillColor"));
-        assertTrue("opacity slider scales external presentation HUD panel", alphaAt50 < alphaAt100);
+        assertEquals("the panel is as opaque as the slider says", 128, alphaAt50);
+        assertEquals("at 100% nothing shines through", 0xFF, alphaAt100);
         assertEquals(1f, extView.getAlpha(), 0.001f);
 
         // High Contrast remains solid on the external presentation too.

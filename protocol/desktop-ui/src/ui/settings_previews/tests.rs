@@ -4,13 +4,13 @@
 use super::*;
 
 fn ink(high: bool) -> Ink {
-    let amber = Color32::from_rgb(245, 176, 65);
+    let ruby = design_tokens::COLOR_MOON;
     Ink {
-        get: amber,
+        get: ruby,
         wash: if high {
             Color32::TRANSPARENT
         } else {
-            amber.gamma_multiply(0.2)
+            ruby.gamma_multiply(0.2)
         },
         reference: Color32::from_rgb(160, 163, 177),
         quiet: Color32::from_rgb(63, 66, 80),
@@ -48,7 +48,7 @@ fn on_a_refresh(time: f32) -> bool {
 
 #[test]
 fn every_pacing_shows_a_frame_after_it_arrives_and_in_order() {
-    for choice in FramePacing::ALL {
+    for &choice in FramePacing::ALL {
         let (times, kept) = paced(choice);
         for frame in 0..pacing::FRAMES {
             assert!(
@@ -128,8 +128,11 @@ fn no_two_values_of_a_setting_draw_the_same_picture() {
     };
     differ(
         FramePacing::ALL
-            .map(|choice| Picture::Pacing(choice, choice.forces_vsync()).pose())
-            .to_vec(),
+            .iter()
+            .map(|&choice| Picture::Pacing(choice, choice.forces_vsync()))
+            .filter(|picture| picture.tells_the_value())
+            .map(Picture::pose)
+            .collect(),
         "Frame pacing",
     );
     differ(
@@ -306,8 +309,9 @@ fn each(shapes: &[Shape], visit: &mut dyn FnMut(&Shape)) {
 
 fn pictures() -> Vec<Picture> {
     let mut all: Vec<Picture> = FramePacing::ALL
-        .map(|choice| Picture::Pacing(choice, choice.forces_vsync()))
-        .to_vec();
+        .iter()
+        .map(|&choice| Picture::Pacing(choice, choice.forces_vsync()))
+        .collect();
     all.extend([false, true].map(|hdr| Picture::Tone { hdr }));
     all.extend(
         [
@@ -366,7 +370,7 @@ fn high_contrast_draws_lines_only() {
     }
 }
 
-/// Every picture draws what the player gets in amber, in every look.
+/// Every picture draws what the player gets in ruby, in every look.
 #[test]
 fn every_picture_marks_what_the_player_gets_in_amber() {
     for high in [false, true] {
@@ -374,9 +378,9 @@ fn every_picture_marks_what_the_player_gets_in_amber() {
         for picture in pictures() {
             let mut shapes = Vec::new();
             picture.paint(&picture.pose(), room(), &ink, &mut shapes);
-            let mut amber = false;
+            let mut marked = false;
             each(&shapes, &mut |shape| {
-                amber |= match shape {
+                marked |= match shape {
                     Shape::Rect(rect) => rect.fill == ink.get || rect.stroke.color == ink.get,
                     Shape::LineSegment { stroke, .. } => stroke.color == ink.get,
                     Shape::Ellipse(ellipse) => ellipse.stroke.color == ink.get,
@@ -387,13 +391,13 @@ fn every_picture_marks_what_the_player_gets_in_amber() {
                     _ => false,
                 };
             });
-            assert!(amber, "{picture:?} (high contrast: {high})");
+            assert!(marked, "{picture:?} (high contrast: {high})");
         }
     }
 }
 
-/// Interactive split/scrub, live animation phase, guide overlays, and VRR preserve High Contrast
-/// line-only invariants and respond cleanly to pointer movement.
+/// Interactive split/scrub, live animation phase, guide overlays, and VRR keep high
+/// contrast to lines and follow the pointer.
 #[test]
 fn interactive_states_respect_high_contrast_and_respond_to_scrub() {
     let active = Interaction {
@@ -401,7 +405,6 @@ fn interactive_states_respect_high_contrast_and_respond_to_scrub() {
         split: 0.72,
         active: true,
         dragging: true,
-        hover: 1.0,
         paused: false,
         guide: true,
     };
@@ -435,7 +438,7 @@ fn interactive_states_respect_high_contrast_and_respond_to_scrub() {
             }
         });
     }
-    // Scrubbing the HDR split handle shifts its painted geometry across the viewport.
+    // The pointer moves the HDR picture's handle across it.
     let left_x = |split: f32| {
         let mut shapes = Vec::new();
         Picture::Tone { hdr: true }.paint_interactive(
@@ -445,7 +448,6 @@ fn interactive_states_respect_high_contrast_and_respond_to_scrub() {
             Interaction {
                 split,
                 active: true,
-                hover: 1.0,
                 ..Interaction::default()
             },
             &mut shapes,
@@ -457,10 +459,10 @@ fn interactive_states_respect_high_contrast_and_respond_to_scrub() {
                 _ => None,
             })
             .next_back()
-            .expect("split handle knob")
+            .expect("the handle's knob")
     };
     assert!(
         left_x(0.76) > left_x(0.24) + 100.0,
-        "scrubbing Tone split moves the loupe handle across the viewport"
+        "the handle follows the pointer"
     );
 }

@@ -10,6 +10,7 @@ import android.view.Surface;
 
 import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.DirectToScreen;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.StreamMessages;
 
@@ -82,7 +83,7 @@ public class MediaCodecVulkanHandoverTest {
                 int framePacing, int jitterBuffer, int ditherMode, int colorspace,
                 boolean fullRange, boolean tenBit, boolean hlg, float displayRefreshHz,
                 String codec, String decoderName, String traceDirectory,
-                boolean frontBuffer, long frameWarpApi) {
+                boolean frontBuffer, long frameWarpApi, long frameGenApi) {
             createdPacing = framePacing;
             createdJitter = jitterBuffer;
             return createResult;
@@ -168,6 +169,20 @@ public class MediaCodecVulkanHandoverTest {
             }
             assertEquals("the setting itself stays", mode, renderer.prefs.framePacing);
         }
+    }
+
+    @Test public void toneMappedHdrCanRetryOnceTheCodecIsIdle() {
+        ReflectionHelpers.setField(renderer.vulkanHelper, "vulkanHandoverPending", false);
+        renderer.currentHdrMode = true;
+        renderer.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET);
+        assertFalse(renderer.recovery.requestHdrHandback(renderer.vulkanRenderer));
+        assertFalse(renderer.vulkanHandedBack);
+        renderer.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE);
+        assertTrue(renderer.recovery.requestHdrHandback(renderer.vulkanRenderer));
+        assertTrue(renderer.vulkanHandedBack);
+        assertTrue(renderer.vulkanHelper.vulkanHandoverPending);
+        assertEquals(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART, renderer.codecRecoveryType.get());
+        assertFalse(renderer.recovery.requestHdrHandback(renderer.vulkanRenderer));
     }
 
     @Test
@@ -260,7 +275,7 @@ public class MediaCodecVulkanHandoverTest {
     @Test
     public void pollVulkanNotifiesOnceWhenFrontBufferCompressionIsUnconfirmedEvenWithQuietWarnings() {
         renderer.prefs.vulkanRender = true;
-        renderer.prefs.vulkanFrontBuffer = true;
+        renderer.prefs.directToScreen = DirectToScreen.FASTEST;
         renderer.prefs.vrr = false;
         renderer.prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
         renderer.prefs.disableWarnings = true;
@@ -278,7 +293,7 @@ public class MediaCodecVulkanHandoverTest {
             assertTrue("notice must also be recorded on overlay status notes",
                     messages.notes().contains(expected));
             assertTrue("user setting vulkanRender must never be auto-disabled", renderer.prefs.vulkanRender);
-            assertTrue("user setting vulkanFrontBuffer must never be auto-disabled", renderer.prefs.vulkanFrontBuffer);
+            assertEquals("the chosen output must never change by itself", DirectToScreen.FASTEST, renderer.prefs.directToScreen);
         } finally {
             messages.dropWaiting();
         }
@@ -287,7 +302,7 @@ public class MediaCodecVulkanHandoverTest {
     @Test
     public void pollVulkanStaysSilentWhenCompressionConfirmedOrFrontBufferNotRequested() {
         renderer.prefs.vulkanRender = true;
-        renderer.prefs.vulkanFrontBuffer = true;
+        renderer.prefs.directToScreen = DirectToScreen.FASTEST;
         renderer.prefs.vrr = false;
         renderer.prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
         StuckVulkanBridge.frontBufferCompressionUnconfirmed = false;
@@ -298,7 +313,7 @@ public class MediaCodecVulkanHandoverTest {
             assertEquals(0, ShadowToast.shownToastCount());
 
             // Even if the bridge reports unconfirmed, stay quiet when front buffer is not wanted.
-            renderer.prefs.vulkanFrontBuffer = false;
+            renderer.prefs.directToScreen = DirectToScreen.ON;
             StuckVulkanBridge.frontBufferCompressionUnconfirmed = true;
             renderer.vulkanHelper.pollVulkan();
             assertEquals(0, ShadowToast.shownToastCount());

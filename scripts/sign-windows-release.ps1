@@ -2,7 +2,8 @@
 # signing certificate (Certum "Open Source Developer Ramazan Kara", whose key stays in Certum's
 # cloud and is reached through SimplySign Desktop), and replaces them in the draft release:
 #
-#   .\scripts\sign-windows-release.ps1 -Tag v5.10.0
+#   $env:RUBYLIGHT_NETWORK_SDKS = '1'  # Both current ZIPs include both private network SDKs.
+#   .\scripts\sign-windows-release.ps1 -Tag v<version>
 #
 # Run it once the release workflow has finished and the draft holds both Windows zips and
 # installers, before the release checks (the smoke and the stream). For x86_64
@@ -125,6 +126,7 @@ foreach ($arch in $arches) {
     $targets = @(foreach ($name in $unsignedByArch[$arch]) { Join-Path $stage $name })
     & $signtool sign /sha1 $certificate.Thumbprint /fd sha256 /tr $TimestampUrl /td sha256 /d Nightjar /du "https://github.com/$Repository" @targets | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+    Sync-NetworkNotices $stage $arch -AfterSigning
     # As package-windows.ps1 packs it: the files at the zip's top.
     $zip = Join-Path $out $zipName
     Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
@@ -160,8 +162,8 @@ Get-ChildItem -LiteralPath $out -File | ForEach-Object { Write-Host "Signed: $($
 if ($NoUpload) { return }
 gh release upload $Tag -R $Repository --clobber @(Get-ChildItem -LiteralPath $out -File | ForEach-Object FullName)
 if ($LASTEXITCODE -ne 0) { throw 'Uploading the signed files failed' }
-# The release workflow's text says no desktop, iOS/iPadOS or TV package is signed (release.yml).
-$unsigned = 'the desktop, iOS/iPadOS and TV packages (Windows installer and zip; '
+# The release workflow's text says no desktop or TV package is signed (release.yml).
+$unsigned = 'the desktop and TV packages (Windows installer and zip; '
 if ($release.body.Contains($unsigned)) {
     $body = $release.body.Replace($unsigned, 'the Windows installers and nightjar.exe are signed by Ramazan Kara (Certum open-source code signing certificate), and the bundled Windows DLLs are also signed; the other packages (')
     $notes = Join-Path $WorkDirectory 'body.md'

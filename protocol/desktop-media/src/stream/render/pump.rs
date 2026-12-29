@@ -14,7 +14,7 @@ pub(super) fn setup_size(setup: &session::VideoSetup) -> (i32, i32) {
 }
 
 /// One refresh of a display refreshing `refresh_hz` times a second, in microseconds.
-pub(super) fn refresh_period_us(refresh_hz: f32) -> u64 {
+pub(in crate::stream) fn refresh_period_us(refresh_hz: f32) -> u64 {
     (1_000_000.0 / refresh_hz.max(1.0)) as u64
 }
 
@@ -29,10 +29,36 @@ const SWITCH_GRACE: Duration = Duration::from_secs(1);
 pub(in crate::stream) struct StreamSizes {
     /// The size last sent to the PC; the stream menu's unapplied edits are not.
     asked: (i32, i32),
-    /// The negotiated size, then each size the PC confirmed.
+    /// The negotiated size, then each size asked for that the PC confirmed.
     current: (i32, i32),
     /// The size before `current`, and when `current` was confirmed.
     previous: Option<((i32, i32), Instant)>,
+    /// The size of the last picture: smaller than `current` where the PC limits the size it
+    /// encodes ([`scaled_down`]).
+    shown: (i32, i32),
+    /// `shown` when `asked` was sent.
+    before: (i32, i32),
+}
+
+/// Whether `shown` can be what a PC that limits the size it encodes (`max_stream_resolution`)
+/// makes of a stream of `size`: smaller, and of the same shape but for the rounding to even
+/// numbers and an encoder's alignment padding.
+fn scaled_down(size: (i32, i32), shown: (i32, i32)) -> bool {
+    use nightjar_core::video::crop::{PADDING_COLUMNS, PADDING_ROWS};
+    if shown.0 <= 0 || shown.1 <= 0 || shown.0 >= size.0 || shown.1 >= size.1 {
+        return false;
+    }
+    // The scales each side allows; the PC uses one for both.
+    let scales = |shown: i32, asked: i32, padding: i32| {
+        let asked = f64::from(asked);
+        (
+            f64::from(shown - padding) / asked,
+            f64::from(shown + 2) / asked,
+        )
+    };
+    let columns = scales(shown.0, size.0, PADDING_COLUMNS);
+    let rows = scales(shown.1, size.1, PADDING_ROWS);
+    columns.0 < rows.1 && rows.0 < columns.1
 }
 
 impl StreamSizes {
@@ -41,12 +67,33 @@ impl StreamSizes {
             asked: size,
             current: size,
             previous: None,
+            shown: size,
+            before: size,
         }
     }
 
     /// A size sent to the PC.
     pub(in crate::stream) fn ask(&mut self, size: (i32, i32)) {
         self.asked = size;
+        self.before = self.shown;
+    }
+
+    /// The PC applied the size asked for, though its pictures could not show it ([`shows`](Self::shows)).
+    pub(in crate::stream) fn applied(&mut self) {
+        self.current = self.asked;
+    }
+
+    /// The size the stream runs at as it was asked for, whatever size the PC encodes it at.
+    pub(in crate::stream) fn size(&self) -> (i32, i32) {
+        self.current
+    }
+
+    /// Whether the stream's pictures already have the size they would have at `size`, so theirs
+    /// cannot tell that the PC applied it: they are of that size, or the PC scales `size` and the
+    /// one the stream runs at down to the same.
+    pub(in crate::stream) fn shows(&self, size: (i32, i32)) -> bool {
+        size == self.shown
+            || (scaled_down(self.current, self.shown) && scaled_down(size, self.shown))
     }
 
     /// The stream's part of a picture of `coded` size arriving at `now`, and whether it confirms
@@ -93,13 +140,19 @@ impl StreamSizes {
                 _ => visible,
             }
         });
-        let confirmed = pending.is_some_and(|(size, _)| size == visible);
+        // Pictures of the size asked for show that the PC applied it, and so do new, smaller ones
+        // of its shape from a PC that limits the size it encodes.
+        let applied = |size: (i32, i32)| {
+            size == visible || (visible != self.before && scaled_down(size, visible))
+        };
+        let confirmed = pending.is_some_and(|(size, _)| applied(size));
         // A size the PC applied after the timeout dropped it from pending is the stream's too.
-        let late = pending.is_none() && visible == self.asked && visible != self.current;
+        let late = pending.is_none() && self.asked != self.current && applied(self.asked);
         if confirmed || late {
             self.previous = Some((self.current, now));
-            self.current = visible;
+            self.current = self.asked;
         }
+        self.shown = visible;
         (visible, confirmed, late)
     }
 }
@@ -183,6 +236,19 @@ pub(in crate::stream) fn frame_shares(
     )
 }
 
+/// The rest of a shown frame's time from decoded (`ready_us`) to the return of its present call,
+/// beside Nightjar's own drawing ([`frame_shares`]): waiting for its turn, then the present call.
+/// `None` for a frame without a decode time, which waited behind a minimized window.
+pub(in crate::stream) fn display_wait_us(
+    ready_us: u64,
+    begin_us: u64,
+    issued_us: u64,
+    returned_us: u64,
+) -> Option<u64> {
+    let (drawing, _) = frame_shares(begin_us, issued_us, returned_us);
+    (ready_us != 0).then(|| returned_us.saturating_sub(ready_us).saturating_sub(drawing))
+}
+
 /// Whether the renderer's window is in exclusive fullscreen, where nothing composes its pictures.
 pub(super) fn exclusive_fullscreen(renderer: *mut SDL_Renderer) -> bool {
     // SAFETY: a live renderer and its window.
@@ -216,6 +282,7 @@ impl Streaming {
         .map(|host| {
             crate::usb::Panel::new(
                 session.usb_forwarder(host, || {}),
+                settings.usb_auto_forwarding,
                 settings.usb_auto.clone(),
                 settings.usb_ignored.clone(),
             )
@@ -241,7 +308,8 @@ impl Streaming {
             self.overlay_visible,
             now_instant,
             &mut self.overlay_redraw_at,
-        ) {
+        ) || self.lens.take_due(now_instant)
+        {
             self.needs_redraw = true;
         }
         if self
@@ -286,11 +354,11 @@ impl Streaming {
                 .observe_decode_queue(self.session.decode_queue_len());
         }
         for mut decoded in frames.drain(..) {
-            let coded = decoded.picture.coded_size().filter(|_| {
+            let decoded_size = decoded.picture.size().filter(|_| {
                 decoded.setup.chroma_packing == 0
                     && decoded.setup.format & VIDEO_FORMAT_MASK_PYROWAVE == 0
             });
-            if let Some(coded) = coded {
+            if let Some(decoded_size) = decoded_size {
                 // The size without an encoder's alignment padding, worked out once on arrival: the
                 // presenter shows that part of this picture whatever was asked for since.
                 let pending = self
@@ -298,7 +366,7 @@ impl Streaming {
                     .map(|(mode, at)| ((i32::from(mode.width), i32::from(mode.height)), at));
                 let ((width, height), confirmed, late) =
                     self.stream_sizes
-                        .arrive_mode(coded, pending, Instant::now());
+                        .arrive_mode(decoded_size, pending, Instant::now());
                 decoded.visible = Some((width, height));
                 if (self.facts.width, self.facts.height) != (width, height)
                     && crate::ios_bridge::known_foldable()
@@ -394,9 +462,7 @@ impl Streaming {
                 );
                 self.stream_rate_changed(before.fps_millihz);
             }
-            let quality_on = self.quality_mode != QualityMode::Off;
-            self.quality_policy = None;
-            self.quality_mode = QualityMode::Off;
+            let quality_on = self.quality_policy.take().is_some();
             self.show_toast(unconfirmed_mode_toast(quality_on));
         }
         if self.facts.clock_sync && self.last_probe.elapsed() >= Duration::from_millis(250) {
@@ -419,14 +485,23 @@ impl Streaming {
         let late_commit = self.kms_late_commit_at_us(now_us);
         #[cfg(not(target_os = "linux"))]
         let late_commit: Option<u64> = None;
-        if late_commit.is_none()
+        let redraw_waits = self
+            .needs_redraw
+            .then(|| self.frame_gen_redraw_waits_us(now_us))
+            .flatten();
+        #[cfg(target_os = "linux")]
+        let turn = self.glass_turn_us(now_us);
+        #[cfg(not(target_os = "linux"))]
+        let turn: Option<u64> = None;
+        let redraws = late_commit.is_none()
             && seen
+            && redraw_waits.is_none()
             && needs_immediate_redraw(
                 self.needs_redraw,
                 self.skipped_picture.is_some(),
                 self.skipped.due_us(),
-            )
-        {
+            );
+        if redraws && turn.is_none() {
             return Wait::Now;
         }
         let due = match (self.pacer.next_due(), self.skipped.due_us()) {
@@ -444,20 +519,36 @@ impl Streaming {
             .as_ref()
             .filter(|_| seen)
             .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.active_refresh_hz())));
-        let due = match (due, repeat) {
+        let mut due = match (due, repeat) {
             (Some(due), Some(repeat)) => Some(due.min(repeat)),
             (due, repeat) => due.or(repeat),
         };
+        // Frame generation's next refresh to fill, and a redraw that waits for it no longer.
+        for fill in [self.frame_gen_due_us(now_us), redraw_waits] {
+            due = match (due, fill.filter(|_| seen)) {
+                (Some(due), Some(fill)) => Some(due.min(fill)),
+                (due, fill) => due.or(fill),
+            };
+        }
         // The held picture again, before a VRR panel refreshes by itself.
-        let keep = self
-            .keeper
-            .as_ref()
-            .filter(|_| seen && self.keeper_on && self.keeper_repeats)
-            .and_then(|keeper| keeper.due_us(self.next_picture_us()));
+        let keep = seen.then(|| self.lfc_look_us(now_us)).flatten();
         let due = match (due, keep) {
             (Some(due), Some(keep)) => Some(due.min(keep)),
             (due, keep) => due.or(keep),
         };
+        // And for the desktop's pointer on a VRR screen.
+        #[cfg(any(windows, target_os = "linux"))]
+        let due = match (due, self.pointer_due_us().filter(|_| seen)) {
+            (Some(due), Some(pointer)) => Some(due.min(pointer)),
+            (due, pointer) => due.or(pointer),
+        };
+        // And before such a screen refreshes by itself, for an even rhythm.
+        #[cfg(target_os = "linux")]
+        let due = match (due, self.even_due_us(now_us).filter(|_| seen)) {
+            (Some(due), Some(even)) => Some(due.min(even)),
+            (due, even) => due.or(even),
+        };
+        let due = in_turn(due, redraws, turn);
         let wait = match due {
             Some(due) => {
                 if due <= now_us {
@@ -495,6 +586,7 @@ impl Streaming {
             self.shortcut_release_in(now),
             self.curtain_wake_in(now),
             overlay_wake,
+            self.lens.due_in(now).filter(|_| late_commit.is_none()),
             controller_mouse_wake,
             self.mouse_update_in(),
         ]
@@ -541,7 +633,11 @@ impl Streaming {
 
     /// Whether a display plane may still take the pictures (`kms_scanout`).
     pub(in crate::stream) fn kms_usable(&self) -> bool {
-        if lut::gates_direct_paths(self.lut.is_active()) {
+        // In split screen only the side that presents holds the planes, with a plane for the
+        // other side (`split::set_split_planes`).
+        if lut::gates_direct_paths(self.lut.is_active())
+            || (self.split.is_some() && self.split_planes().is_none())
+        {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -554,7 +650,9 @@ impl Streaming {
     /// renderer, as before, with a notice the first time the planes give up.
     #[cfg(target_os = "linux")]
     pub(super) fn scan_out(&mut self, decoded: &pipeline::Decoded) -> bool {
-        if lut::gates_direct_paths(self.lut.is_active()) {
+        let half = self.split_planes();
+        if lut::gates_direct_paths(self.lut.is_active()) || (self.split.is_some() && half.is_none())
+        {
             return false;
         }
         let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else {
@@ -562,9 +660,13 @@ impl Streaming {
         };
         let (scaling, top) = (self.settings.video_scaling, self.settings.align_video_top);
         let result = match self.texture.scanout_hdr(decoded) {
-            Ok(hdr) => kms.prepare(decoded, hdr, |picture, area| {
-                let r = viewport(picture, area, scaling, top);
-                (r.x, r.y, r.w, r.h)
+            // Split screen: the picture fits this side's half (`split::half_viewport`).
+            Ok(hdr) => kms.prepare(decoded, hdr, |picture, area| match half {
+                Some(half) => super::split::half_viewport(picture, area, half, scaling, top),
+                None => {
+                    let r = viewport(picture, area, scaling, top);
+                    (r.x, r.y, r.w, r.h)
+                }
             }),
             Err(why) => {
                 kms.give_up(&why);
@@ -593,9 +695,34 @@ fn needs_immediate_redraw(
     needs_redraw && !has_skipped_picture && skipped_due.is_none()
 }
 
+/// When the next present may go out: what is `due`, and a redraw at once, but neither before the
+/// screen took the last present (`turn`).
+fn in_turn(due: Option<u64>, redraws: bool, turn: Option<u64>) -> Option<u64> {
+    match (due, turn) {
+        (_, Some(turn)) if redraws => Some(turn),
+        (Some(due), Some(turn)) => Some(due.max(turn)),
+        _ => due,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::needs_immediate_redraw;
+    use super::{in_turn, needs_immediate_redraw};
+
+    #[test]
+    fn nothing_goes_out_before_its_turn() {
+        for due in [None, Some(50), Some(200)] {
+            assert_eq!(in_turn(due, false, None), due);
+            assert_eq!(
+                in_turn(due, true, Some(100)),
+                Some(100),
+                "a redraw: {due:?}"
+            );
+        }
+        assert_eq!(in_turn(None, false, Some(100)), None, "nothing to show");
+        assert_eq!(in_turn(Some(50), false, Some(100)), Some(100));
+        assert_eq!(in_turn(Some(200), false, Some(100)), Some(200));
+    }
 
     #[test]
     fn immediate_redraw_wakes_only_without_pending_skipped_frame_or_backoff() {

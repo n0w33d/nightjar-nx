@@ -3,18 +3,20 @@
 //! stream and what the host asks of controllers reach the UI thread as [`Event`]s.
 
 use std::cell::Cell;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use nightjar_core::connect::LocalLaunchFailure;
-use nightjar_core::connect::join_wait::saying_a_join_wait;
+use nightjar_core::connect::join_wait::{StartWait, saying_a_wait};
 use nightjar_core::connect::launch::{
     ConfirmChoice, ConfirmReplace, HostClientLaunch, LaunchFlowError, LaunchFlowOptions,
     LaunchOutcome, LaunchTarget, execute_launch_or_resume, is_retryable_http_error,
     name_new_player, resume_moved_to,
 };
 use nightjar_core::control::{ConnectionStatus, ControlEvent};
+use nightjar_core::http::native_api::session::GameTarget;
 use nightjar_core::http::{Error as HttpError, HostClient, LaunchRequest, StreamMove};
 use nightjar_core::route::{
     RouteChecks, RouteWaitOutcome, WaitWords, WaitingFor, stream_started, wait_for_route,
@@ -25,10 +27,10 @@ use nightjar_core::session::{
 };
 use nightjar_desktop_config::failure_text;
 use nightjar_desktop_config::strings::{en, tr, trf};
-use nightjar_policy::connect_text::StageKey;
+use nightjar_policy::connect_text::{LaunchFailureKind, StageKey};
 use nightjar_policy::continue_here::APP_GONE;
 use nightjar_policy::controller::resolve_emulated_controller;
-use nightjar_policy::http::{App, AppControl, AppRole, Feature, PlayingOn, ServerInfo};
+use nightjar_policy::http::{App, AppRole, Feature, PlayingOn, ServerInfo};
 use nightjar_policy::recovery::{self, Backoff, OpenStreamRefusal};
 
 use crate::app::{Event, send_event};
@@ -36,6 +38,10 @@ use crate::hosts::{Refusal, SelectedClient, request_text};
 use crate::logf;
 use crate::media::{self, MediaShared};
 use crate::settings::{Codec, StreamOptions};
+use crate::ten_bit;
+
+mod pause;
+pub use pause::PauseStart;
 
 /// Serialises detached [`stop`] media teardowns against a subsequent [`start`], so a reconnecting
 /// stream never calls `NDL_DirectMediaLoad` while the previous stream is still stopping/unloading.
@@ -161,6 +167,9 @@ pub struct LaunchIntent {
     pub continue_here: bool,
     /// The player picked a game: ask first when another device plays it (`PlayedElsewhere`).
     pub ask_first: bool,
+    /// One of the PC's control tiles (Remote Monitor, Remote Input, Resume). It runs beside a game,
+    /// so the way back into it starts it again; there is nothing to resume.
+    pub control_tile: bool,
 }
 
 /// What a stream needs to start.
@@ -171,39 +180,74 @@ pub struct Request {
     pub http_port: u16,
     pub app: App,
     pub options: StreamOptions,
+    /// A conventional stream using the automatic target and permitting adjustments.
+    pub auto_rate: bool,
+    /// Settings directory and stable PC id, only for a fresh start with saved measurements enabled.
+    pub measured: Option<(std::path::PathBuf, String)>,
     pub gamepad_mask: u16,
     pub intent: LaunchIntent,
+    /// Only for a single explicit launch. Never carried by a reconnect.
+    pub pause: Option<Box<PauseStart>>,
     /// The PC can name another device that took the game over (Continue here).
     pub names_other_device: bool,
     /// This start brings back a stream that dropped, within what is left of the retry budget.
     pub recovery: Option<Backoff>,
 }
 
+/// A decoder failure after the PC accepted the launch. Carry the actual bitrate across a retry,
+/// including a measured starting rate or a rate chosen by the player during the stream.
+pub struct FailedPicture {
+    pub pc_uuid: String,
+    pub game_uuid: String,
+    pub bitrate_kbps: u32,
+    pub bitrate_automatic: bool,
+}
+
+/// Only a missing game requires a fresh list. A video failure can retry the same game.
+pub enum StartFailure {
+    Other,
+    AppMissing,
+    Video(FailedPicture),
+}
+
 /// A running stream, owned by the UI thread.
 pub struct Running {
     pub session_id: u64,
+    /// The PC's answer for this exact launch. A guest has no target on a supporting host.
+    game_target: Option<GameTarget>,
+    targeted_quit: bool,
     pub session: Session,
     pub uuid: String,
     pub app_name: String,
     pub app_uuid: String,
+    /// The actual game behind a Resume tile, from the PC's answer during connection.
+    pub controller_game: (i32, String),
     /// What this session shows and sends: a remote monitor and an input-only one leave parts out.
     pub role: AppRole,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub codec: &'static str,
+    /// What the player asked for and this stream goes without.
+    pub notice: Option<String>,
     pub media: Arc<MediaShared>,
     /// The PC's HTTP client for requests during the stream (bitrate).
     pub client: HostClient,
     /// The PC changes the bitrate during a stream (`Feature::RuntimeBitrate`).
     pub runtime_bitrate: bool,
     pub bitrate_kbps: u32,
+    /// The bitrate is Automatic's: neither the settings nor the player in the stream chose it.
+    pub bitrate_automatic: bool,
+    pub auto_rate: bool,
+    pub network: nightjar_desktop_ui::network_types::Network,
     /// The commands the PC offers to run (`Feature::ServerCommands`), and whether it takes their
     /// index as one byte (Rubylight) or four.
     pub server_commands: Vec<String>,
     pub one_byte_commands: bool,
     /// What an automatic reconnect that brought this stream back left of the retry budget.
     pub recovery: Option<Backoff>,
+    /// The game runs in another Steam account than this TV's, in the PC's words.
+    pub steam_account_kept: Option<String>,
 }
 
 /// The session's clock, which the retry budget outlives streams on.
@@ -257,6 +301,7 @@ fn launch_flow_options(intent: LaunchIntent, hdr: bool) -> LaunchFlowOptions {
 }
 
 enum ConnectError {
+    Failed(String, StartFailure),
     /// Why it failed, and whether an automatic reconnect tries again.
     Message {
         text: String,
@@ -269,7 +314,7 @@ enum ConnectError {
         why: OpenStreamRefusal,
     },
     /// The game that would close is named when another device plays it.
-    ConfirmReplace(Option<PlayingOn>),
+    ConfirmReplace(Option<PlayingOn>, Option<Box<PauseStart>>),
     /// This other device plays the game now.
     Moved(String),
     /// Another device plays on the PC, or its press for the game failed: the interface knows
@@ -289,15 +334,28 @@ impl From<Refusal> for ConnectError {
     }
 }
 
+/// Pause and play is a one-shot launch. A missing game can be picked again from
+/// the refreshed list. Other failures must not offer an unguarded retry.
+fn guarded_refusal(error: HttpError) -> ConnectError {
+    if let HttpError::Status { code, message } = error
+        && let (LaunchFailureKind::AppMissing, text) = failure_text::launch_refusal(code, &message)
+    {
+        return ConnectError::Failed(text, StartFailure::AppMissing);
+    }
+    pause::unavailable().into()
+}
+
 impl From<LaunchFlowError> for ConnectError {
     fn from(e: LaunchFlowError) -> Self {
-        if let LaunchFlowError::HostStatus { code, message } = &e
-            && let Some(why) = recovery::open_stream_refusal(*code, message)
-        {
-            return Self::StillOpen {
-                refusal: flow_error_text(e),
-                why,
-            };
+        if let LaunchFlowError::HostStatus { code, message } = &e {
+            let (kind, text) = failure_text::launch_refusal(*code, message);
+            if kind == LaunchFailureKind::AppMissing {
+                return Self::Failed(text, StartFailure::AppMissing);
+            }
+            if let Some(why) = recovery::open_stream_refusal(*code, message) {
+                return Self::StillOpen { refusal: text, why };
+            }
+            return Self::from(text);
         }
         let retry = matches!(&e, LaunchFlowError::Http(e) if is_retryable_http_error(e));
         Self::Message {
@@ -333,6 +391,8 @@ struct EventListener {
     http_port: u16,
     /// Asks the PC why it ended the stream.
     client: HostClient,
+    /// What it answered [`Listener::host_failure`].
+    said: Mutex<Option<String>>,
     events: Sender<Event>,
     media: Arc<MediaShared>,
 }
@@ -382,6 +442,15 @@ impl Listener for EventListener {
         logf!("stage {} failed: {error}", stage.name());
     }
 
+    fn host_failure(&self) -> Option<String> {
+        let said = self.client.detached().failure_reason();
+        self.said
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone_from(&said);
+        said
+    }
+
     fn connection_terminated(&self, error: i32) {
         logf!("the stream ended with code {error}");
         let (events, session_id) = (self.events.clone(), self.session_id);
@@ -400,6 +469,15 @@ impl Listener for EventListener {
         if let Some(text) = &text
             && nightjar_policy::launch::host_ended_stream(error)
         {
+            // After a silence the session has asked already.
+            let said = self.said.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(said) = said {
+                logf!("the PC reported: {said}");
+                return ended(Some(failure_text::with_host_reason(
+                    text.clone(),
+                    Some(&said),
+                )));
+            }
             let (text, client, ended) = (text.clone(), self.client.detached(), ended.clone());
             let told = std::thread::Builder::new()
                 .name("stream-ended".into())
@@ -494,6 +572,15 @@ impl Listener for EventListener {
                     },
                 );
             }
+            ControlEvent::TextInput(notice) => {
+                send_event(
+                    &self.events,
+                    Event::TextField {
+                        session_id: self.session_id,
+                        kind: notice.kind,
+                    },
+                );
+            }
             ControlEvent::QuickSuspend(report) => {
                 send_event(
                     &self.events,
@@ -518,6 +605,15 @@ impl Listener for EventListener {
                     Event::ReplayClip {
                         session_id: self.session_id,
                         clip,
+                    },
+                );
+            }
+            ControlEvent::LinkNotice(notice) => {
+                send_event(
+                    &self.events,
+                    Event::LinkNotice {
+                        session_id: self.session_id,
+                        notice,
                     },
                 );
             }
@@ -577,14 +673,14 @@ fn flow_error_text(e: LaunchFlowError) -> String {
         LaunchFlowError::QuitFailed => {
             tr("Could not quit the previous session. End it on the PC and try again.").into()
         }
-        LaunchFlowError::SessionOwnerDenied => {
-            tr("Another device owns this session. End it on that device or on the PC, then try again.")
-                .into()
-        }
-        LaunchFlowError::AppMinimized => {
-            tr("The app is minimized. Restore it on the PC, or quit the session and start it again.")
-                .into()
-        }
+        LaunchFlowError::SessionOwnerDenied => tr(
+            "Another device owns this session. End it on that device or on the PC, then try again.",
+        )
+        .into(),
+        LaunchFlowError::AppMinimized => tr(
+            "The app is minimized. Restore it on the PC, or quit the session and start it again.",
+        )
+        .into(),
         // A way back into a game that is gone: the card then offers the PC's apps.
         LaunchFlowError::SessionEnded
         | LaunchFlowError::Local(
@@ -718,14 +814,31 @@ pub fn start(
                         }
                     }
                 }
-                Err(ConnectError::ConfirmReplace(played)) => {
-                    send_event(&events, Event::ConfirmReplace { session_id, played });
+                Err(ConnectError::ConfirmReplace(played, pause)) => {
+                    send_event(
+                        &events,
+                        Event::ConfirmReplace {
+                            session_id,
+                            played,
+                            pause,
+                        },
+                    );
                 }
                 Err(ConnectError::Moved(device)) => {
                     send_event(&events, Event::StreamMoved { session_id, device });
                 }
                 Err(ConnectError::Played(read)) => {
                     send_event(&events, Event::PlayedElsewhere { session_id, read });
+                }
+                Err(ConnectError::Failed(message, failure)) => {
+                    send_event(
+                        &events,
+                        Event::StreamFailed {
+                            session_id,
+                            message,
+                            failure,
+                        },
+                    );
                 }
                 Err(
                     ConnectError::Message { text, .. }
@@ -736,6 +849,7 @@ pub fn start(
                         Event::StreamFailed {
                             session_id,
                             message: text,
+                            failure: StartFailure::Other,
                         },
                     );
                 }
@@ -747,6 +861,7 @@ pub fn start(
             Event::StreamFailed {
                 session_id,
                 message: trf("Technical details: {}", &[&e]),
+                failure: StartFailure::Other,
             },
         );
     }
@@ -895,17 +1010,28 @@ fn connect(
             );
         }
     };
-    // A legacy TV (NDL v1, webOS 4 and earlier) decodes H.264 through 1080p60 stereo only;
+    // A legacy TV (NDL v1, webOS 4 and earlier) decodes H.264 in stereo up to its own limit;
     // cap the negotiation itself so explicit settings above that still stream.
     let mut options = request.options.clone();
-    if crate::ndl::media_path() == crate::ndl::MediaPath::Legacy {
-        options.limit_to_legacy();
+    if let Some(legacy) = crate::ndl::legacy() {
+        let limit = crate::decoder_limit::older_path(legacy.reports_pictures());
+        options.limit_to_legacy(limit);
         logf!(
             "legacy NDL v1 path: negotiating {}x{}@{} H.264 stereo at {} kbps",
             options.width,
             options.height,
             options.fps,
             options.bitrate_kbps
+        );
+    }
+    let network = crate::network::current();
+    if let Some((dir, server)) = &request.measured {
+        options.bitrate_kbps = nightjar_desktop_config::config::Store::tips_in(dir).start_on(
+            server,
+            &request.address,
+            &network,
+            options.bitrate_kbps,
+            nightjar_desktop_config::tips::now(),
         );
     }
     let settings = &options;
@@ -915,7 +1041,15 @@ fn connect(
         return Err("Cancelled.".to_owned().into());
     }
     stage(en("Finding the PC"));
-    let (client, mut info) = client.verify()?;
+    let timeline = Arc::new(nightjar_core::session::Timeline::default());
+    let (client, mut info) = timeline.step("serverinfo", || client.verify())?;
+    let automatic = request.recovery.is_some();
+    if request.pause.is_some() && (automatic || request.intent != LaunchIntent::default()) {
+        return Err(pause::unavailable().into());
+    }
+    if let Some(text) = failure_text::guest_stays_out(automatic, info.last_failure.as_deref()) {
+        return Err(text.to_owned().into());
+    }
     if request.intent.ask_first && request.names_other_device {
         stage(en("Checking your paired PC…"));
         let pc = client.detached();
@@ -951,6 +1085,12 @@ fn connect(
     if settings.hdr && !hdr {
         logf!("HDR is off for this stream: the PC does not offer a 10-bit format of this codec");
     }
+    let offer = ten_bit::offer(
+        offered_formats(settings.codec, hdr),
+        settings.sdr_10bit,
+        hdr,
+        scm,
+    );
     let (width, height, fps) = (settings.width, settings.height, settings.fps);
     let audio = if settings.surround {
         AudioConfiguration::SURROUND_51
@@ -963,15 +1103,24 @@ fn connect(
         &settings.emulated_controller,
         info.capabilities.has(Feature::GamepadOverride),
     );
+    let role = request.app.role(false);
+    let pause_and_play = if let Some(expected) = &request.pause {
+        let current = pause::read(request, &client, &mut info, None);
+        Some(expected.recheck(current.as_deref())?)
+    } else {
+        None
+    };
     let launch = LaunchRequest {
         app_id: request.app.id,
         app_uuid: request.app.uuid.clone(),
-        role: AppRole::Stream,
+        pause_and_play,
+        role,
         width,
         height,
         fps,
         client_refresh_rate_x100: fps * 100,
         hdr,
+        ten_bit_sdr: offer.sdr10.is_ok(),
         audio,
         ri_key,
         ri_key_id,
@@ -985,7 +1134,7 @@ fn connect(
         host_display: settings.host_display.into(),
         gamepad: emulated_controller.map(str::to_owned),
         // A host that follows a game's start keeps its desktop behind the curtain until then.
-        launch_curtain: true,
+        launch_curtain: role == AppRole::Stream,
         // So the PC takes a changed bitrate as it takes the start's, and a reconnect keeps it.
         rate_change: true,
         ..Default::default()
@@ -994,11 +1143,12 @@ fn connect(
         app_id: request.app.id,
         app_uuid: request.app.uuid.clone(),
         app_name: request.app.name.clone(),
-        control: AppControl::None,
-        role: AppRole::Stream,
-        monitor_resume: false,
+        control: request.app.control,
+        role,
+        monitor_resume: request.app.monitor_resume,
         small_stream_input_only: false,
         mic_only: false,
+        speakers_only: false,
     };
     if request.intent.resume_only && !request.intent.join_running {
         unless_cancelled(interrupt, || {
@@ -1019,18 +1169,36 @@ fn connect(
         interrupt,
     };
     let told = events.clone();
-    let waiting = move || {
+    let waiting = move |wait| {
+        let words = match wait {
+            StartWait::Join => tr("Waiting for the person playing to let you in…"),
+            StartWait::SteamAccount => tr("Changing the Steam account on the PC…"),
+        };
         send_event(
             &told,
             Event::Stage {
                 session_id,
-                stage: tr("Waiting for the person playing to let you in…").to_owned(),
+                stage: words.to_owned(),
             },
         );
     };
     let launched = match unless_cancelled(interrupt, || {
-        saying_a_join_wait(&client, &info.capabilities, waiting, || {
-            execute_launch_or_resume(&transport, &info, &target, opts, &confirm)
+        timeline.step("launch request", || {
+            saying_a_wait(&client, &info.capabilities, waiting, || {
+                if request.pause.is_some() {
+                    // This route sends exactly one guarded launch, never a resume or a quit.
+                    return client
+                        .launch(&transport.request, &info)
+                        .map_err(guarded_refusal)?
+                        .map(|launched| LaunchOutcome::Started {
+                            launched,
+                            used_verb: "launch".into(),
+                        })
+                        .ok_or_else(|| ConnectError::from(pause::unavailable()));
+                }
+                execute_launch_or_resume(&transport, &info, &target, opts, &confirm)
+                    .map_err(ConnectError::from)
+            })
         })
     })? {
         LaunchOutcome::Started { launched, .. } => launched,
@@ -1049,14 +1217,15 @@ fn connect(
                 .has(Feature::NativeApi)
                 .then(|| client.stream_move().ok()?.playing_on)
                 .flatten();
-            return Err(ConnectError::ConfirmReplace(played));
+            let pause = pause::read(request, &client, &mut info, played.as_ref());
+            return Err(ConnectError::ConfirmReplace(played, pause));
         }
     };
     if !stop_gate().wait_until_idle(interrupt) {
         return Err("Cancelled.".to_owned().into());
     }
 
-    let formats = offered_formats(settings.codec, hdr);
+    let formats = offer.formats;
     let mut iv = [0u8; 16];
     iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
     let stream = StreamConfig {
@@ -1068,6 +1237,7 @@ fn connect(
         audio,
         supported_video_formats: formats,
         client_refresh_rate_x100: (fps * 100) as i32,
+        screen_rate_x100: settings.screen_rate_x100,
         color_space: if hdr {
             COLORSPACE_REC_2020
         } else {
@@ -1095,15 +1265,20 @@ fn connect(
         receive_decode_priority: true,
         unbatched_input: true,
         decode_queue_bound: 2,
+        timeline,
+        input_only: role == AppRole::InputOnly,
+        remote_monitor: role == AppRole::RemoteMonitor,
         ..Default::default()
     };
     let host = HostInfo {
-        address: request.address.clone(),
+        address: launched
+            .stream_address
+            .unwrap_or_else(|| request.address.clone()),
         app_version: info
             .app_version
             .clone()
             .unwrap_or_else(|| "7.1.431.-1".into()),
-        rtsp_session_url: launched.rtsp_session_url,
+        rtsp_session_url: launched.rtsp_session_url.clone(),
         server_codec_mode_support: if scm != 0 { scm } else { SCM_H264 },
     };
     let shared = MediaShared::new(audio, hdr);
@@ -1111,6 +1286,7 @@ fn connect(
         session_id,
         http_port: info.external_port,
         client: client.detached(),
+        said: Mutex::new(None),
         events: events.clone(),
         media: shared.clone(),
     });
@@ -1124,60 +1300,153 @@ fn connect(
     let session = Session::start(
         &host,
         config,
-        media::video_decoder(shared.clone()),
+        media::video_decoder(shared.clone(), settings.bitrate_kbps),
         media::audio_renderer(shared.clone()),
         listener,
         interrupt,
     )
     .map_err(|e| {
         logf!("the stream could not start: {e}");
-        let detail = shared.take_error();
-        let retry = detail.is_empty() && transient_start(e.stage, e.code);
-        let text = if detail.is_empty() {
+        let text = match shared.take_failure() {
+            Some(media::MediaFailure::Video(message))
+                if role == AppRole::Stream
+                    && request.pause.is_none()
+                    && request.recovery.is_none() =>
+            {
+                return ConnectError::Failed(
+                    message,
+                    StartFailure::Video(FailedPicture {
+                        pc_uuid: request.uuid.clone(),
+                        game_uuid: request.app.uuid.clone(),
+                        bitrate_kbps: settings.bitrate_kbps,
+                        bitrate_automatic: settings.bitrate_automatic,
+                    }),
+                );
+            }
+            Some(media::MediaFailure::Other(text) | media::MediaFailure::Video(text)) => {
+                return ConnectError::Message { text, retry: false };
+            }
             // A handshake the PC refused looks like a blocked port: ask the PC first.
-            failure_text::stage_failed_text(e.stage.name(), e.code, info.external_port, || {
-                nightjar_policy::launch::refused_in_handshake(Some(e.stage.name()))
-                    .then(|| {
-                        client
-                            .server_info(false)
-                            .ok()
-                            .filter(|now| now.unique_id == info.unique_id)?
-                            .last_failure
-                    })
-                    .flatten()
-            })
-        } else {
-            detail
+            None => {
+                failure_text::stage_failed_text(e.stage.name(), e.code, info.external_port, || {
+                    nightjar_policy::launch::refused_in_handshake(Some(e.stage.name()))
+                        .then(|| {
+                            client
+                                .server_info(false)
+                                .ok()
+                                .filter(|now| now.unique_id == info.unique_id)?
+                                .last_failure
+                        })
+                        .flatten()
+                })
+            }
         };
-        ConnectError::Message { text, retry }
+        ConnectError::Message {
+            text,
+            retry: transient_start(e.stage, e.code),
+        }
     })?;
     let codec = shared.codec_name();
+    let format = shared.format.load(Ordering::Relaxed);
+    if settings.sdr_10bit {
+        logf!(
+            "10-bit SDR: offered {:?}, the stream's format is 0x{format:x}",
+            offer.sdr10
+        );
+    }
     let server_commands = if info.capabilities.has(Feature::ServerCommands) {
         info.server_commands.clone()
     } else {
         Vec::new()
     };
-    let runtime_bitrate = info.capabilities.has(Feature::RuntimeBitrate);
+    let runtime_bitrate =
+        role != AppRole::InputOnly && info.capabilities.has(Feature::RuntimeBitrate);
     let one_byte_commands = info.capabilities.one_byte_server_commands();
+    let (game_id, game_uuid) = request
+        .app
+        .played(info.current_game, info.current_game_uuid.as_deref());
     Ok(Running {
         session_id,
+        game_target: launched.game_target,
+        targeted_quit: launched.targeted_quit,
+        steam_account_kept: launched
+            .warning
+            .filter(|warning| {
+                warning.code == nightjar_core::http::launch_warning::STEAM_ACCOUNT_KEPT
+            })
+            .and_then(|warning| warning.message),
         session,
         uuid: request.uuid.clone(),
         app_name: request.app.name.clone(),
         app_uuid: request.app.uuid.clone(),
-        role: request.app.role(false),
+        controller_game: (game_id, game_uuid.to_owned()),
+        role,
         width,
         height,
         fps,
         codec,
+        notice: ten_bit::notice(&offer, format),
         media: shared,
         client,
         runtime_bitrate,
         bitrate_kbps: settings.bitrate_kbps,
+        bitrate_automatic: settings.bitrate_automatic,
+        auto_rate: request.auto_rate,
+        network,
         server_commands,
         one_byte_commands,
         recovery: None,
     })
+}
+
+/// Carries out a tile that changes the PC's session and starts no stream (Disconnect Monitor,
+/// Disconnect Input, Terminate), which the player confirmed. Blocks until the PC answered.
+pub fn control_action(client: &SelectedClient, app: &App) -> Result<(), String> {
+    let (client, info) = client.verify()?;
+    // The tile may stand for something else by now.
+    let listed = client
+        .app_list(&info.capabilities)
+        .map_err(|e| request_text(&e))?;
+    let same = |a: &App| a.id == app.id && a.uuid == app.uuid && a.control == app.control;
+    if !app.is_control_action() || !listed.iter().any(same) {
+        return Err(tr("The PC action changed. Refresh the library and try again.").to_owned());
+    }
+    let role = app.role(false);
+    let transport = HostClientLaunch {
+        client: &client,
+        request: LaunchRequest {
+            app_id: app.id,
+            app_uuid: app.uuid.clone(),
+            role,
+            ..Default::default()
+        },
+        info: &info,
+        interrupt: &Interrupt::default(),
+    };
+    let target = LaunchTarget {
+        app_id: app.id,
+        app_uuid: app.uuid.clone(),
+        app_name: app.name.clone(),
+        control: app.control,
+        role,
+        monitor_resume: false,
+        small_stream_input_only: false,
+        mic_only: false,
+        speakers_only: false,
+    };
+    let confirmed = LaunchIntent {
+        confirm_replace: true,
+        ..Default::default()
+    };
+    execute_launch_or_resume(
+        &transport,
+        &info,
+        &target,
+        launch_flow_options(confirmed, false),
+        &ReplacePolicy { allow: true },
+    )
+    .map(drop)
+    .map_err(flow_error_text)
 }
 
 /// Runs `task` on a detached worker thread registered with [`stop_gate`] before returning, so an
@@ -1205,10 +1474,28 @@ fn stop_on_gate(
     });
 }
 
+impl Running {
+    pub fn can_quit_game(&self, latest: Option<&ServerInfo>) -> bool {
+        self.game_target.is_some()
+            || !(self.targeted_quit || latest.is_some_and(|info| info.capabilities.targeted_quit()))
+    }
+
+    pub fn quit_target(&self) -> Result<Option<GameTarget>, HttpError> {
+        if !self.can_quit_game(None) {
+            return Err(HttpError::Status {
+                code: 409,
+                message: tr("The running app changed").into(),
+            });
+        }
+        Ok(self.game_target.clone())
+    }
+}
+
 /// Ends a stream; with `quit`, also closes the game on the PC. Registers with [`stop_gate`]
 /// before returning so an immediate reconnect waits for NDL teardown and any host `/cancel`
 /// request before loading again. Both quit paths report the result as [`Event::Quit`].
 pub fn stop(running: Running, quit: Option<(HostClient, Sender<Event>, String)>) {
+    let target = running.quit_target();
     stop_on_gate(
         stop_gate(),
         move || {
@@ -1217,7 +1504,9 @@ pub fn stop(running: Running, quit: Option<(HostClient, Sender<Event>, String)>)
         },
         move || {
             if let Some((client, events, uuid)) = quit {
-                let result = crate::quit::quit_app(client);
+                let result = target
+                    .map_err(|e| request_text(&e))
+                    .and_then(|game| crate::quit::quit_app(client, game));
                 send_event(&events, Event::Quit { uuid, result });
             }
         },
@@ -1227,8 +1516,64 @@ pub fn stop(running: Running, quit: Option<(HostClient, Sender<Event>, String)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nightjar_policy::http::AppControl;
+
+    #[test]
+    fn the_end_of_a_stream_shows_what_the_pc_answered_without_asking_again() {
+        let (events, received) = std::sync::mpsc::channel();
+        let listener = EventListener {
+            session_id: 7,
+            http_port: 47989,
+            // Nothing listens here: a second question would have no answer to show.
+            client: HostClient::new_unauthenticated("127.0.0.1", 1, "tv").unwrap(),
+            said: Mutex::new(Some("The player removed you from the game".to_owned())),
+            events,
+            media: MediaShared::new(AudioConfiguration::STEREO, false),
+        };
+        listener.connection_terminated(0x8000_4005_u32 as i32);
+        let Ok(Event::StreamEnded { reason, .. }) = received.recv_timeout(Duration::from_secs(20))
+        else {
+            panic!("the end was not told");
+        };
+        let shown = reason.expect("a reason");
+        assert!(
+            shown.starts_with("The person playing removed you"),
+            "{shown}"
+        );
+    }
     use nightjar_policy::http::MovedTo;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn only_a_missing_game_changes_the_action_on_a_launch_404() {
+        let refused = |message: &str| {
+            ConnectError::from(LaunchFlowError::HostStatus {
+                code: 404,
+                message: message.into(),
+            })
+        };
+        assert!(
+            matches!(refused("application not found"), ConnectError::Failed(text, StartFailure::AppMissing)
+            if text.contains("application not found") && text.contains("404"))
+        );
+        assert!(
+            matches!(refused("Endpoint not found"), ConnectError::Message { text, .. }
+            if text.contains("Endpoint not found") && text.contains("404"))
+        );
+        let guarded = |message: &str| {
+            guarded_refusal(HttpError::Status {
+                code: 404,
+                message: message.into(),
+            })
+        };
+        assert!(matches!(
+            guarded("application not found"),
+            ConnectError::Failed(_, StartFailure::AppMissing)
+        ));
+        assert!(
+            matches!(guarded("Endpoint not found"), ConnectError::Message { text, retry: false } if text == pause::unavailable())
+        );
+    }
 
     #[test]
     fn a_failure_never_shows_the_engines_own_words() {
@@ -1240,7 +1585,7 @@ mod tests {
         };
         assert_eq!(
             refused(503, "Encoder busy"),
-            "The PC could not start this stream: Encoder busy (error 503)"
+            "The PC could not start this stream.\n\nThe PC reported: Encoder busy (error 503)"
         );
         assert!(refused(500, "").contains("(error 500)"));
         let unreachable = flow_error_text(LaunchFlowError::Http(HttpError::Io(
@@ -1371,6 +1716,7 @@ mod tests {
             monitor_resume: false,
             small_stream_input_only: false,
             mic_only: false,
+            speakers_only: false,
         };
         let phone = || {
             Ok(StreamMove {

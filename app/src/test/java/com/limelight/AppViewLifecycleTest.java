@@ -11,7 +11,6 @@ import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
-import com.limelight.preferences.PreferenceConfiguration;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -46,7 +45,6 @@ public class AppViewLifecycleTest {
             Library screen = controller.get();
             assertEquals(com.limelight.ui.AppTheme.tvCanvas(screen),
                     ((android.graphics.drawable.ColorDrawable) screen.getWindow().getDecorView().getBackground()).getColor());
-            assertNull(ReflectionHelpers.getField(ReflectionHelpers.getField(screen.viewChrome, "ambience"), "backdrop"));
         }
     }
 
@@ -100,7 +98,7 @@ public class AppViewLifecycleTest {
             for (int message : new int[] {R.string.applist_load_failed, R.string.applist_permission_required}) {
                 ReflectionHelpers.callInstanceMethod(screen, "loadAppsBlocking");
                 assertEquals(View.VISIBLE, screen.findViewById(R.id.library_loading).getVisibility());
-                assertTrue(screen.findViewById(R.id.library_back).isEnabled());
+                assertTrue(screen.findViewById(R.id.shell_back).isEnabled());
                 ReflectionHelpers.callInstanceMethod(screen, "showAppListStatus",
                         ReflectionHelpers.ClassParameter.from(int.class, message));
                 assertEquals(View.GONE, screen.findViewById(R.id.library_loading).getVisibility());
@@ -131,7 +129,7 @@ public class AppViewLifecycleTest {
             computer.uuid = uuid;
             computer.name = "PC";
             ReflectionHelpers.setField(screen, "computer", computer);
-            AppGridAdapter adapter = new AppGridAdapter(screen, new PreferenceConfiguration(), computer, "test", false);
+            AppGridAdapter adapter = new AppGridAdapter(screen, computer, "test", false);
             ReflectionHelpers.setField(screen, "appGridAdapter", adapter);
             ReflectionHelpers.setField(screen, "managerServiceBound", true);
 
@@ -166,7 +164,7 @@ public class AppViewLifecycleTest {
             computer.name = "PC";
             ReflectionHelpers.setField(screen, "computer", computer);
             ReflectionHelpers.setField(screen, "appGridAdapter",
-                    new AppGridAdapter(screen, new PreferenceConfiguration(), computer, "test", false));
+                    new AppGridAdapter(screen, computer, "test", false));
             ReflectionHelpers.callInstanceMethod(screen, "loadAppsBlocking");
             ReflectionHelpers.callInstanceMethod(screen, "updateUiWithAppList",
                     ReflectionHelpers.ClassParameter.from(List.class, Collections.emptyList()));
@@ -267,7 +265,7 @@ public class AppViewLifecycleTest {
         computer.state = ComputerDetails.State.OFFLINE;
         ReflectionHelpers.setField(screen, "computer", computer);
         ReflectionHelpers.setField(screen, "appGridAdapter",
-                new AppGridAdapter(screen, new PreferenceConfiguration(), computer, "test", false));
+                new AppGridAdapter(screen, computer, "test", false));
         NvApp[] list = new NvApp[apps];
         for (int i = 0; i < apps; i++) list[i] = new NvApp("Game " + i, i + 1, false);
         ReflectionHelpers.callInstanceMethod(screen, "updateUiWithAppList",
@@ -292,9 +290,9 @@ public class AppViewLifecycleTest {
             assertEquals(View.VISIBLE, screen.findViewById(R.id.library_retry_banner).getVisibility());
             assertEquals(screen.getString(R.string.library_offline),
                     ((TextView) screen.findViewById(R.id.app_list_status_banner)).getText().toString());
-            // It stands in the chrome, which the grid is placed under, not over the games.
+            // It stands in the page's head, which the grid is placed under, not over the games.
             View header = screen.findViewById(R.id.library_games_header);
-            assertSame(screen.findViewById(R.id.library_chrome), header.getParent());
+            assertSame(screen.findViewById(R.id.library_content), header.getParent());
             assertSame(header, screen.findViewById(R.id.library_status_banner).getParent());
             // Laid out, the line ends above where the grid's container starts.
             android.view.ViewGroup container = screen.findViewById(R.id.appFragmentContainer);
@@ -403,12 +401,13 @@ public class AppViewLifecycleTest {
         try {
             Library screen = controller.get();
             screen.openLibrarySearch();
-            androidx.appcompat.widget.SearchView search = screen.findViewById(R.id.library_search);
-            search.setQuery("Portal", false);
+            android.widget.EditText search = screen.findViewById(R.id.home_search_field);
+            search.setText("Portal");
+            assertEquals("Portal", screen.searchQuery);
             // The Android 13+ system back gesture uses the dispatcher, not the legacy override.
             screen.getOnBackPressedDispatcher().onBackPressed();
-            assertEquals(View.GONE, search.getVisibility());
-            assertEquals("", search.getQuery().toString());
+            assertEquals(View.GONE, screen.findViewById(R.id.home_search_bar).getVisibility());
+            assertEquals("", screen.searchQuery);
             assertFalse(screen.isFinishing());
             screen.getOnBackPressedDispatcher().onBackPressed();
             assertTrue(screen.isFinishing());
@@ -434,14 +433,14 @@ public class AppViewLifecycleTest {
         computer.name = "PC";
         computer.state = ComputerDetails.State.ONLINE;
         computer.pairState = com.limelight.nvstream.http.PairingManager.PairState.PAIRED;
-        // A closed local port: artwork requests fail at once instead of reaching a network.
+        // Game launch intents need a host address. Use a closed loopback port for any uncached artwork.
         computer.activeAddress = new ComputerDetails.AddressTuple("127.0.0.1", 1);
         computer.caps = com.limelight.nvstream.http.TestHosts.fixture(hostFixture);
         computer.runningGameId = runningGameId;
         computer.rawAppList = LIBRARY;
         ReflectionHelpers.setField(screen, "computer", computer);
         ReflectionHelpers.setField(screen, "appGridAdapter",
-                new AppGridAdapter(screen, new PreferenceConfiguration(), computer, "test", false));
+                new AppGridAdapter(screen, computer, "test", false));
         ComputerManagerListener[] listener = new ComputerManagerListener[1];
         ComputerManagerService manager = new ComputerManagerService();
         ReflectionHelpers.setField(screen, "managerBinder", manager.new ComputerManagerBinder() {
@@ -524,7 +523,7 @@ public class AppViewLifecycleTest {
     static ActivityController<Library> runningLibrary() {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), Library.class)
                 .putExtra(AppView.UUID_EXTRA, "running-host").putExtra(AppView.NAME_EXTRA, "PC");
-        return Robolectric.buildActivity(Library.class, intent).setup().visible();
+        return Robolectric.buildActivity(Library.class, intent).setup();
     }
 
     @Test
@@ -539,7 +538,7 @@ public class AppViewLifecycleTest {
             offline.name = "PC";
             offline.state = ComputerDetails.State.OFFLINE;
             ReflectionHelpers.setField(screen, "computer", offline);
-            AppGridAdapter adapter = new AppGridAdapter(screen, new PreferenceConfiguration(), offline, "test", false);
+            AppGridAdapter adapter = new AppGridAdapter(screen, offline, "test", false);
             ReflectionHelpers.setField(screen, "appGridAdapter", adapter);
 
             ComputerManagerListener[] listener = new ComputerManagerListener[1];
@@ -578,27 +577,29 @@ public class AppViewLifecycleTest {
         }
     }
 
+    /** Down from the bar goes straight to the first saved game; Up from it stops on Retry before the bar. */
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
-    public void tvOfflineBannerWiresShellBarTabNextFocusDown() {
+    public void onATvDownGoesToTheSavedGamesAndUpStopsOnRetry() throws Exception {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), Library.class)
                 .putExtra(AppView.UUID_EXTRA, "tv-banner-host").putExtra(AppView.NAME_EXTRA, "PC");
-        ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup();
+        ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup().visible();
         try {
             Library screen = controller.get();
             savedLibraryOffline(screen, 4);
-            android.view.ViewGroup items = screen.findViewById(R.id.shell_bar_items);
-            assertNotNull(items);
-            assertTrue(items.getChildCount() > 0);
-            for (int i = 0; i < items.getChildCount(); i++) {
-                assertEquals(R.id.library_retry_banner, items.getChildAt(i).getNextFocusDownId());
-            }
-            ReflectionHelpers.callInstanceMethod(screen, "showAppListStatus",
-                    ReflectionHelpers.ClassParameter.from(int.class, 0));
-            idle();
-            for (int i = 0; i < items.getChildCount(); i++) {
-                assertEquals(R.id.fragmentView, items.getChildAt(i).getNextFocusDownId());
-            }
+            screen.getFragmentManager().beginTransaction()
+                    .replace(R.id.appFragmentContainer, new com.limelight.ui.AdapterFragment()).commitNow();
+            com.limelight.ui.TvScreensPreviewTest.settle(screen);
+            com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(screen);
+            View retry = screen.findViewById(R.id.library_retry_banner), grid = screen.findViewById(R.id.fragmentView);
+            assertEquals(View.VISIBLE, retry.getVisibility());
+            assertTrue(screen.findViewById(R.id.shell_pcs).requestFocus());
+            com.limelight.ui.TvScreensPreviewTest.key(screen, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            assertTrue(grid.hasFocus());
+            com.limelight.ui.TvScreensPreviewTest.key(screen, android.view.KeyEvent.KEYCODE_DPAD_UP);
+            assertTrue(retry.isFocused());
+            com.limelight.ui.TvScreensPreviewTest.key(screen, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
+            assertTrue(grid.hasFocus());
         } finally {
             controller.pause().stop().destroy();
         }
@@ -622,7 +623,7 @@ public class AppViewLifecycleTest {
             ReflectionHelpers.setField(screen, "computer", computer);
             ReflectionHelpers.setField(screen, "lastRawApplist", LIBRARY);
             ReflectionHelpers.setField(screen, "appGridAdapter",
-                    new AppGridAdapter(screen, new PreferenceConfiguration(), computer, "test", false));
+                    new AppGridAdapter(screen, computer, "test", false));
 
             ComputerManagerListener[] listener = new ComputerManagerListener[1];
             int[] polls = {0};
@@ -683,7 +684,7 @@ public class AppViewLifecycleTest {
             computer.httpsPort = 47984;
             ReflectionHelpers.setField(screen, "computer", computer);
 
-            AppGridAdapter adapter = new AppGridAdapter(screen, new PreferenceConfiguration(), computer, "test", false);
+            AppGridAdapter adapter = new AppGridAdapter(screen, computer, "test", false);
             int[] notified = {0};
             adapter.registerDataSetObserver(new android.database.DataSetObserver() {
                 @Override public void onChanged() { notified[0]++; }

@@ -48,6 +48,8 @@ final class MediaCodecCodecSelector {
     // False once Sharper colored text started without native 4:4:4: it said why, once per PC, so the
     // stream does not say it again.
     volatile boolean native444Picked = true;
+    // Why it started without any 4:4:4, for the problem report; null with it, or when nobody asked.
+    volatile String without444;
 
     // Why the last prepareVideoFormats left out PyroWave chosen in the settings, or 0
     volatile int pyroWaveDropReason;
@@ -64,6 +66,9 @@ final class MediaCodecCodecSelector {
     // Cached per-instance PyroWave support verdict so GameStreamUiSetup / format queries avoid re-probing.
     private Boolean cachedPyroWaveSupported;
     private PreferenceConfiguration.FormatOption cachedPyroWaveFormat;
+
+    /** The line of {@link MediaCodecCapabilities#describePartialFrames} for this stream's decoders. */
+    String partialFrames = "";
 
     MediaCodecCodecSelector(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
@@ -172,6 +177,8 @@ final class MediaCodecCodecSelector {
         // Use the larger of the two slices per frame preferences
         optimalSlicesPerFrame = (byte) Math.max(avcOptimalSlicesPerFrame, hevcOptimalSlicesPerFrame);
         LimeLog.info("Requesting " + optimalSlicesPerFrame + " slices per frame");
+        partialFrames = MediaCodecCapabilities.describePartialFrames(r.avcDecoder, r.hevcDecoder, r.av1Decoder);
+        LimeLog.info(partialFrames);
 
         // A 10-bit SDR stream may run on other decoders, so the same values are worked out for
         // them and getCapabilities(format) reports those of the decoder that will run the format.
@@ -267,9 +274,7 @@ final class MediaCodecCodecSelector {
 
     // Automatic: leave out codecs this phone measurably decodes slower than another (DecoderBenchmark).
     private void skipMeasuredSlowerCodecs(PreferenceConfiguration prefs, boolean requestedHdr) {
-        long[] us = {DecoderBenchmark.result(r.context, r.avcDecoder, "video/avc"),
-                DecoderBenchmark.result(r.context, r.hevcDecoder, "video/hevc"),
-                DecoderBenchmark.result(r.context, r.av1Decoder, "video/av01")};
+        long[] us = DecoderBenchmark.times(r.context, r.avcDecoder, r.hevcDecoder, r.av1Decoder);
         boolean[] skip = DecoderBenchmark.slower(us, requestedHdr);
         // 4:4:4 and over-4K streams need HEVC whatever its speed.
         boolean needsHevc = prefs.enableYuv444 || prefs.width > 4096 || prefs.height > 4096;
@@ -556,6 +561,11 @@ final class MediaCodecCodecSelector {
         return Sdr10Policy.assumeHdr((r.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, sdr10);
     }
 
+    /** Whether a setting has the picture drawn moved, which brings the Vulkan renderer unasked. */
+    private static boolean drawsMovedPictures(PreferenceConfiguration prefs, boolean frameWarpListed) {
+        return (prefs.frameWarp || prefs.motionCover) && frameWarpListed || prefs.generatesFrames(false);
+    }
+
     static boolean vulkanPresents(PreferenceConfiguration prefs, boolean frameWarpListed) {
         return vulkanPresents(prefs, frameWarpListed, false);
     }
@@ -563,7 +573,7 @@ final class MediaCodecCodecSelector {
     static boolean vulkanPresents(PreferenceConfiguration prefs, boolean frameWarpListed, boolean colorLut) {
         return VideoRendererChoice.choose(prefs.vulkanRender, false, Build.VERSION.SDK_INT,
                 VulkanRendererBridge::isSupported, false, prefs.upscalingMode,
-                (prefs.frameWarp || prefs.motionCover) && frameWarpListed,
+                drawsMovedPictures(prefs, frameWarpListed),
                 true, colorLut).renderer == VideoRendererChoice.Renderer.VULKAN;
     }
 
@@ -633,10 +643,10 @@ final class MediaCodecCodecSelector {
             }
             pyroWave = true;
         } else if (vulkanPresents(r.prefs, frameWarpListed, hdr10Lut)) {
-            // Without "Render through Vulkan", Frame Warp or an HDR10 color LUT brings the Vulkan renderer.
+            // Without "Render through Vulkan", Frame Warp, frame generation or an HDR10 color LUT brings the Vulkan renderer.
             r.vulkanHelper.vulkanForFrameWarp = !r.prefs.vulkanRender &&
-                    (r.prefs.frameWarp || r.prefs.motionCover) && frameWarpListed;
-            drawer = r.vulkanHelper.vulkanForFrameWarp ? "the Vulkan renderer for Frame Warp" : "the Vulkan renderer";
+                    drawsMovedPictures(r.prefs, frameWarpListed);
+            drawer = r.vulkanHelper.vulkanForFrameWarp ? "the Vulkan renderer for moved pictures" : "the Vulkan renderer";
             surface = vulkanSurface(r.prefs, frameWarpListed, hdr10Lut);
             if (HdrFormatPolicy.vulkanNeedsHlgProbe(hostHdrFormats, displayTypes, surface)) {
                 HdrFormatPolicy.HlgWindow window = displayHlgWindow();
@@ -699,11 +709,13 @@ final class MediaCodecCodecSelector {
     }
 
     void setAnnouncedHdrFormat(int format) {
-        r.announcedHdrFormat = format & ~HdrFormatPolicy.DV_81_FULL_RANGE;
+        r.announcedHdrFormat = format & ~(HdrFormatPolicy.DV_81_FULL_RANGE | HdrFormatPolicy.PACKED_HDR10_PLUS);
+        r.packedHdr10Plus = (format & HdrFormatPolicy.PACKED_HDR10_PLUS) != 0;
         r.dolbyVisionFullRange = (format & HdrFormatPolicy.DV_81_FULL_RANGE) != 0;
         r.dolbyVisionFailed = false;
         if (format != 0) LimeLog.info("HDR format announced: " + HdrFormatPolicy.name(r.announcedHdrFormat) +
-                (r.dolbyVisionFullRange ? " full range" : ""));
+                (r.dolbyVisionFullRange ? " full range" : "") +
+                (r.packedHdr10Plus ? ", HDR10+ with packed 4:4:4" : ""));
     }
 
     MediaCodecInfo dolbyVisionDecoderForStream() {

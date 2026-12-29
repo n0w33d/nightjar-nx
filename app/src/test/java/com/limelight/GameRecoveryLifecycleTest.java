@@ -6,9 +6,12 @@ import android.os.SystemClock;
 
 import com.limelight.GameRecoveryTestSupport.MuteConnection;
 import com.limelight.GameRecoveryTestSupport.RecoveryBridge;
+import com.limelight.binding.input.ControllerHandler;
+import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.Test;
@@ -485,6 +488,73 @@ public class GameRecoveryLifecycleTest {
         }
     }
 
+    /** The pad goes on after the connection dropped: a press meant for the game used to close the stream for good. */
+    @Test public void aButtonPressedAsTheStreamIsLostKeepsTheRecovery() throws Exception {
+        Game game = establishedGame();
+        // No video yet, so the reconnect screen shows at once (after video the last frame is held first:
+        // aButtonPressedWhileTheLastFrameIsHeldKeepsTheRecovery).
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            com.limelight.ui.ConnectingScreen spinner = ReflectionHelpers.getField(game, "spinner");
+            assertNotNull(spinner);
+            for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                spinner.dialog().dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, android.view.KeyEvent.KEYCODE_BUTTON_B,
+                        0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertFalse(spinner.isDismissed());
+            // The first attempt comes at once, in a stream of its own: B must not have called it off.
+            assertNotNull(awaitRecoveryLaunch(game, 1));
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    /** The same presses while the last frame is held, with no reconnect screen to take them: the recovery goes on. */
+    @Test public void aButtonPressedWhileTheLastFrameIsHeldKeepsTheRecovery() throws Exception {
+        Game game = establishedGame();
+        showPicture(game, android.view.PixelCopy.SUCCESS);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertTrue(game.streamRecovery.holdsPicture());
+            assertNull(ReflectionHelpers.getField(game, "spinner"));
+            for (int key : new int[] {android.view.KeyEvent.KEYCODE_BUTTON_B, android.view.KeyEvent.KEYCODE_BACK}) {
+                for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                    game.dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, key,
+                            0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                }
+            }
+            assertFalse(game.isFinishing());
+            // The first attempt comes at once, in a stream of its own: the presses must not have called it off.
+            assertNotNull(awaitRecoveryLaunch(game, 1));
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    /** The PC refuses the reconnect for good: why it did stays up under the presses meant for the game. */
+    @Test @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aRefusedReconnectOutlastsThePressesMeantForTheGame() {
+        for (boolean reconnect : new boolean[] {true, false}) {
+            Game game = recoveryGame();
+            try {
+                game.setIntent(new Intent(game, Game.class).putExtra("Reconnect", reconnect));
+                game.streamRecovery.showStartupFailure("Refused", false, false);
+                android.app.Dialog page = game.streamMenu;
+                for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                    page.dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, android.view.KeyEvent.KEYCODE_BUTTON_B,
+                            0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper();
+                assertEquals("a first start's page closes at once", reconnect, page.isShowing());
+                assertEquals(!reconnect, game.isFinishing());
+            } finally {
+                cleanupRecovery(game);
+            }
+        }
+    }
+
     @Test public void aReconnectOverAnOpenConnectingWindowRemovesTheOldOne() throws Exception {
         Game game = establishedGame();
         try {
@@ -523,6 +593,41 @@ public class GameRecoveryLifecycleTest {
             org.robolectric.shadows.ShadowLooper.idleMainLooper();
             assertSame("only the small copy is held while it streams", small, game.streamConnection.connectingCover());
         } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    /** A Resume tile stands for the game the PC runs, which only the PC's own answer names. */
+    @Config(shadows = PcViewLifecycleTest.NoNativeMoonBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    @Test public void aStartedResumePlaysWithTheRemapsOfTheGameThePcRuns() throws Exception {
+        class Told extends RuntimeException { }
+        java.util.List<ControllerMapLayers.Scope> scopes = new java.util.ArrayList<>();
+        ComputerDetails pc = new ComputerDetails();
+        pc.runningGameId = 7;
+        pc.runningGameUuid = "game-uuid";
+        Game game = establishedGame();
+        try {
+            game.setIntent(new Intent(game, Game.class).putExtra(Game.EXTRA_PC_UUID, "pc-1"));
+            ReflectionHelpers.setField(game, "app", new NvApp("Resume", 99, false) {
+                @Override public Control getControl() { return Control.RESUME; }
+            });
+            ReflectionHelpers.setField(game, "conn", new MuteConnection() {
+                @Override public ComputerDetails getHostDetails() { return pc; }
+            });
+            game.controllerHandler = new ControllerHandler(game, game.conn, null, game.prefConfig) {
+                @Override public synchronized void setMapScope(ControllerMapLayers.Scope scope) {
+                    scopes.add(scope);
+                    // The rest of the start needs the parts of a stream screen that this game has none of.
+                    throw new Told();
+                }
+            };
+            ReflectionHelpers.setField(game, "connecting", true);
+            assertThrows(Told.class, () -> game.streamConnection.connectionStarted());
+            assertEquals(1, scopes.size());
+            assertTrue(ControllerMapLayers.Scope.game("pc-1", "game-uuid", null, 7).sameAs(scopes.get(0)));
+        } finally {
+            if (game.controllerHandler != null) game.controllerHandler.destroy();
+            game.controllerHandler = null;
             cleanupRecovery(game);
         }
     }

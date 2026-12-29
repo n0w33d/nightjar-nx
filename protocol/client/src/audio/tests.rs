@@ -81,6 +81,103 @@ fn drops_backlog_then_plays_in_order() {
 }
 
 #[test]
+fn live_reads_end_the_drop_after_catching_up_even_with_regular_kernel_timestamps() {
+    let packets = stream(200, 60);
+    for burst in [0, 60, 100] {
+        let mut rx = AudioReceiver::new(config());
+        let mut first = None;
+        // The socket filled during setup. Read the backlog in groups, then two live
+        // packets every 10 ms. Every packet carries a paced kernel timestamp.
+        let mut read_us = 500_000;
+        for (block, group) in packets.as_chunks::<6>().0.iter().enumerate() {
+            for batch in [&group[..2], &group[2..]] {
+                let before = rx.startup_packets();
+                for p in batch {
+                    let arrival = u64::from(u16::from_be_bytes([p[2], p[3]])) * 5_000;
+                    rx.receive(p, arrival, &mut |out| {
+                        let AudioOutput::Packet(data) = out else {
+                            panic!("unexpected loss");
+                        };
+                        first.get_or_insert(data[0]);
+                    });
+                }
+                rx.finish_startup_read(before, read_us, false);
+                if block * 4 >= burst {
+                    read_us += 10_000;
+                }
+            }
+            if (block + 1) * 4 <= burst {
+                assert_eq!(rx.packets_to_drop as usize, 100 - (block + 1) * 4);
+                assert_eq!(first, None);
+                read_us += 5_000;
+            }
+        }
+        let first = first.unwrap() as usize;
+        if burst == 100 {
+            assert_eq!(first, 100);
+        } else {
+            assert!(
+                (burst + 16..=burst + 32).contains(&first),
+                "{burst}: {first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_live_block_can_end_startup_only_when_the_socket_drains() {
+    let packets = stream(28, 60);
+    let mut rx = AudioReceiver::new(config());
+    // Each group contains four data packets and two parity packets. The first
+    // probe still finds a backlog, so keep dropping until a later empty read.
+    let mut probing = false;
+    for (group, read_us, probe) in [
+        (0, 0, false),
+        (1, 20_000, true),
+        (2, 20_000, true),
+        (3, 20_000, false),
+        (4, 40_000, true),
+    ] {
+        let before = rx.startup_packets();
+        // The socket delivers the parity in a separate read.
+        for batch in packets[group * 6..][..6].chunks(4) {
+            let pending = rx.startup_packets();
+            assert!(run(&mut rx, batch).is_empty());
+            probing = rx.finish_startup_read(pending, read_us, probing);
+            assert_eq!(probing, probe);
+        }
+        assert_eq!(rx.startup_packets(), before - 4);
+    }
+    rx.receive_timeout();
+    let played = run(&mut rx, &packets[30..]);
+    assert_eq!(played.len(), 4);
+    assert_eq!(played[0].as_deref(), Some(&packets[36][12..]));
+    assert_eq!(rx.stats().packet_count_fec_failed, 0);
+}
+
+#[test]
+fn startup_measures_the_negotiated_duration_and_restarts_after_a_stall() {
+    for packet_us in [1_134, 5_000, 6_803, 20_000, 32_000] {
+        let mut rx = AudioReceiver::new(config());
+        rx.set_packet_duration_us(packet_us);
+        let mut now = 0;
+        for n in 0.. {
+            if n == 3 {
+                now += 80_000;
+            }
+            let before = rx.startup_packets();
+            rx.packets_to_drop -= 1;
+            rx.finish_startup_read(before, now, false);
+            if rx.packets_to_drop == 0 {
+                assert_eq!(n, 3 + 100_000_u32.div_ceil(packet_us).max(4));
+                break;
+            }
+            now += u64::from(packet_us);
+        }
+    }
+}
+
+#[test]
 fn dolby_chunks_recovered_by_fec_come_out_as_whole_frames() {
     use rubylight_protocol::audio_ext::{
         CHUNK_BYTES, CHUNK_PAYLOAD_BYTES, ChunkHeader, chunks_for,
@@ -117,6 +214,7 @@ fn dolby_chunks_recovered_by_fec_come_out_as_whole_frames() {
         ..config()
     });
     rx.assemble_frames();
+    assert_eq!(rx.startup_packets(), 0);
     rx.packets_to_drop = 0;
     let played = run(&mut rx, &packets);
     assert_eq!(rx.stats().packet_count_fec_recovered, 2);
@@ -207,6 +305,80 @@ fn unchunked_packets_that_are_not_frames_are_lost_and_counted() {
     assert_eq!(played[1], None);
     assert_eq!(played[2].as_deref(), Some(&payloads[6][..]));
     assert_eq!(rx.stats().packet_count_invalid, 1);
+}
+
+#[test]
+fn zero_byte_audio_and_fec_packets_are_rejected() {
+    let mut rx = AudioReceiver::new(config());
+    rx.packets_to_drop = 0;
+    // RTP audio header alone and RTP FEC header with no shard bytes.
+    let data = vec![0x80, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fec = vec![0x80, 127];
+    fec.extend_from_slice(&0u16.to_be_bytes());
+    fec.extend_from_slice(&[0; 8]);
+    fec.extend_from_slice(&[0, 97]);
+    fec.extend_from_slice(&0u16.to_be_bytes());
+    fec.extend_from_slice(&[0; 8]);
+    assert_eq!(data.len(), 12);
+    assert_eq!(fec.len(), 24);
+    assert!(run(&mut rx, &[data, fec]).is_empty());
+    let stats = rx.stats();
+    assert_eq!(stats.packet_count_invalid, 1);
+    assert_eq!(stats.packet_count_fec_invalid, 1);
+    assert_eq!((stats.packet_count_audio, stats.packet_count_fec), (0, 0));
+
+    // As the stream starts they are counted too, and neither end nor shorten the wait for current sound.
+    let mut rx = AudioReceiver::new(config());
+    let before = rx.packets_to_drop;
+    assert!(run(&mut rx, &[vec![0x80, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]).is_empty());
+    rx.receive_timeout();
+    assert_eq!(
+        (rx.stats().packet_count_invalid, rx.packets_to_drop),
+        (1, before)
+    );
+}
+
+#[test]
+fn empty_plaintext_after_decryption_is_not_delivered() {
+    // CBC PKCS7 of an empty payload is one block of padding; it decrypts to zero bytes.
+    let key = *b"zero-audio-key16";
+    let iv = [0, 0, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let payloads: Vec<Vec<u8>> = (0..8usize)
+        .map(|seq| {
+            let mut packet_iv = [0u8; 16];
+            packet_iv[..4].copy_from_slice(&(0x1000 + seq as u32).to_be_bytes());
+            crate::crypto::cbc_encrypt(&key, &packet_iv, &[], crate::crypto::CbcPadding::Pkcs7)
+                .unwrap()
+        })
+        .collect();
+    let mut rx = AudioReceiver::new(AudioConfig {
+        packet_duration_ms: 5,
+        encryption: Some(AudioEncryption { key, iv }),
+    });
+    rx.packets_to_drop = 0;
+    assert!(run(&mut rx, &stream_of(payloads)).is_empty());
+    assert_eq!(rx.stats().packet_count_invalid, 4);
+    assert_eq!(rx.stats().decrypt_failures, 0);
+
+    // AEAD authenticated empty plaintext is rejected before queueing.
+    use rubylight_wire::aead_media::{AudioAeadSealer, MediaSuite};
+    let key = [0x55; 16];
+    let mut sealer = AudioAeadSealer::new(MediaSuite::Aes128Gcm, &key, 7);
+    let packets: Vec<Vec<u8>> = (0..8u16)
+        .map(|seq| {
+            let mut packet = Vec::new();
+            sealer
+                .seal_rtp(97, u32::from(seq) * 5, &[], &mut packet)
+                .unwrap();
+            packet
+        })
+        .collect();
+    let mut rx = AudioReceiver::new(config());
+    rx.enable_aead(MediaSuite::Aes128Gcm, key, 7);
+    rx.packets_to_drop = 0;
+    assert!(run(&mut rx, &packets).is_empty());
+    assert_eq!(rx.stats().packet_count_invalid, 8);
+    assert_eq!(rx.stats().decrypt_failures, 0);
 }
 
 #[test]
@@ -628,6 +800,7 @@ fn aead_authenticates_before_queue_sync_and_fec_and_rejects_spoofed_fec() {
     // Pre-sync flood: 20 forged audio packets + 20 malformed FEC packets must not poison
     // `packets_to_drop`, `received_data`, `oldest_rtp_base_seq`, or `incompatible_server`.
     for i in 0..20u16 {
+        let before = rx.startup_packets();
         let mut forged_audio = data_packets[0].clone();
         forged_audio[2..4].copy_from_slice(&(5000 + i).to_be_bytes());
         forged_audio[20] ^= 0xFF;
@@ -636,7 +809,9 @@ fn aead_authenticates_before_queue_sync_and_fec_and_rejects_spoofed_fec() {
         let mut spoofed_fec = all_packets[4].clone();
         spoofed_fec[14..16].copy_from_slice(&(5001 + i * 4).to_be_bytes()); // unaligned base_seq
         let _ = run(&mut rx, &[spoofed_fec]);
+        assert!(!rx.finish_startup_read(before, u64::from(i) * 10_000, false));
     }
+    assert_eq!(rx.paced_since, None);
     assert_eq!(rx.packets_to_drop, initial_drop);
     assert!(!rx.received_data);
     assert_eq!(rx.stats().decrypt_failures, 20);

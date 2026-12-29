@@ -2,6 +2,7 @@
 
 use super::*;
 use std::io::{Read, Write};
+use std::time::Instant;
 
 // Nightjar #88: a launch waited for the PC's answer without any limit.
 #[test]
@@ -100,7 +101,7 @@ fn only_a_second_screens_client_marks_its_requests() {
 }
 
 #[test]
-fn the_hosts_placeholder_box_art_is_no_cover() {
+fn the_pictures_a_host_brings_itself_are_no_covers() {
     let placeholder = include_bytes!("../../tests/fixtures/box-placeholder.png");
     assert!(is_placeholder_box_art(placeholder));
     let mut other = placeholder.to_vec();
@@ -110,13 +111,22 @@ fn the_hosts_placeholder_box_art_is_no_cover() {
         "a cover of the same size is a cover"
     );
     assert!(!is_placeholder_box_art(&[]));
-    // In the monorepo the fixture is the host's own placeholder.
-    let host = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../rust/assets/package/box.png"
-    );
-    if let Ok(host) = std::fs::read(host) {
-        assert_eq!(host, placeholder.to_vec());
+    // The desktop and Steam's mark are the PC's as well.
+    let desktop = include_bytes!("../../tests/fixtures/desktop-placeholder.png");
+    assert!(is_placeholder_box_art(desktop));
+    // In the monorepo the fixtures are the host's own pictures, and none it ships is missing here.
+    let host = |name: &str| {
+        std::fs::read(format!(
+            "{}/../../../rust/assets/package/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+    };
+    if let Ok(grey) = host("box.png") {
+        assert_eq!(grey, placeholder.to_vec());
+        assert_eq!(host("desktop.png").unwrap(), desktop.to_vec());
+        for name in ["desktop-alt.png", "steam.png"] {
+            assert!(is_placeholder_box_art(&host(name).unwrap()), "{name}");
+        }
     }
 }
 
@@ -125,6 +135,21 @@ fn the_hosts_placeholder_box_art_is_no_cover() {
 fn https_host(
     requests: usize,
     answer: impl Fn(&str) -> (&'static str, String) + Send + 'static,
+) -> (HostClient, std::thread::JoinHandle<()>) {
+    https_host_that_sends(requests, move |head, tls| {
+        let (status, body) = answer(head);
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tls.write_all(reply.as_bytes())
+    })
+}
+
+/// The same with an answer that `send` writes itself, for the request head it gets.
+fn https_host_that_sends(
+    requests: usize,
+    send: impl Fn(&str, &mut dyn std::io::Write) -> std::io::Result<()> + Send + 'static,
 ) -> (HostClient, std::thread::JoinHandle<()>) {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let identity = Arc::new(identity::tests::fixture());
@@ -154,13 +179,8 @@ fn https_host(
                 tls.read_exact(&mut byte).unwrap();
                 head.push(byte[0]);
             }
-            let (status, body) = answer(&String::from_utf8_lossy(&head));
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
             // A client that gave up has closed: its own result says so.
-            let _ = tls.write_all(reply.as_bytes());
+            let _ = send(&String::from_utf8_lossy(&head), &mut tls);
             tls.conn.send_close_notify();
             let _ = tls.flush();
         }
@@ -170,6 +190,66 @@ fn https_host(
         .with_https_port(port);
     client.pin_server_certificate_der(Some(certificate));
     (client, server)
+}
+
+/// The PC's bandwidth test of `bytes`: all of it, or `parts` of so many bytes with a pause (ms) after
+/// each.
+fn bandwidth_host(
+    bytes: usize,
+    parts: Vec<(usize, u64)>,
+) -> (HostClient, std::thread::JoinHandle<()>) {
+    https_host_that_sends(1, move |head, tls| {
+        assert!(head.starts_with("GET /pyrowave-bandwidth-probe"), "{head}");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Length: {bytes}\r\nConnection: close\r\n\r\n"
+        )?;
+        tls.flush()?;
+        for &(part, pause) in &parts {
+            tls.write_all(&vec![7; part])?;
+            tls.flush()?;
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_path_test_tells_a_speed_or_whether_the_pc_had_begun() {
+    const LONG: Duration = Duration::from_secs(20);
+    const MIB: usize = 1 << 20;
+    // All of it.
+    let (client, server) = bandwidth_host(12 * MIB, vec![(12 * MIB, 0)]);
+    assert!(client.time_path(12 * MIB, LONG).unwrap() > 1.0);
+    server.join().unwrap();
+    // Slower than that: 32 KiB every 20 ms are 13 Mbit/s at the most, and the rest is left.
+    let (client, server) = bandwidth_host(12 * MIB, vec![(32 << 10, 20); 384]);
+    let begun = Instant::now();
+    let found = client.time_path(12 * MIB, LONG).unwrap();
+    assert!((0.1..20.0).contains(&found), "{found}");
+    assert!(begun.elapsed() < Duration::from_secs(6));
+    server.join().unwrap();
+    // The PC streams already, or was asked too often.
+    let (client, server) = https_host(1, |_| ("409 Conflict", String::new()));
+    let refused = client.time_path(MIB, LONG).unwrap_err();
+    assert!(!refused.began && matches!(refused.err, Error::Status { code: 409, .. }));
+    server.join().unwrap();
+    // It begins and nothing more comes: at all, after a first part, and after enough of it.
+    let hangs = |first: usize| {
+        let (client, server) = bandwidth_host(32 * MIB, vec![(first, 5_000)]);
+        let begun = Instant::now();
+        let hung = client.time_path(32 * MIB, Duration::from_secs(2));
+        assert!(begun.elapsed() < Duration::from_secs(4), "{first}");
+        server.join().unwrap();
+        hung
+    };
+    std::thread::scope(|scope| {
+        for first in [0, MIB] {
+            scope.spawn(move || assert!(hangs(first).unwrap_err().began));
+        }
+        scope.spawn(move || assert!(hangs(14 * MIB).unwrap() > 1.0));
+    });
 }
 
 #[test]
@@ -191,6 +271,58 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[test]
+fn targeted_quit_accepts_only_the_confirmed_ack_and_never_cancels_the_restored_game() {
+    use rubylight_native_api::session::GameTarget;
+    const GAME: &str = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+    let target = GameTarget::parse(GAME).unwrap();
+    for echo in [GAME, "42.30e6ba23-1050-46c1-8c28-994183afe3e0.3", ""] {
+        SENT.take();
+        let (client, server) = https_host(1, move |head| {
+            assert!(head.starts_with("GET /cancel-game?"));
+            assert!(head.contains(&format!("target={GAME}")));
+            let body = format!(
+                r#"<root status_code="200"><cancel>1</cancel><GameQuitTarget>{echo}</GameQuitTarget><currentgame>18</currentgame></root>"#
+            );
+            ("200 OK", body)
+        });
+        let result = client.cancel_game(Some(&target));
+        server.join().unwrap();
+        assert_eq!(result.is_ok_and(|ack| ack), echo == GAME);
+        let sent = SENT.take();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "cancel-game");
+        assert_eq!(sent[0].1.read, None);
+    }
+    let (client, server) = https_host(1, |_| ("404 Not Found", String::new()));
+    assert!(client.cancel_game(Some(&target)).is_err());
+    server.join().unwrap();
+    assert_eq!(SENT.take().len(), 1);
+    let mut invalid = target;
+    invalid.generation.push_str("&target=wrong");
+    assert!(matches!(
+        client.cancel_game(Some(&invalid)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(SENT.take().is_empty());
+}
+
+#[test]
+fn quitting_a_separate_game_after_teardown_cannot_cancel_the_foreground() {
+    use rubylight_native_api::session::GameTarget;
+    let game = GameTarget::for_stream(42, "30e6ba23-1050-46c1-8c28-994183afe3e0");
+    SENT.take();
+    let (client, server) = https_host(1, |head| {
+        assert!(head.starts_with("GET /cancel-game?"));
+        assert!(head.contains("target=42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream"));
+        let body = r#"<root status_code="200"><cancel>1</cancel><GameQuitTarget>42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream</GameQuitTarget><currentgame>18</currentgame></root>"#;
+        ("200 OK", body.into())
+    });
+    assert!(client.cancel_game(Some(&game)).unwrap());
+    server.join().unwrap();
+    assert_eq!(SENT.take().len(), 1);
+}
+
 // The PC answers once the game has closed, which may take longer than any read timeout.
 #[test]
 fn the_cancel_request_has_no_read_timeout() {
@@ -207,6 +339,311 @@ fn the_cancel_request_has_no_read_timeout() {
     let sent = SENT.take();
     let (_, cancel) = sent.iter().find(|(path, _)| path == "cancel").unwrap();
     assert_eq!((cancel.connect, cancel.read), (LONG_CONNECT_TIMEOUT, None));
+}
+
+/// One request as [`keeping_host`] saw it: its connection, path and `Connection` field.
+type Seen = (usize, String, String);
+
+/// What [`keeping_host`] does with a request.
+#[derive(Clone, Copy)]
+enum Reply {
+    Answers,
+    /// Answers this late, and does nothing else meanwhile.
+    Late(Duration),
+    /// Closes the connection without a word.
+    Drops,
+    /// Leaves the connection open without a word, and goes on with the next one.
+    Never,
+}
+use Reply::{Answers, Drops, Late, Never};
+
+/// A paired PC on loopback that keeps connections and says so with `keep_alive`. `answers` says
+/// what it does with each request in turn.
+fn keeping_host(
+    keep_alive: &'static str,
+    answers: &'static [Reply],
+) -> (HostClient, std::thread::JoinHandle<Vec<Seen>>) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let identity = Arc::new(identity::tests::fixture());
+    let certificate = identity.certificate_der().to_vec();
+    let key = PrivatePkcs8KeyDer::from(identity.private_key_pkcs8().to_vec());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certificate.clone())],
+            PrivateKeyDer::Pkcs8(key),
+        )
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut seen: Vec<Seen> = Vec::new();
+        let mut connection = 0;
+        while seen.len() < answers.len() {
+            let (socket, _) = listener.accept().unwrap();
+            let session = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = rustls::StreamOwned::new(session, socket);
+            connection += 1;
+            while seen.len() < answers.len() {
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && matches!(tls.read(&mut byte), Ok(1)) {
+                    head.push(byte[0]);
+                }
+                if head.is_empty() {
+                    break;
+                }
+                let head = String::from_utf8(head).unwrap();
+                let path = head.split(['/', '?']).nth(1).unwrap().to_owned();
+                let field = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Connection: "))
+                    .unwrap()
+                    .to_owned();
+                let closes = field == "close";
+                let reply = answers[seen.len()];
+                seen.push((connection, path, field));
+                match reply {
+                    Answers => {}
+                    Late(by) => std::thread::sleep(by),
+                    Drops => break,
+                    Never => {
+                        // Open for as long as the test process runs.
+                        std::mem::forget(tls);
+                        break;
+                    }
+                }
+                let body = if head.starts_with("GET /launch?") || head.starts_with("GET /resume?") {
+                    r#"<root status_code="200"><gamesession>1</gamesession><resume>1</resume></root>"#
+                } else {
+                    serverinfo::tests::RUBYLIGHT
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{keep_alive}\r\n{body}",
+                    body.len()
+                );
+                tls.write_all(reply.as_bytes()).unwrap();
+                tls.flush().unwrap();
+                if closes {
+                    break;
+                }
+            }
+        }
+        seen
+    });
+    let client = HostClient::new("127.0.0.1", 47989, identity)
+        .unwrap()
+        .with_https_port(port);
+    client.pin_server_certificate_der(Some(certificate));
+    (client, server)
+}
+
+fn classic(client: &HostClient, path: &str) -> Result<String, Error> {
+    let timeout = Duration::from_secs(5);
+    client.request_text(Scheme::Https, path, None, timeout, Some(timeout))
+}
+
+fn seen(connection: usize, path: &str, field: &str) -> Seen {
+    (connection, path.into(), field.into())
+}
+
+#[test]
+fn launch_and_resume_use_the_address_that_answered_https() {
+    // dual-stack.test resolves to ::1 first, but the TLS listener is IPv4 only.
+    let (mut client, server) = keeping_host("Keep-Alive: timeout=10\r\n", &[Answers; 4]);
+    client.host = transport::Host::parse("dual-stack.test").unwrap();
+    for verb in ["launch", "resume"] {
+        if verb == "resume" {
+            classic(&client, "serverinfo").unwrap();
+            classic(&client, "serverinfo").unwrap();
+        }
+        let launched = client
+            .launch_with_capabilities(
+                verb,
+                &LaunchRequest::default(),
+                &HostCapabilities::UNKNOWN,
+                false,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(launched.stream_address.as_deref(), Some("127.0.0.1"));
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests[2].0, requests[3].0, "resume reused the connection");
+}
+
+#[test]
+fn a_launchs_requests_share_a_connection_once_the_pc_says_it_keeps_them() {
+    let (client, server) = keeping_host("Keep-Alive: timeout=10\r\n", &[Answers; 5]);
+    for path in [
+        "serverinfo",
+        "serverinfo",
+        "applist",
+        "launch",
+        "serverinfo",
+    ] {
+        classic(&client, path).unwrap();
+    }
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            // Not known yet, so this one asks for a close as ever.
+            seen(1, "serverinfo", "close"),
+            seen(2, "serverinfo", "keep-alive"),
+            seen(2, "applist", "keep-alive"),
+            // The launch is the connection's last request.
+            seen(2, "launch", "close"),
+            seen(3, "serverinfo", "keep-alive"),
+        ]
+    );
+}
+
+#[test]
+fn a_pc_that_says_nothing_about_connections_closes_each() {
+    let (client, server) = keeping_host("", &[Answers; 3]);
+    for path in ["serverinfo", "serverinfo", "launch"] {
+        classic(&client, path).unwrap();
+    }
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            seen(1, "serverinfo", "close"),
+            seen(2, "serverinfo", "close"),
+            seen(3, "launch", "close"),
+        ]
+    );
+}
+
+#[test]
+fn a_dropped_kept_connection_repeats_a_read_but_never_a_launch() {
+    // The third request, a read, is dropped and goes again; the launch is dropped for good.
+    let (client, server) = keeping_host(
+        "Keep-Alive: timeout=10\r\n",
+        &[Answers, Answers, Drops, Answers, Drops],
+    );
+    for path in ["serverinfo", "serverinfo", "applist"] {
+        classic(&client, path).unwrap();
+    }
+    assert!(classic(&client, "launch").is_err());
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            seen(1, "serverinfo", "close"),
+            seen(2, "serverinfo", "keep-alive"),
+            seen(2, "applist", "keep-alive"),
+            seen(3, "applist", "keep-alive"),
+            seen(3, "launch", "close"),
+        ]
+    );
+}
+
+/// A classic request with this read limit; a kept connection has a third of it for an answer
+/// before the request also goes over a new one.
+fn within(client: &HostClient, path: &str, read: Duration) -> Result<String, Error> {
+    let connect = Duration::from_secs(5);
+    client.request_text(Scheme::Https, path, None, connect, Some(read))
+}
+
+const KEEPS: &str = "Keep-Alive: timeout=10\r\n";
+
+#[test]
+fn a_kept_connection_gone_silent_holds_a_read_up_for_a_moment_only() {
+    let (client, server) = keeping_host(KEEPS, &[Answers, Answers, Never, Answers, Answers]);
+    classic(&client, "serverinfo").unwrap();
+    classic(&client, "serverinfo").unwrap();
+    let asked = std::time::Instant::now();
+    within(&client, "applist", Duration::from_secs(6)).unwrap();
+    let took = asked.elapsed();
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // The connection that answered is the one kept.
+    classic(&client, "serverinfo").unwrap();
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            seen(1, "serverinfo", "close"),
+            seen(2, "serverinfo", "keep-alive"),
+            seen(2, "applist", "keep-alive"),
+            seen(3, "applist", "keep-alive"),
+            seen(3, "serverinfo", "keep-alive"),
+        ]
+    );
+}
+
+#[test]
+fn a_late_answer_on_the_kept_connection_still_counts() {
+    // The PC answers nobody else meanwhile, so the new connection gets nowhere.
+    const LATE: Reply = Late(Duration::from_millis(800));
+    let (client, server) = keeping_host(KEEPS, &[Answers, Answers, LATE, Answers, Answers]);
+    classic(&client, "serverinfo").unwrap();
+    classic(&client, "serverinfo").unwrap();
+    let asked = std::time::Instant::now();
+    within(&client, "applist", Duration::from_millis(1500)).unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(1400));
+    classic(&client, "serverinfo").unwrap();
+    client.close_kept();
+    classic(&client, "serverinfo").unwrap();
+    let connections: Vec<_> = server.join().unwrap().iter().map(|s| s.0).collect();
+    // The third one is the applist's second, given up without a request.
+    assert_eq!(connections, [1, 2, 2, 2, 4]);
+}
+
+#[test]
+fn a_read_neither_connection_answered_gets_its_last_try_as_before() {
+    let (client, server) = keeping_host(KEEPS, &[Answers, Answers, Never, Never, Answers]);
+    classic(&client, "serverinfo").unwrap();
+    classic(&client, "serverinfo").unwrap();
+    within(&client, "applist", Duration::from_millis(900)).unwrap();
+    let connections: Vec<_> = server.join().unwrap().iter().map(|s| s.0).collect();
+    assert_eq!(connections, [1, 2, 2, 3, 4]);
+}
+
+#[test]
+fn a_launch_on_a_silent_kept_connection_goes_once() {
+    let (client, server) = keeping_host(KEEPS, &[Answers, Answers, Never, Answers]);
+    classic(&client, "serverinfo").unwrap();
+    classic(&client, "serverinfo").unwrap();
+    assert!(within(&client, "launch", Duration::from_millis(900)).is_err());
+    classic(&client, "serverinfo").unwrap();
+    let paths: Vec<_> = server.join().unwrap().into_iter().map(|s| s.1).collect();
+    assert_eq!(paths, ["serverinfo", "serverinfo", "launch", "serverinfo"]);
+}
+
+#[test]
+fn a_cancel_ends_both_connections_of_a_read() {
+    let (client, server) = keeping_host(KEEPS, &[Answers, Answers, Never, Never]);
+    classic(&client, "serverinfo").unwrap();
+    classic(&client, "serverinfo").unwrap();
+    let asked = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| within(&client, "applist", Duration::from_secs(9)));
+        // The PC has both requests and answers neither.
+        assert_eq!(server.join().unwrap().len(), 4);
+        client.cancel_pending_requests();
+        assert!(matches!(read.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert!(asked.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_cancelled_or_put_away_client_uses_no_kept_connection() {
+    let (client, server) = keeping_host("Keep-Alive: timeout=10\r\n", &[Answers; 3]);
+    classic(&client, "serverinfo").unwrap();
+    classic(&client, "serverinfo").unwrap();
+    client.close_kept();
+    classic(&client, "serverinfo").unwrap();
+    client.cancel_pending_requests();
+    assert!(matches!(
+        classic(&client, "serverinfo"),
+        Err(Error::Cancelled)
+    ));
+    let connections: Vec<_> = server.join().unwrap().iter().map(|s| s.0).collect();
+    assert_eq!(connections, [1, 2, 3]);
 }
 
 /// A PC with `identity`'s certificate that refuses to pair, saying `plain` over HTTP and `secure`

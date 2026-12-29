@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nightjar_policy::away::{Advice, PathFailure, Readiness};
+use nightjar_policy::console::pictures::{self, Chosen, PcApp};
 use nightjar_policy::game_info::cache::Facts;
 use nightjar_policy::game_info::job::Game as FactsGame;
 use nightjar_policy::game_info::names;
@@ -14,8 +15,7 @@ use nightjar_policy::hosts::{PairFailureKind, invite_pc_reason, pc_pairing_reaso
 use nightjar_policy::http::native_api::library::Library;
 use nightjar_policy::http::native_api::session::Session;
 use nightjar_policy::http::{
-    App, AppControl, Availability, Feature, HostUpdate, NativeCapabilities, PairingRequest,
-    PcPower, Reason, ServerInfo,
+    App, AppControl, Feature, HostUpdate, NativeCapabilities, PairingRequest, PcPower, ServerInfo,
 };
 use nightjar_policy::hub_sync::{ProfileConflict, SyncStatus};
 use nightjar_policy::internet_path::InternetPath;
@@ -73,6 +73,62 @@ pub enum Art {
     /// It was loaded and its texture given up for room. Its file is on disk, so it loads again
     /// when it is next on screen, whether its PC is up or not.
     Dropped,
+}
+
+impl Art {
+    /// A failed download holds its place until its retry time. Only the desktop worker
+    /// retries an already visible fallback banner when the PC is online again.
+    fn held(
+        app: i32,
+        images: &HashMap<i32, Self>,
+        retry: &HashMap<i32, Instant>,
+        retry_ready: bool,
+    ) -> bool {
+        match images.get(&app) {
+            Some(Self::Loading) => true,
+            Some(Self::Ready(_)) if !retry_ready => true,
+            Some(Self::Ready(_) | Self::Missing) => {
+                retry.get(&app).is_none_or(|&at| Instant::now() < at)
+            }
+            Some(Self::Dropped) | None => false,
+        }
+    }
+
+    /// Mark a cover or banner as loading once, returning the version to read from disk.
+    /// Only covers track their rendered size. An empty request keeps the last known
+    /// version, for example when a renderer drops its textures before the app list arrives.
+    pub fn begin(
+        app: i32,
+        version: &str,
+        images: &mut Arc<HashMap<i32, Self>>,
+        versions: &mut Arc<HashMap<i32, String>>,
+        retry: &mut Arc<HashMap<i32, Instant>>,
+        sizes: Option<&mut Arc<HashMap<i32, f32>>>,
+        retry_ready: bool,
+    ) -> Option<String> {
+        let known = versions.get(&app);
+        let replaced = !version.is_empty() && known.is_some_and(|old| old != version);
+        if !replaced && Self::held(app, images, retry, retry_ready) {
+            return None;
+        }
+        if replaced
+            && let Some(sizes) = sizes
+            && sizes.contains_key(&app)
+        {
+            Arc::make_mut(sizes).remove(&app);
+        }
+        if retry.contains_key(&app) {
+            Arc::make_mut(retry).remove(&app);
+        }
+        Arc::make_mut(images).insert(app, Self::Loading);
+        if let Some(known) = known
+            && !replaced
+        {
+            return Some(known.clone());
+        }
+        Arc::make_mut(versions).insert(app, version.to_owned());
+        Some(version.to_owned())
+    }
 }
 
 /// The time a sleep or PC power token was handed out by the host.
@@ -186,7 +242,7 @@ impl Native {
 
     /// This device's permissions for a stream as last read: the stream menu's ways out and the
     /// Session and graphics page start from them. Unknown counts as no.
-    pub fn session_hints(&self) -> crate::session_page::Hints {
+    pub fn session_hints(&self, info: Option<&ServerInfo>) -> crate::session_page::Hints {
         let permissions = self
             .capabilities
             .as_ref()
@@ -194,6 +250,7 @@ impl Native {
         crate::session_page::Hints {
             launch: permissions.is_some_and(|p| p.launch),
             host_control: self.host_control(),
+            targeted_end: info.is_some_and(|i| i.capabilities.has(Feature::TargetedEnd)),
         }
     }
 }
@@ -204,6 +261,34 @@ pub fn merge_native(info: &mut ServerInfo, native: Option<&NativeCapabilities>) 
     if let Some(native) = native {
         info.capabilities = info.capabilities.with_native(native);
     }
+}
+
+/// What somebody chose to show for `app` of the PC `unique_id`, by its artwork version: the app is
+/// looked for by every name the PC's lists have for it.
+pub fn chosen_art<'a>(
+    chosen: &'a [Chosen],
+    unique_id: &str,
+    apps: &Apps,
+    library: Option<&Library>,
+    app: i32,
+) -> Option<&'a str> {
+    if unique_id.is_empty() || chosen.iter().all(|entry| entry.app.host != unique_id) {
+        return None;
+    }
+    let game = library.and_then(|l| l.games.iter().find(|g| g.app_id == app as u32));
+    let listed = match apps {
+        Apps::Loaded(apps) => apps.iter().find(|a| a.id == app),
+        _ => None,
+    };
+    let title = game.map(|g| &g.title).or(listed.map(|a| &a.name));
+    let app = PcApp {
+        host: unique_id.to_owned(),
+        install_id: game.map(|g| g.install_id.clone()).unwrap_or_default(),
+        app_uuid: listed.map(|a| a.uuid.clone()).unwrap_or_default(),
+        app_id: app as u32,
+        title: title.cloned().unwrap_or_default(),
+    };
+    pictures::chosen(chosen, &app).map(Chosen::version)
 }
 
 /// Pure UI view of one PC.
@@ -217,13 +302,13 @@ pub struct Host {
     /// The cover worker can check this PC's disk cache without a network request.
     pub offline_covers: bool,
     pub hero_art: Arc<HashMap<i32, Art>>,
-    pub ambient: Arc<HashMap<i32, egui::TextureHandle>>,
-    pub ambient_glow: Arc<HashMap<i32, egui::Color32>>,
     pub art_versions: Arc<HashMap<i32, String>>,
     pub hero_art_versions: Arc<HashMap<i32, String>>,
     pub art_sized: Arc<HashMap<i32, f32>>,
     pub art_retry: Arc<HashMap<i32, Instant>>,
     pub hero_art_retry: Arc<HashMap<i32, Instant>>,
+    /// The pictures chosen on this device, for every PC's apps ([`Self::chosen_art`]).
+    pub chosen: Arc<Vec<Chosen>>,
     pub native: Native,
     pub classic_apps: Option<Arc<config::ClassicApps>>,
     pub classic: Option<Arc<Library>>,
@@ -248,13 +333,12 @@ impl Host {
             art: Arc::new(HashMap::new()),
             offline_covers: false,
             hero_art: Arc::new(HashMap::new()),
-            ambient: Arc::new(HashMap::new()),
-            ambient_glow: Arc::new(HashMap::new()),
             art_versions: Arc::new(HashMap::new()),
             hero_art_versions: Arc::new(HashMap::new()),
             art_sized: Arc::new(HashMap::new()),
             art_retry: Arc::new(HashMap::new()),
             hero_art_retry: Arc::new(HashMap::new()),
+            chosen: Arc::default(),
             native: Native::default(),
             classic_apps: None,
             classic: None,
@@ -292,9 +376,20 @@ impl Host {
         matches!(self.art.get(&app), Some(Art::Dropped))
     }
 
+    /// What somebody chose to show for `app`, by its artwork version. None leaves its cover to the PC
+    /// and the lookup.
+    pub fn chosen_art(&self, app: i32) -> Option<&str> {
+        let id = &self.record.unique_id;
+        chosen_art(&self.chosen, id, &self.apps, self.library(), app)
+    }
+
     /// A visible tile in a saved library gets one disk lookup before the PC is reached.
-    /// An offline miss leaves its version behind, so later frames wait for the PC.
+    /// An offline miss leaves its version behind, so later frames wait for the PC. A chosen picture
+    /// is this device's own and waits for nobody.
     pub fn cover_request(&self, app: i32) -> Option<&str> {
+        if let Some(chosen) = self.chosen_art(app) {
+            return self.art_wanted(app, chosen).then_some(chosen);
+        }
         if self.reach != Reach::Online && !self.art_dropped(app) {
             if !self.offline_covers
                 || self.art_versions.contains_key(&app)
@@ -308,71 +403,69 @@ impl Host {
         self.art_wanted(app, version).then_some(version)
     }
 
+    /// Whether a cover is here for `app`, which has none of its own: one looked up on SteamGridDB.
+    pub fn found_cover(&self, app: i32) -> bool {
+        matches!(self.art.get(&app), Some(Art::Ready(_) | Art::Dropped))
+            && self.library_cover_version(app) == self.art_versions.get(&app).map(String::as_str)
+    }
+
     pub fn art_wanted(&self, app: i32, version: &str) -> bool {
-        !self.has_art(app)
+        !Art::held(app, &self.art, &self.art_retry, false)
             || self
                 .art_versions
                 .get(&app)
                 .is_none_or(|known| known != version && !version.is_empty())
     }
 
-    fn has_art(&self, app: i32) -> bool {
-        match self.art.get(&app) {
-            Some(Art::Missing) => self
-                .art_retry
-                .get(&app)
-                .is_none_or(|&at| Instant::now() < at),
-            art => matches!(art, Some(Art::Loading | Art::Ready(_))),
-        }
+    pub fn begin_art(&mut self, app: i32, version: &str) -> Option<String> {
+        Art::begin(
+            app,
+            version,
+            &mut self.art,
+            &mut self.art_versions,
+            &mut self.art_retry,
+            Some(&mut self.art_sized),
+            false,
+        )
     }
 
-    pub fn begin_art(&mut self, app: i32, version: &str) -> Option<String> {
-        let known = self.art_versions.get(&app);
-        if known.is_some_and(|known| !version.is_empty() && known != version) {
-            Arc::make_mut(&mut self.art).remove(&app);
-            Arc::make_mut(&mut self.ambient).remove(&app);
-            Arc::make_mut(&mut self.ambient_glow).remove(&app);
-            Arc::make_mut(&mut self.art_sized).remove(&app);
-        }
-        if self.has_art(app) {
+    /// The version of a game's wide art to ask for; None while it is here, on its way or known to be
+    /// missing. `offered` when an art service may have it where the PC has none.
+    pub fn wide_request(&self, app: i32, offered: bool) -> Option<String> {
+        let game = self
+            .library()?
+            .games
+            .iter()
+            .find(|g| g.app_id as i32 == app)?;
+        if game.artwork.hero.is_none() && !offered {
             return None;
         }
-        Arc::make_mut(&mut self.art_retry).remove(&app);
-        let version = match known {
-            Some(known) if version.is_empty() => known.clone(),
-            _ => version.to_owned(),
-        };
-        Arc::make_mut(&mut self.art).insert(app, Art::Loading);
-        Arc::make_mut(&mut self.art_versions).insert(app, version.clone());
-        Some(version)
-    }
-
-    fn has_hero_art(&self, app: i32) -> bool {
-        match self.hero_art.get(&app) {
-            Some(Art::Missing) => self
-                .hero_art_retry
-                .get(&app)
-                .is_none_or(|&at| Instant::now() < at),
-            art => matches!(art, Some(Art::Loading | Art::Ready(_))),
+        let version = game.artwork.version.as_str();
+        let known = self.hero_art_versions.get(&app);
+        if known.is_some_and(|known| known != version && !version.is_empty()) {
+            return Some(version.to_owned());
         }
+        // Away, one look at the disk is enough: it is asked for again once the PC is back. One given up
+        // for room is on the disk.
+        let looked = known.is_some() && !matches!(self.hero_art.get(&app), Some(Art::Dropped));
+        if Art::held(app, &self.hero_art, &self.hero_art_retry, false)
+            || (self.reach != Reach::Online && looked)
+        {
+            return None;
+        }
+        Some(version.to_owned())
     }
 
     pub fn begin_hero_art(&mut self, app: i32, version: &str) -> Option<String> {
-        let known = self.hero_art_versions.get(&app);
-        if known.is_some_and(|known| !version.is_empty() && known != version) {
-            Arc::make_mut(&mut self.hero_art).remove(&app);
-        }
-        if self.has_hero_art(app) {
-            return None;
-        }
-        Arc::make_mut(&mut self.hero_art_retry).remove(&app);
-        let version = match known {
-            Some(known) if version.is_empty() => known.clone(),
-            _ => version.to_owned(),
-        };
-        Arc::make_mut(&mut self.hero_art).insert(app, Art::Loading);
-        Arc::make_mut(&mut self.hero_art_versions).insert(app, version.clone());
-        Some(version)
+        Art::begin(
+            app,
+            version,
+            &mut self.hero_art,
+            &mut self.hero_art_versions,
+            &mut self.hero_art_retry,
+            None,
+            false,
+        )
     }
 
     pub fn bandwidth_test(&self) -> bool {
@@ -462,6 +555,7 @@ impl Host {
             .map(|g| g.artwork.version.as_str())
     }
 
+    /// The version of the cover the PC gives `app`, whatever was chosen here.
     pub fn cover_version(&self, app: i32) -> &str {
         match (self.library_cover_version(app), &self.apps) {
             (Some(version), _) => version,
@@ -471,6 +565,18 @@ impl Host {
                 .map_or("", |a| &a.art_version),
             (None, _) => "",
         }
+    }
+
+    /// The name of `app`: its entry in the PC's list, else its game in the PC's library.
+    pub fn app_name(&self, app: i32) -> Option<&str> {
+        if let Apps::Loaded(apps) = &self.apps
+            && let Some(entry) = apps.iter().find(|a| a.id == app)
+        {
+            return Some(&entry.name);
+        }
+        let games = &self.library()?.games;
+        let game = games.iter().find(|g| g.app_id as i32 == app)?;
+        Some(&game.title)
     }
 
     pub fn display_name(&self) -> &str {
@@ -499,20 +605,16 @@ impl Host {
     }
 
     pub fn sleep_option(&self) -> Option<Result<(), &'static str>> {
-        if self.reach != Reach::Online || !self.paired() {
-            return None;
-        }
-        match self
-            .info
-            .as_ref()?
-            .capabilities
-            .availability(Feature::Sleep)
-        {
-            Availability::Supported => Some(Ok(())),
-            Availability::Unsupported(Some(Reason::SleepPermission)) => {
+        match nightjar_policy::hosts::sleep_option(
+            self.reach == Reach::Online,
+            self.paired(),
+            self.info.as_ref().map(|i| &i.capabilities),
+        ) {
+            nightjar_policy::hosts::SleepOfferState::Offered => Some(Ok(())),
+            nightjar_policy::hosts::SleepOfferState::PermissionDenied => {
                 Some(Err(SLEEP_NOT_ALLOWED))
             }
-            _ => None,
+            nightjar_policy::hosts::SleepOfferState::Hidden => None,
         }
     }
 
@@ -598,7 +700,17 @@ pub trait FactsSource: Send + Sync {
     fn cached(&self, key: &str) -> Option<Facts>;
 }
 
-/// The UI-level hosts list and cached IGDB facts.
+/// A cache read or a player-requested lookup of one Steam app id on the facts worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoreLookup {
+    #[default]
+    Unavailable,
+    Ready,
+    Pending(u32),
+    Failed(u32),
+}
+
+/// The UI-level hosts list and cached game facts.
 pub struct Hosts {
     pub list: Vec<Host>,
     pub discovering: bool,
@@ -606,6 +718,10 @@ pub struct Hosts {
     facts_source: Option<Arc<dyn FactsSource>>,
     pub facts: Arc<HashMap<String, Facts>>,
     pub facts_asked: Arc<std::collections::HashSet<String>>,
+    pub store_lookup: StoreLookup,
+    /// The picture an app (its PC, its id) would show without the one chosen for it, while a page
+    /// offers both.
+    pub automatic_art: Option<(u64, i32, Art)>,
     _waker: Waker,
 }
 
@@ -623,8 +739,23 @@ impl Hosts {
             facts_source: None,
             facts: Arc::new(HashMap::new()),
             facts_asked: Arc::new(std::collections::HashSet::new()),
+            store_lookup: StoreLookup::Unavailable,
+            automatic_art: None,
             _waker: waker,
         }
+    }
+
+    /// What `app` of PC `host` shows without a choice made here: its cover as it stands while there
+    /// is none, else the one asked for beside it ([`Self::automatic_art`]), once it is.
+    pub fn automatic_cover(&self, host: u64, app: i32) -> Option<&Art> {
+        let pc = self.get(host)?;
+        if pc.chosen_art(app).is_none() {
+            return pc.art.get(&app);
+        }
+        self.automatic_art
+            .as_ref()
+            .filter(|(h, a, _)| (*h, *a) == (host, app))
+            .map(|(.., art)| art)
     }
 
     pub fn get(&self, id: u64) -> Option<&Host> {
@@ -748,7 +879,9 @@ pub fn launch_app(apps: &Apps, app_id: i32) -> LaunchApp {
     }
 }
 
-/// What a launch starts on this PC.
+/// What a launch starts on this PC. A resume names the running session and needs no entry of the
+/// list: the stream start asks for the id and UUID the PC reports, and checks them against a fresh
+/// read. A tile that happens to carry the running id is never its action.
 pub fn launch_target(host: &Host, app_id: i32, resume: bool) -> LaunchApp {
     let listed = launch_app(&host.apps, app_id);
     if !resume {
@@ -859,7 +992,7 @@ pub fn invite_error(error: &str, failure: PathFailure) -> String {
             PathFailure::NetworkBlocks => Some(en(
                 "No direct connection to your friend’s PC is possible from this network. Try another network or a phone’s hotspot, then open the invite again. It hasn’t been used up.",
             )),
-            PathFailure::Unknown => None,
+            PathFailure::Unknown | PathFailure::Looking => None,
         })
         .map_or_else(|| error.to_owned(), |known| tr(known).to_owned())
 }
@@ -1001,6 +1134,78 @@ pub mod tests {
         listed.extend(features.iter().map(|f| serde_json::Value::from(*f)));
         value["permissions"]["shared_folders"] = shared_folders.into();
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_app_is_named_by_the_pcs_list_or_by_its_library() {
+        let mut host = super::Host::new(1, super::HostRecord::default());
+        let mut app = super::running_app_unlisted(&host, 7);
+        assert_eq!(host.app_name(7), None);
+        app.name = "Desktop".into();
+        let saved = super::config::ClassicApps::of(&[app.clone()]);
+        assert!(host.set_classic_apps(Some(saved)));
+        assert_eq!(host.app_name(7), Some("Desktop"));
+        app.name = "Low Res Desktop".into();
+        host.apps = super::Apps::Loaded(super::Arc::new(vec![app]));
+        assert_eq!(host.app_name(7), Some("Low Res Desktop"));
+        assert_eq!(host.app_name(8), None);
+    }
+
+    #[test]
+    fn a_chosen_picture_is_asked_for_in_place_of_the_pcs() {
+        use super::pictures::{Chosen, OWN_TILE, PcApp};
+        let picture = "3f0c5a52-9a1e-8c4d-a1b2-0123456789ab";
+        let record = super::HostRecord {
+            unique_id: "pc".into(),
+            ..super::HostRecord::default()
+        };
+        let mut host = super::Host::new(1, record);
+        let mut desktop = super::running_app_unlisted(&host, 7);
+        desktop.name = "Desktop".into();
+        desktop.art_version = "v1".into();
+        let mut steam = desktop.clone();
+        (steam.id, steam.name) = (8, "Steam".into());
+        host.apps = super::Apps::Loaded(super::Arc::new(vec![desktop, steam]));
+        assert_eq!(host.cover_request(7), None, "the PC is away");
+        host.reach = super::Reach::Online;
+        assert_eq!(host.cover_request(7), Some("v1"));
+
+        let chosen = |app_id: u32, title: &str, picture: Option<&str>| Chosen {
+            app: PcApp {
+                host: "pc".into(),
+                app_id,
+                title: title.into(),
+                ..PcApp::default()
+            },
+            picture: picture.map(str::to_owned),
+        };
+        host.chosen = super::Arc::new(vec![chosen(7, "Desktop", Some(picture))]);
+        assert_eq!(host.cover_request(7), Some(picture));
+        assert_eq!(host.cover_request(8), Some("v1"), "another app of it");
+        assert_eq!(host.cover_version(7), "v1", "still the PC's own");
+        host.reach = super::Reach::Offline;
+        assert_eq!(host.cover_request(7), Some(picture), "it needs no PC");
+        assert_eq!(host.begin_art(7, picture).as_deref(), Some(picture));
+        assert_eq!(host.cover_request(7), None, "asked for once");
+
+        // Sunshine gives an app a new number with its next cover.
+        host.chosen = super::Arc::new(vec![chosen(70, "Desktop", None)]);
+        assert_eq!(host.cover_request(7), Some(OWN_TILE));
+
+        let mut hosts = super::Hosts::without_discovery(Vec::new(), super::Arc::new(|| {}));
+        hosts.list.push(host);
+        assert!(hosts.automatic_cover(1, 7).is_none(), "not what was chosen");
+        hosts.automatic_art = Some((1, 7, super::Art::Missing));
+        assert!(matches!(
+            hosts.automatic_cover(1, 7),
+            Some(super::Art::Missing)
+        ));
+        assert!(hosts.automatic_cover(1, 8).is_none());
+        hosts.list[0].chosen = super::Arc::default();
+        assert!(matches!(
+            hosts.automatic_cover(1, 7),
+            Some(super::Art::Loading)
+        ));
     }
 
     #[test]

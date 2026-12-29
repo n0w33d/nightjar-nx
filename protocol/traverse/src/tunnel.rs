@@ -1,7 +1,8 @@
 //! One punched path between a device and its host, and what runs over it.
 //!
 //! On the device ([`Bridge::Device`]) the tunnel binds the host's own TCP ports (HTTP, HTTPS,
-//! RTSP) and media ports (video, audio, control, microphone) on a loopback address. The client
+//! RTSP) and media ports (video, audio, control, microphone) on a loopback address, or others in
+//! their place where a program of the device is in the way ([`local_end`]). The client
 //! talks to that address as if it were the host: each TCP connection becomes a stream of the
 //! reliable layer, each media datagram goes through sealed as it came.
 //!
@@ -47,6 +48,7 @@ const KEEPALIVE: Millis = 10_000;
 pub const HEALTHY_FOR: Millis = KEEPALIVE + 5_000;
 /// A path that hears nothing for this long is gone.
 const IDLE: Millis = 45_000;
+pub(crate) const PEER_TIMEOUT: &str = "the other side stopped answering";
 /// The device closes a path that carried no connection and no media for this long: the host
 /// list's polls and streams keep it up, and a later connect punches again.
 const UNUSED: Millis = 120_000;
@@ -83,7 +85,7 @@ fn media_port(ports: &Ports, channel: u8) -> Option<u16> {
 /// What the tunnel connects to on its side.
 #[derive(Clone, Debug)]
 pub enum Bridge {
-    /// The device: bind the host's ports at `local`, a loopback address.
+    /// The device: stand in for the host's ports at `local`, a loopback address ([`local_end`]).
     Device { local: IpAddr, ports: Ports },
     /// The host: reach the host's ports at `service` from `source`, the device's loopback
     /// address on this PC. Every socket it opens is registered in [`crate::peers`] under
@@ -274,6 +276,8 @@ struct Shared {
     /// holds `Arc<Shared>`.
     media: Vec<RwLock<Option<Arc<MediaEnd>>>>,
     listeners: Mutex<Vec<SocketAddr>>,
+    /// Tells [`local_end`] of the device's ports until the path closes.
+    registration: Mutex<Option<own_ports::Registration>>,
 }
 
 struct MediaEnd {
@@ -286,6 +290,26 @@ struct MediaEnd {
 #[derive(Clone)]
 pub struct Tunnel {
     shared: Arc<Shared>,
+}
+
+/// Only weak references are held by a membership. A migrated path belongs
+/// to its new peer and must survive removal of the old membership.
+pub(crate) struct NetworkPath(std::sync::Weak<Shared>, SocketAddr);
+
+impl NetworkPath {
+    pub(crate) fn active(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|s| s.connected.load() == Some(self.1))
+    }
+
+    pub(crate) fn disconnect(self) {
+        if let Some(shared) = self.0.upgrade()
+            && shared.connected.load() == Some(self.1)
+        {
+            Tunnel { shared }.close(crate::overlay::LOST);
+        }
+    }
 }
 
 impl Tunnel {
@@ -319,37 +343,47 @@ impl Tunnel {
         };
         let now = node.now();
         let mut media_ends = Vec::with_capacity(CHANNELS);
-        for channel in 0..CHANNELS as u8 {
-            media_ends.push(match &bridge {
-                Bridge::Device { local, ports } => {
-                    match media_port(ports, channel).filter(|port| *port != 0) {
-                        Some(port) => Some(Arc::new(MediaEnd {
-                            socket: node::bind_media_udp(SocketAddr::new(*local, port))?,
-                            client: AtomicAddr::new(),
-                            _mark: None,
-                        })),
-                        None => None,
-                    }
-                }
-                Bridge::Host {
-                    source,
-                    ports,
-                    device,
-                    ..
-                } => match media_port(ports, channel).filter(|port| *port != 0) {
-                    Some(_) => {
-                        let socket = node::bind_media_udp(SocketAddr::new(*source, 0))?;
-                        // Registered before the first datagram reaches the host's media ports.
-                        let mark = peers::register(socket.local_addr()?, device);
-                        Some(Arc::new(MediaEnd {
+        // Every port is bound before a thread starts, so a port in use leaves no thread behind
+        // holding the others.
+        let mut listeners = Vec::new();
+        let mut registration = None;
+        match &bridge {
+            Bridge::Device { local, ports } => {
+                let sockets = own_ports::open(*local, ports)?;
+                listeners = sockets.listeners;
+                registration = Some(sockets.registration);
+                media_ends.extend(sockets.media.into_iter().map(|socket| {
+                    socket.map(|socket| {
+                        Arc::new(MediaEnd {
                             socket,
                             client: AtomicAddr::new(),
-                            _mark: Some(mark),
-                        }))
-                    }
-                    None => None,
-                },
-            });
+                            _mark: None,
+                        })
+                    })
+                }));
+            }
+            Bridge::Host {
+                source,
+                ports,
+                device,
+                ..
+            } => {
+                for channel in 0..CHANNELS as u8 {
+                    media_ends.push(match media_port(ports, channel).filter(|port| *port != 0) {
+                        Some(_) => {
+                            let socket = node::bind_media_udp(SocketAddr::new(*source, 0))?;
+                            // Registered before the first datagram reaches the host's media ports.
+                            let mark = peers::register(socket.local_addr()?, device);
+                            Some(Arc::new(MediaEnd {
+                                socket,
+                                client: AtomicAddr::new(),
+                                _mark: Some(mark),
+                            }))
+                        }
+                        None => None,
+                    });
+                }
+            }
         }
         for end in media_ends.iter().flatten() {
             end.socket.set_nonblocking(true)?;
@@ -390,30 +424,20 @@ impl Tunnel {
             queued: Arc::new(AtomicUsize::new(0)),
             media,
             listeners: Mutex::new(Vec::new()),
+            registration: Mutex::new(registration),
         });
         let tunnel = Self { shared };
-        if let Bridge::Device { local, ports } = &bridge {
-            // Every port is bound before an accept thread starts, so a port in use leaves no
-            // thread behind holding the others.
-            let mut listeners = Vec::new();
-            for target in [TARGET_HTTP, TARGET_HTTPS, TARGET_RTSP] {
-                let Some(port) = tcp_port(ports, target).filter(|port| *port != 0) else {
-                    continue;
-                };
-                listeners.push((TcpListener::bind((*local, port))?, target));
-            }
-            for (listener, target) in listeners {
-                tunnel
-                    .shared
-                    .listeners
-                    .lock()
-                    .unwrap()
-                    .push(listener.local_addr()?);
-                let accepting = tunnel.clone();
-                thread::Builder::new()
-                    .name("internet play accept".into())
-                    .spawn(move || accepting.accept(listener, target))?;
-            }
+        for (listener, target) in listeners {
+            tunnel
+                .shared
+                .listeners
+                .lock()
+                .unwrap()
+                .push(listener.local_addr()?);
+            let accepting = tunnel.clone();
+            thread::Builder::new()
+                .name("internet play accept".into())
+                .spawn(move || accepting.accept(listener, target))?;
         }
         for (channel, end) in media_ends.into_iter().enumerate() {
             if let Some(end) = end {
@@ -551,29 +575,43 @@ impl Tunnel {
         // Written only when it changes: the media threads read it for every datagram.
         if self.shared.connected.load() != peer {
             self.shared.connected.store(peer);
+            if let Some(addr) = peer.filter(|addr| crate::overlay::is_virtual(*addr)) {
+                crate::overlay::watch(addr, NetworkPath(Arc::downgrade(&self.shared), addr));
+            }
             self.shared.outer_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     /// Ends the path and tells the peer.
     pub fn close(&self, reason: &str) {
-        let peer = {
+        let (peer, retry) = {
             let mut inner = self.shared.inner.lock().unwrap();
-            if inner.closed.is_none() {
-                inner.closed = Some(reason.to_owned());
-            }
+            // A host timeout can still reach the device on a one-way link.
+            // Keep the first reason if shutdown raced the timer.
+            let reason = inner
+                .closed
+                .get_or_insert_with(|| reason.to_owned())
+                .as_str();
+            let retry = reason == crate::overlay::LOST
+                || (self.shared.role == Role::Host && reason == PEER_TIMEOUT);
             self.publish(&inner);
             for (_, connection) in inner.connections.drain() {
                 let _ = connection.writer.send(Outgoing::Reset);
             }
-            inner.peer
+            (inner.peer, retry)
         };
         if let Some(peer) = peer {
+            let payload = if retry && crate::overlay::is_virtual(peer) {
+                crate::overlay::RETRY
+            } else {
+                &[]
+            };
             self.shared
                 .node
-                .send(peer, &self.shared.sealer.seal(Kind::Close, 0, &[]));
+                .send(peer, &self.shared.sealer.seal(Kind::Close, 0, payload));
         }
         if !self.shared.stopped.swap(true, Ordering::AcqRel) {
+            drop(self.shared.registration.lock().unwrap().take());
             // Wake the accept threads, which block in accept.
             for address in self.shared.listeners.lock().unwrap().iter() {
                 let _ = TcpStream::connect_timeout(address, Duration::from_millis(200));
@@ -660,10 +698,16 @@ impl Tunnel {
                 return;
             }
             Kind::Close => {
-                inner.closed = Some("the other side ended the connection".into());
+                let reason = if crate::overlay::is_virtual(from) && payload == crate::overlay::RETRY
+                {
+                    crate::overlay::LOST
+                } else {
+                    "the other side ended the connection"
+                };
+                inner.closed = Some(reason.into());
                 self.publish(&inner);
                 drop(inner);
-                self.close("the other side ended the connection");
+                self.close(reason);
                 return;
             }
             // A wake relay's datagrams never belong on a tunnel's path.
@@ -725,7 +769,7 @@ impl Tunnel {
     fn dispatch(&self) {
         loop {
             if self.shared.inner.lock().unwrap().reliable.is_dead() {
-                self.close("the other side stopped answering");
+                self.close(PEER_TIMEOUT);
                 return;
             }
             if self.shared.queued.load(Ordering::Acquire) >= MAX_RECEIVE_QUEUE {
@@ -764,7 +808,7 @@ impl Tunnel {
                         .remove(&stream);
                 }
                 Event::Dead => {
-                    self.close("the other side stopped answering");
+                    self.close(PEER_TIMEOUT);
                 }
             }
         }
@@ -838,8 +882,12 @@ impl Tunnel {
 }
 
 mod bridge;
+#[cfg(test)]
+pub(crate) mod held;
+mod own_ports;
 use bridge::connect_from;
 pub use bridge::{bindable_loopback, loopback_for};
+pub use own_ports::{Protocol, local_end};
 
 #[cfg(test)]
 mod tests;

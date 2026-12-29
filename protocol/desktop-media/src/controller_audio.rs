@@ -41,6 +41,9 @@ struct Queue {
     recycle: Vec<Vec<u8>>,
     sequence: Option<u32>,
     frames: usize,
+    /// The least that waits before it plays, at the start and after it ran dry: "Sound buffer" for the
+    /// headphones, else 0.
+    floor: Duration,
     nonzero: Option<Instant>,
     playing: bool,
     last_sample: [i16; 2],
@@ -122,7 +125,9 @@ impl Queue {
         if pcm.samples.iter().any(|s| *s != 0) {
             self.nonzero = Some(now);
         }
-        if !self.active(now) {
+        // With a fixed buffer silence counts as sound: left out, it would let the queue run down, and
+        // what follows would play sooner than the buffer says.
+        if !self.active(now) && self.floor.is_zero() {
             self.recycle_buf(pcm.samples);
             return;
         }
@@ -132,7 +137,7 @@ impl Queue {
             offset: 0,
             at: now,
         });
-        while self.frames > MAX_FRAMES {
+        while self.frames > MAX_FRAMES + self.floor_frames() {
             if let Some(evicted) = self.chunks.pop_front() {
                 self.frames -= (evicted.pcm.len() - evicted.offset) / 4;
                 self.recycle_buf(evicted.pcm);
@@ -143,6 +148,10 @@ impl Queue {
         }
     }
 
+    fn floor_frames(&self) -> usize {
+        self.floor.as_micros() as usize * 48 / 1_000
+    }
+
     fn active(&self, now: Instant) -> bool {
         self.nonzero
             .is_some_and(|at| now.saturating_duration_since(at) < IDLE)
@@ -150,7 +159,7 @@ impl Queue {
 
     fn render(&mut self, out: &mut [i16], offset: usize, now: Instant) {
         while let Some(chunk) = self.chunks.front() {
-            if now.saturating_duration_since(chunk.at) >= MAX_AGE {
+            if now.saturating_duration_since(chunk.at) >= MAX_AGE + self.floor {
                 self.frames -= (chunk.pcm.len() - chunk.offset) / 4;
                 if let Some(stale) = self.chunks.pop_front() {
                     self.recycle_buf(stale.pcm);
@@ -161,11 +170,10 @@ impl Queue {
         }
         let total_frames = out.len() / 4;
         if !self.playing {
-            let ready = self.frames >= START_WATERMARK_FRAMES
-                || self
-                    .chunks
-                    .front()
-                    .is_some_and(|c| now.saturating_duration_since(c.at) >= START_FLUSH_AGE);
+            let ready = self.frames >= START_WATERMARK_FRAMES.max(self.floor_frames())
+                || self.chunks.front().is_some_and(|c| {
+                    now.saturating_duration_since(c.at) >= START_FLUSH_AGE + self.floor
+                });
             if ready && !self.chunks.is_empty() {
                 self.playing = true;
                 self.fade_in_start = self.last_sample;
@@ -280,6 +288,9 @@ fn pack_stereo_s16le(l: f32, r: f32) -> [u8; 4] {
     [l0, l1, r0, r1]
 }
 
+/// What the subwoofer's channel adds to each side of a stereo mix: 9 dB down, as PipeWire's mixer has it.
+const LFE: f32 = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+
 /// Downmixes interleaved `f32` PCM (`channels` per frame) into packed stereo `i16` little-endian
 /// bytes inside `out`, reusing `out`'s existing allocation.
 pub fn downmix_stereo_s16le(samples: &[f32], channels: usize, out: &mut Vec<u8>) {
@@ -332,22 +343,22 @@ pub fn downmix_stereo_s16le(samples: &[f32], channels: usize, out: &mut Vec<u8>)
             }
             6 => {
                 for (slot, &f) in dst.iter_mut().zip(samples.as_chunks::<6>().0) {
-                    let l = f[0] + S * (f[2] + f[4]);
-                    let r = f[1] + S * (f[2] + f[5]);
+                    let l = f[0] + S * (f[2] + f[4]) + LFE * f[3];
+                    let r = f[1] + S * (f[2] + f[5]) + LFE * f[3];
                     slot.write([float_to_s16(l), float_to_s16(r)]);
                 }
             }
             8 => {
                 for (slot, &f) in dst.iter_mut().zip(samples.as_chunks::<8>().0) {
-                    let l = f[0] + S * (f[2] + f[4]) + S * f[6];
-                    let r = f[1] + S * (f[2] + f[5]) + S * f[7];
+                    let l = f[0] + S * (f[2] + f[4]) + LFE * f[3] + S * f[6];
+                    let r = f[1] + S * (f[2] + f[5]) + LFE * f[3] + S * f[7];
                     slot.write([float_to_s16(l), float_to_s16(r)]);
                 }
             }
             12 => {
                 for (slot, &f) in dst.iter_mut().zip(samples.as_chunks::<12>().0) {
-                    let l = f[0] + S * (f[2] + f[4]) + S * f[6] + S * (f[8] + f[10]);
-                    let r = f[1] + S * (f[2] + f[5]) + S * f[7] + S * (f[9] + f[11]);
+                    let l = f[0] + S * (f[2] + f[4]) + LFE * f[3] + S * f[6] + S * (f[8] + f[10]);
+                    let r = f[1] + S * (f[2] + f[5]) + LFE * f[3] + S * f[7] + S * (f[9] + f[11]);
                     slot.write([float_to_s16(l), float_to_s16(r)]);
                 }
             }
@@ -383,22 +394,22 @@ pub fn downmix_stereo_s16le(samples: &[f32], channels: usize, out: &mut Vec<u8>)
         }
         6 => {
             for (slot, &f) in dst.iter_mut().zip(samples.as_chunks::<6>().0) {
-                let l = f[0] + S * (f[2] + f[4]);
-                let r = f[1] + S * (f[2] + f[5]);
+                let l = f[0] + S * (f[2] + f[4]) + LFE * f[3];
+                let r = f[1] + S * (f[2] + f[5]) + LFE * f[3];
                 slot.write(pack_stereo_s16le(l, r));
             }
         }
         8 => {
             for (slot, &f) in dst.iter_mut().zip(samples.as_chunks::<8>().0) {
-                let l = f[0] + S * (f[2] + f[4]) + S * f[6];
-                let r = f[1] + S * (f[2] + f[5]) + S * f[7];
+                let l = f[0] + S * (f[2] + f[4]) + LFE * f[3] + S * f[6];
+                let r = f[1] + S * (f[2] + f[5]) + LFE * f[3] + S * f[7];
                 slot.write(pack_stereo_s16le(l, r));
             }
         }
         12 => {
             for (slot, &f) in dst.iter_mut().zip(samples.as_chunks::<12>().0) {
-                let l = f[0] + S * (f[2] + f[4]) + S * f[6] + S * (f[8] + f[10]);
-                let r = f[1] + S * (f[2] + f[5]) + S * f[7] + S * (f[9] + f[11]);
+                let l = f[0] + S * (f[2] + f[4]) + LFE * f[3] + S * f[6] + S * (f[8] + f[10]);
+                let r = f[1] + S * (f[2] + f[5]) + LFE * f[3] + S * f[7] + S * (f[9] + f[11]);
                 slot.write(pack_stereo_s16le(l, r));
             }
         }
@@ -418,6 +429,11 @@ pub fn downmix_stereo_s16le(samples: &[f32], channels: usize, out: &mut Vec<u8>)
 impl Playback {
     pub fn is_routed(&self) -> bool {
         self.routed
+    }
+
+    /// "Sound buffer" for the headphones, which the stream's own reserve does not reach.
+    pub fn set_headphone_floor_us(&mut self, floor_us: u32) {
+        self.headphones.floor = Duration::from_micros(floor_us.into());
     }
 
     pub fn headphones(&mut self, samples: &[f32], channels: usize) -> bool {
@@ -475,7 +491,8 @@ fn downmix(frame: &[f32]) -> [i16; 2] {
     std::array::from_fn(|channel| {
         let mut value = frame[channel.min(frame.len() - 1)];
         if frame.len() >= 6 {
-            value += std::f32::consts::FRAC_1_SQRT_2 * (frame[2] + frame[4 + channel]);
+            value +=
+                std::f32::consts::FRAC_1_SQRT_2 * (frame[2] + frame[4 + channel]) + LFE * frame[3];
             if frame.len() >= 8 {
                 value += std::f32::consts::FRAC_1_SQRT_2 * frame[6 + channel];
             }
@@ -610,14 +627,14 @@ impl Audio {
         };
         // SAFETY: `spec` is valid for the call; `playback` is owned by `Audio` and stays alive
         // until `Drop` destroys `stream` (draining any active `play` callbacks first).
-        let stream = unsafe {
+        let stream = crate::sdl::with_default_audio_category(|| unsafe {
             SDL_OpenAudioDeviceStream(
                 device,
                 &spec,
                 Some(play),
                 Arc::as_ptr(&playback).cast_mut().cast(),
             )
-        };
+        });
         if stream.is_null() {
             return Err(crate::sdl::error());
         }
@@ -666,6 +683,11 @@ impl Audio {
             &mut playback.haptics
         };
         queue.offer(pcm, Instant::now());
+    }
+
+    /// Drops queued haptics, e.g. when feedback is stopped on focus loss or the stream menu.
+    pub fn stop_haptics(&self) {
+        lock(&self.playback).haptics.reset();
     }
 
     pub fn active(&self) -> bool {
@@ -914,14 +936,14 @@ impl Microphone {
         };
         // SAFETY: `spec` is valid for the call; `capture` is heap-pinned in a `Box` owned by
         // `Microphone` and kept alive until `Drop` destroys `stream` (which drains callbacks).
-        let stream = unsafe {
+        let stream = crate::sdl::with_default_audio_category(|| unsafe {
             SDL_OpenAudioDeviceStream(
                 device,
                 &spec,
                 Some(record),
                 (&mut *capture as *mut Capture).cast(),
             )
-        };
+        });
         if stream.is_null() {
             return Err(format!(
                 "Could not open the controller microphone: {}",
@@ -993,6 +1015,94 @@ mod tests {
         let state = playback.try_lock().expect("queue lock released before SDL");
         assert_eq!(state.speaker.frames, 360);
         assert_eq!(&mixed[476..], &[500, -300, -600, 800]);
+    }
+
+    /// "Sound buffer" at 120 ms: a pause of 100 ms is not heard, and after a longer one the sound waits
+    /// until that much is there again. Without it the headphones start with 10 ms, as before.
+    #[test]
+    fn the_headphones_hold_the_sound_buffer() {
+        for floor_ms in [0, 120] {
+            let start = Instant::now();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let mut playback = Playback::default();
+            playback.set_headphone_floor_us(floor_ms * 1_000);
+            let q = &mut playback.headphones;
+            let mut heard = Vec::new();
+            let mut sequence = 0;
+            for ms in (0..1_000).step_by(10) {
+                // Nothing for 100 ms, then all of it at once; and nothing for 200 ms.
+                let packets = match ms {
+                    300..390 | 600..790 => 0,
+                    390 => 20,
+                    790 => 40,
+                    _ => 2,
+                };
+                for _ in 0..packets {
+                    q.offer(pcm_frames(sequence, 240, [1_000, 1_000]), at(ms));
+                    sequence += 1;
+                }
+                let mut out = [0i16; 480 * 4];
+                q.render(&mut out, 0, at(ms));
+                heard.push(out[479 * 4] == 1_000);
+            }
+            let silent = |from: usize, to: usize| {
+                heard[from / 10..to / 10]
+                    .iter()
+                    .filter(|heard| !**heard)
+                    .count()
+                    * 10
+            };
+            if floor_ms == 0 {
+                assert_eq!(silent(0, 300), 0);
+                assert!(silent(300, 390) >= 80);
+            } else {
+                assert_eq!(silent(0, 300), 110);
+                assert_eq!(silent(300, 600), 0);
+                assert!((60..=90).contains(&silent(600, 1_000)), "{heard:?}");
+            }
+        }
+    }
+
+    /// Silence in between does not shorten it: a sound after 100 to 300 ms without any comes as late
+    /// as the first one.
+    #[test]
+    fn silence_does_not_shorten_the_sound_buffer_of_the_headphones() {
+        for resumes in [150, 200, 300] {
+            let start = Instant::now();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let mut playback = Playback::default();
+            playback.set_headphone_floor_us(120_000);
+            let q = &mut playback.headphones;
+            let mut again = None;
+            for ms in (0..600).step_by(5) {
+                let level = if ms == 0 || ms >= resumes { 1_000 } else { 0 };
+                q.offer(pcm_frames((ms / 5) as u32, 240, [level, level]), at(ms));
+                if ms % 10 == 5 {
+                    let mut out = [0i16; 480 * 4];
+                    q.render(&mut out, 0, at(ms));
+                    if ms > 140 && again.is_none() && out[479 * 4] != 0 {
+                        again = Some(ms - resumes);
+                    }
+                }
+            }
+            let late = again.expect("the sound after the silence");
+            assert!((105..=135).contains(&late), "{late} ms after {resumes} ms");
+        }
+    }
+
+    /// A short sound between silence is less than the floor: it is heard after that time.
+    #[test]
+    fn a_short_sound_is_heard_with_a_long_sound_buffer() {
+        let now = Instant::now();
+        let mut playback = Playback::default();
+        playback.set_headphone_floor_us(120_000);
+        let q = &mut playback.headphones;
+        q.offer(pcm_frames(0, 240, [1_000, 1_000]), now);
+        let mut out = [0i16; 240 * 4];
+        q.render(&mut out, 0, now + Duration::from_millis(100));
+        assert!(out.iter().all(|&sample| sample == 0));
+        q.render(&mut out, 0, now + Duration::from_millis(140));
+        assert_eq!(out[239 * 4], 1_000);
     }
 
     #[test]
@@ -1128,8 +1238,12 @@ mod tests {
 
     #[test]
     fn headphones_mix_surround_and_speaker_without_touching_haptics() {
-        assert_eq!(downmix(&[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]), [23170; 2]);
-        assert_eq!(downmix(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), [0; 2]);
+        assert_eq!(downmix(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), [23170; 2]);
+        assert_eq!(
+            downmix(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            [11585; 2],
+            "the subwoofer's channel on both sides"
+        );
         assert_eq!(
             downmix(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.5]),
             [11585, -11585]
@@ -1165,6 +1279,53 @@ mod tests {
             playback.headphones.frames, MAX_FRAMES,
             "overflow evicts only oldest chunks"
         );
+    }
+
+    /// The amplitude of `hz` on one side of 48 kHz stereo, over whole seconds.
+    fn level(stereo: &[u8], side: usize, hz: f64) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        let frames = stereo.as_chunks::<4>().0;
+        for (i, frame) in frames.iter().enumerate() {
+            let s = f64::from(i16::from_le_bytes([frame[side * 2], frame[side * 2 + 1]])) / 32768.0;
+            let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin_cos();
+            re += s * cos;
+            im += s * sin;
+        }
+        2.0 * re.hypot(im) / frames.len() as f64
+    }
+
+    #[test]
+    fn a_subwoofer_tone_reaches_both_sides_of_every_layout() {
+        const TONES: [f64; 12] = [
+            400.0, 500.0, 600.0, 40.0, 700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0, 1300.0, 1400.0,
+        ];
+        for channels in [6, 8, 12] {
+            let pcm: Vec<f32> = (0..48_000 * channels)
+                .map(|i| {
+                    let (frame, channel) = (i / channels, i % channels);
+                    let phase = std::f64::consts::TAU * TONES[channel] * frame as f64 / 48_000.0;
+                    (0.1 * phase.sin()) as f32
+                })
+                .collect();
+            let mut out = Vec::new();
+            downmix_stereo_s16le(&pcm, channels, &mut out);
+            for (channel, &hz) in TONES[..channels].iter().enumerate() {
+                let expected = match channel {
+                    0 | 1 => [1.0, 0.0],
+                    2 => [0.707; 2],
+                    3 => [0.354; 2],
+                    _ => [0.707, 0.0],
+                };
+                for side in 0..2 {
+                    let gain = level(&out, side, hz) / 0.1;
+                    let wanted: f64 = expected[(side + channel) % 2];
+                    assert!(
+                        (gain - wanted).abs() < 0.01,
+                        "{channels} ch, {hz} Hz: {gain}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

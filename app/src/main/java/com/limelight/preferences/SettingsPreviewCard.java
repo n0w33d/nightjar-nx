@@ -43,7 +43,9 @@ public class SettingsPreviewCard extends LinearLayout {
     private final RectF edge = new RectF();
     private final RectF box = new RectF();
     private final float radius, rim, ring;
-    private final int pad, gap;
+    private final int gap;
+    private int pad;
+    private boolean inRow;
     private final FloatValueHolder progress = new FloatValueHolder(1f);
     private SpringAnimation spring;
     private int fillColor, rimColor, ringColor;
@@ -85,6 +87,8 @@ public class SettingsPreviewCard extends LinearLayout {
         super(context, attrs);
         setOrientation(VERTICAL);
         setWillNotDraw(false);
+        // The platform's focus highlight is a grey square behind the corners of the card's own ring.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) setDefaultFocusHighlightEnabled(false);
         float dp = getResources().getDisplayMetrics().density;
         inks.dp = dp;
         pad = Math.round(PAD_DP * dp);
@@ -97,6 +101,16 @@ public class SettingsPreviewCard extends LinearLayout {
         ring = context.getTheme().resolveAttribute(R.attr.nightjarFocusRingWidth, value, true)
                 ? value.getDimension(getResources().getDisplayMetrics()) : 2f * dp;
         applyLook();
+    }
+
+    /** In a settings row the picture stands on the row's own surface: no fill, no rim and no margin of its own. */
+    void setInRow() {
+        if (inRow) return;
+        inRow = true;
+        pad = 0;
+        setPadding(0, Math.round(PICTURE_DP * inks.dp), 0, 0);
+        setMinimumHeight(0);
+        invalidate();
     }
 
     /** The card's colours for its look, and for the Obsidian Ruby selected container while it is the chosen one. */
@@ -300,13 +314,15 @@ public class SettingsPreviewCard extends LinearLayout {
     protected void onDraw(Canvas canvas) {
         float half = rim / 2f;
         edge.set(half, half, getWidth() - half, getHeight() - half);
-        surface.setStyle(Paint.Style.FILL);
-        surface.setColor(fillColor);
-        canvas.drawRoundRect(edge, radius, radius, surface);
-        surface.setStyle(Paint.Style.STROKE);
-        surface.setStrokeWidth(rim);
-        surface.setColor(rimColor);
-        canvas.drawRoundRect(edge, radius, radius, surface);
+        if (!inRow) {
+            surface.setStyle(Paint.Style.FILL);
+            surface.setColor(fillColor);
+            canvas.drawRoundRect(edge, radius, radius, surface);
+            surface.setStyle(Paint.Style.STROKE);
+            surface.setStrokeWidth(rim);
+            surface.setColor(rimColor);
+            canvas.drawRoundRect(edge, radius, radius, surface);
+        }
         if (isPressed()) {
             surface.setStyle(Paint.Style.FILL);
             surface.setColor(PreviewInks.faded(inks.neutral, 0.12f));

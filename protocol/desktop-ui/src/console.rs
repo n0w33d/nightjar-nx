@@ -19,7 +19,7 @@ use crate::strings::{tr, trf};
 
 pub use policy::{
     CLASSIC_REVISION, Copy, Detail, EndAction, Entry, FilterChip, GameState, LibraryFilter,
-    Playing, Recently, RowKind, Running, Starred, classic_app, classic_library,
+    Playing, Recently, RowKind, Running, Starred, UpdateLine, classic_app, classic_library,
     effective_sort_for_filter, entry_key_of, fit_row, library_filters, neighbour, offered_groups,
     offered_sorts, recheck_quit, recheck_running, same_collection, saved_classic_app, shown_group,
     store_name, stream_summary,
@@ -196,6 +196,16 @@ pub fn favourite_for(sources: &[Source<'_>], host: u64, app_id: u32) -> Option<F
 
 pub fn detail(source: &Source<'_>, app_id: u32, native: bool) -> Detail {
     policy::detail(&source.as_policy(), app_id, native)
+}
+
+/// [`policy::update_line`].
+pub fn update_line(source: &Source<'_>, game: &Game) -> Option<UpdateLine> {
+    policy::update_line(&source.as_policy(), game)
+}
+
+/// What Update now did: the store has the request, and the game's line says when it acts on it.
+pub fn update_asked(store: &str, title: &str) -> String {
+    trf("{} was asked to update {}", &[&store, &title])
 }
 
 /// [`policy::runs_for_another_device`]: `serverinfo_running` is None before serverinfo was read.
@@ -476,9 +486,17 @@ struct PcAppsKey {
     hidden: Vec<Favourite>,
 }
 
+/// The open game page and its menu need every copy, even on PCs where the game is hidden.
+pub(crate) struct GameCopies {
+    target: (u64, u32),
+    pub copies: Vec<Copy>,
+    pub keys: Vec<Favourite>,
+}
+
 #[derive(Default)]
 pub struct LibraryMemo {
     cached: std::cell::RefCell<Option<(MemoKey, Rc<Merged>)>>,
+    game: std::cell::RefCell<Option<Rc<GameCopies>>>,
     merges: std::cell::RefCell<u64>,
     home_cached: std::cell::RefCell<Option<(HomeKey, Rc<HomeSlices>)>>,
     home_computes: std::cell::RefCell<u64>,
@@ -495,9 +513,47 @@ impl LibraryMemo {
         }
         let key = MemoKey::from_sources(sources, hidden);
         let merged = Rc::new(Merged::of(sources, hidden));
+        self.game.take();
         *self.merges.borrow_mut() += 1;
         *self.cached.borrow_mut() = Some((key, Rc::clone(&merged)));
         merged
+    }
+
+    pub(crate) fn game_copies(
+        &self,
+        sources: &[Source<'_>],
+        hidden: &[Favourite],
+        host: u64,
+        app_id: u32,
+    ) -> Rc<GameCopies> {
+        // Refresh the snapshot first. Rebuilding it also discards the previous game's keys.
+        let merged = self.get(sources, hidden);
+        if let Some(game) = self.game.borrow().as_ref()
+            && game.target == (host, app_id)
+        {
+            return Rc::clone(game);
+        }
+        let entry = if merged.hidden().is_empty() {
+            merged.shown_entry_for(host, app_id)
+        } else {
+            merged.all().iter().find(|e| {
+                e.copies
+                    .iter()
+                    .any(|c| c.host == host && c.app_id == app_id)
+            })
+        };
+        let game = Rc::new(GameCopies {
+            target: (host, app_id),
+            copies: entry.map_or_else(Vec::new, |e| e.copies.clone()),
+            keys: policy::hidden::hide_keys_in(
+                entry.map_or(&[], std::slice::from_ref),
+                &to_policy(sources),
+                host,
+                app_id,
+            ),
+        });
+        *self.game.borrow_mut() = Some(Rc::clone(&game));
+        game
     }
 
     pub fn merges(&self) -> u64 {
@@ -840,23 +896,23 @@ pub(crate) fn list_line_with_day(
     now: u64,
     local_day: fn(u64) -> i64,
 ) -> String {
-    let when = played.map(|at| {
-        if at == 0 {
-            tr("Not played yet").to_owned()
-        } else {
-            let days = (local_day(now) - local_day(at)).max(0);
-            match days {
-                0 => tr("Played today").to_owned(),
-                1 => tr("Played yesterday").to_owned(),
-                n => trf("Played {} days ago", &[&n.to_string()]),
-            }
-        }
-    });
+    let when = played.map(|at| played_when(at, now, local_day));
     match (entry.store_name(), when) {
         (Some(s), Some(w)) => format!("{s} · {w}"),
         (Some(s), None) => s.to_owned(),
         (None, Some(w)) => w,
         (None, None) => String::new(),
+    }
+}
+
+pub(crate) fn played_when(at: u64, now: u64, local_day: fn(u64) -> i64) -> String {
+    if at == 0 {
+        return tr("Not played yet").to_owned();
+    }
+    match (local_day(now) - local_day(at)).max(0) {
+        0 => tr("Played today").to_owned(),
+        1 => tr("Played yesterday").to_owned(),
+        n => trf("Played {} days ago", &[&n.to_string()]),
     }
 }
 

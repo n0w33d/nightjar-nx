@@ -21,6 +21,29 @@ fn sample(now_ms: u64, decode_ms: f32) -> Stats {
 
 // JSON has no NaN, so the traces cannot carry StreamHealthTest's NaN counters.
 #[test]
+fn automatic_relief_needs_sustained_current_loss_without_another_stutter_cause() {
+    let play = |losses: &[u64], slow_decoder: bool, moving: bool| {
+        let mut health = StreamHealth::default();
+        for n in 1..=15 {
+            let mut tick = sample(n * 1_000, if slow_decoder { 21. } else { 4. });
+            tick.loss_percent = Some(if losses.contains(&n) { 4. } else { 0. });
+            tick.received_fps = Some(if moving { 55. } else { 2. });
+            health.add(&tick);
+        }
+        health
+    };
+    let repeated = &[10, 12, 14, 15];
+    assert!(play(repeated, false, true).sustained_loss(15_000));
+    assert!(!play(repeated, true, true).sustained_loss(15_000));
+    assert!(!play(repeated, false, false).sustained_loss(15_000));
+    assert!(!play(repeated, false, true).sustained_loss(18_000));
+    assert!(!play(&[1, 2, 14, 15], false, true).sustained_loss(15_000));
+    assert!(!play(&[11, 12, 13, 14], false, true).sustained_loss(15_000));
+    assert!(!can_smooth_loss(9, 6, 8., 50.));
+    assert!(!can_smooth_loss(15, 6, f32::NAN, 50.));
+}
+
+#[test]
 fn nan_counters_are_not_evidence() {
     let mut health = StreamHealth::default();
     for n in 1..=4 {
@@ -117,6 +140,25 @@ fn a_launch_early_in_the_stream_is_not_bursts() {
                 "skip {skip_ms} ms, second {second}: {report:?}"
             );
         }
+    }
+}
+
+#[test]
+fn a_router_that_leaves_its_channel_is_a_finding_while_it_does() {
+    let beat = Beat {
+        apart_ms: 225,
+        returns_ms: 5_000,
+        pause_ms: 28,
+    };
+    let mut health = StreamHealth::default();
+    for n in 1..=5 {
+        health.add(&Stats {
+            channel_scan: (n < 5).then_some(beat),
+            ..sample(n * 1000, 0.5)
+        });
+        let report = health.report(n * 1000);
+        assert_eq!(report.channel_scan, (n < 5).then_some(beat));
+        assert_eq!(report.findings.contains(&Finding::Periodic), n < 5);
     }
 }
 

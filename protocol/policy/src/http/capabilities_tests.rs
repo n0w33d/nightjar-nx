@@ -332,6 +332,7 @@ fn the_30_extensions_follow_their_serverinfo_bits() {
         Feature::SharedFolders,
         Feature::Coop,
         Feature::MicOnly,
+        Feature::SpeakersOnly,
         Feature::ContinueHere,
         Feature::PcRestart,
         Feature::PcShutdown,
@@ -379,6 +380,41 @@ fn reading_the_native_capabilities_again_drops_what_the_host_stopped_offering() 
         .push(serde_json::Value::String("neural.frame_generation".into()));
     let merged = caps.with_native(&serde_json::from_value(legacy_caps).unwrap());
     assert!(merged.has(Feature::FileUpload) && merged.has(Feature::FileDownload));
+}
+
+#[test]
+fn quit_uses_paired_evidence_and_never_chooses_another_game() {
+    let identity = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+    let caps = |paired: u8, value: &str| {
+        let xml = format!(
+            r#"<root status_code="200"><PairStatus>{paired}</PairStatus><GameQuitTarget>{value}</GameQuitTarget></root>"#
+        );
+        HostCapabilities::from_server_info_xml(&xml).unwrap()
+    };
+    assert_eq!(HostCapabilities::UNKNOWN.confirmed_quit(42).unwrap(), None);
+    assert!(!caps(0, identity).targeted_quit());
+    assert_eq!(caps(0, identity).quit_target(), None);
+    let known = caps(1, identity);
+    assert_eq!(
+        known.confirmed_quit(42).unwrap().unwrap().to_string(),
+        identity
+    );
+    assert!(known.confirmed_quit(43).is_err());
+    let saved = known.to_versioned_json().unwrap();
+    assert_eq!(HostCapabilities::from_versioned_json(&saved), known);
+    for unavailable in [
+        "none",
+        "",
+        "separate",
+        "42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream",
+        "42.no-run.0",
+        "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2x",
+    ] {
+        let supported = caps(1, unavailable);
+        assert!(supported.targeted_quit());
+        assert!(supported.quit_target().is_none());
+        assert!(supported.confirmed_quit(42).is_err());
+    }
 }
 
 #[test]
@@ -583,6 +619,45 @@ fn quick_suspend_needs_the_serverinfo_field_the_native_feature_and_launch_or_hos
         !on.with_native(&native("", true, true))
             .has(Feature::QuickSuspend)
     );
+    let targeted = r#""session.targeted_quit""#;
+    let announced = HostCapabilities::from_server_info_xml(
+        &xml.replace("</root>", "<GameQuitTarget>none</GameQuitTarget></root>"),
+    )
+    .unwrap();
+    let supports = |caps: &HostCapabilities, features, launch, control| {
+        caps.with_native(&native(features, launch, control))
+            .has(Feature::TargetedQuit)
+    };
+    assert!(supports(&announced, targeted, true, true));
+    assert!(!supports(&off, targeted, true, true));
+    let incomplete = off.with_native(&native(targeted, true, true));
+    assert!(incomplete.targeted_quit());
+    assert!(incomplete.confirmed_quit(42).is_err());
+    assert!(!supports(&announced, targeted, true, false));
+    assert!(!supports(&announced, targeted, false, true));
+    assert!(!supports(&announced, "", true, true));
+    let end = r#""session.targeted_end""#;
+    let restore = |caps: &HostCapabilities, features, launch, control| {
+        caps.with_native(&native(features, launch, control))
+            .has(Feature::TargetedEnd)
+    };
+    assert!(restore(&announced, end, true, false));
+    assert!(!restore(&announced, end, false, true));
+    assert!(!restore(&announced, targeted, true, true));
+    assert!(!restore(&off, end, true, true));
+    let both = r#""session.quick_suspend","session.pause_and_play""#;
+    let switch = |features, launch, control| {
+        on.with_native(&native(features, launch, control))
+            .has(Feature::PauseAndPlay)
+    };
+    assert!(switch(both, true, false));
+    assert!(!switch(both, false, true));
+    assert!(!switch(listed, true, true));
+    assert!(!switch(r#""session.pause_and_play""#, true, false));
+    assert!(
+        !off.with_native(&native(both, true, true))
+            .has(Feature::PauseAndPlay)
+    );
     // The cache keeps it.
     let cached = on.with_native(&native(listed, true, false));
     let json = cached.to_versioned_json().unwrap();
@@ -715,6 +790,29 @@ fn stream_doctor_v2_needs_the_native_feature_and_view_or_launch() {
         .to_versioned_json()
         .unwrap();
     assert!(HostCapabilities::from_versioned_json(&json).has(Feature::StreamDoctorV2));
+}
+
+#[test]
+fn headphone_surround_needs_only_the_native_feature() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let host = HostCapabilities::from_server_info_xml(xml).unwrap();
+    let native = |features: &str| {
+        serde_json::from_str::<NativeCapabilities>(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"7.0.0","unique_id":"rl"}},"features":[{features}],"permissions":{{"list":true,"view":false,"launch":true,"host_control":false}}}}"#
+        ))
+        .unwrap()
+    };
+    assert!(!host.has(Feature::HeadphoneSurround));
+    assert!(
+        !host
+            .with_native(&native(r#""audio.night_mode""#))
+            .has(Feature::HeadphoneSurround)
+    );
+    let offered = host.with_native(&native(r#""audio.headphone_surround""#));
+    assert!(offered.has(Feature::HeadphoneSurround));
+    let json = offered.to_versioned_json().unwrap();
+    assert!(HostCapabilities::from_versioned_json(&json).has(Feature::HeadphoneSurround));
 }
 
 #[test]
@@ -1198,6 +1296,71 @@ fn wifi_keepawake_version_round_trips_and_is_capability_gated() {
 }
 
 #[test]
+fn numbered_input_needs_its_serverinfo_version() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let absent = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert_eq!(
+        absent.availability(Feature::InputRepeat),
+        Availability::Unsupported(None)
+    );
+    let with = |value: &str| {
+        let field = format!("<InputRepeatVersion>{value}</InputRepeatVersion></root>");
+        HostCapabilities::from_server_info_xml(&xml.replace("</root>", &field)).unwrap()
+    };
+    let offered = with("1");
+    assert!(offered.has(Feature::InputRepeat));
+    let restored = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
+    assert_eq!(restored, offered);
+    for bad in ["0", "-1", "bad", ""] {
+        assert!(!with(bad).has(Feature::InputRepeat), "{bad}");
+    }
+}
+
+#[test]
+fn screen_change_needs_exactly_the_version_this_client_speaks() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let with = |version: &str| {
+        let field = format!("<ScreenChangeVersion>{version}</ScreenChangeVersion></root>");
+        HostCapabilities::from_server_info_xml(&xml.replace("</root>", &field)).unwrap()
+    };
+    let offered = with("1");
+    assert!(offered.has(Feature::ScreenChange));
+    let json = offered.to_versioned_json().unwrap();
+    let restored = HostCapabilities::from_versioned_json(&json);
+    assert_eq!(restored, offered);
+    assert!(restored.has(Feature::ScreenChange));
+    assert_eq!(
+        with("2").availability(Feature::ScreenChange),
+        Availability::Unsupported(Some(Reason::UpdateHost))
+    );
+    for bad in ["0", "-1", "bad", "", "65536"] {
+        assert_eq!(
+            with(bad).availability(Feature::ScreenChange),
+            Availability::Unsupported(None),
+            "{bad:?}"
+        );
+    }
+    // A host without the field, now or in what an older Nightjar stored.
+    let absent = HostCapabilities::from_server_info_xml(xml).unwrap();
+    let older = json
+        .replace(",\"screenChangeVersion\":1", "")
+        .replace("\"screenChangeVersion\":1,", "");
+    assert!(!older.contains("screenChangeVersion"));
+    for caps in [absent, HostCapabilities::from_versioned_json(&older)] {
+        assert_eq!(
+            caps.availability(Feature::ScreenChange),
+            Availability::Unsupported(None)
+        );
+    }
+    assert_eq!(
+        HostCapabilities::UNKNOWN.availability(Feature::ScreenChange),
+        Availability::Unknown
+    );
+}
+
+#[test]
 fn privacy_curtain_monitor_switch_and_dvr_download_are_capability_gated_with_view_or_launch() {
     let xml =
         include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
@@ -1212,6 +1375,7 @@ fn privacy_curtain_monitor_switch_and_dvr_download_are_capability_gated_with_vie
     for (feature, wire_name) in [
         (Feature::PrivacyCurtain, r#""session.privacy_curtain""#),
         (Feature::MonitorSwitch, r#""session.monitor_switch""#),
+        (Feature::FrameGeneration, r#""session.frame_generation""#),
         (Feature::DvrDownload, r#""stream.dvr.download""#),
     ] {
         // Before GET /capabilities answers, native features stay Unknown (never Supported).
@@ -1257,11 +1421,40 @@ fn privacy_curtain_monitor_switch_and_dvr_download_are_capability_gated_with_vie
         for feature in [
             Feature::PrivacyCurtain,
             Feature::MonitorSwitch,
+            Feature::FrameGeneration,
             Feature::DvrDownload,
             Feature::WorkstationAgent,
         ] {
             assert_eq!(other.availability(feature), Availability::NEVER);
         }
+    }
+}
+
+#[test]
+fn game_updates_are_capability_gated_with_launch() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let native = |features: &str, launch: bool| -> NativeCapabilities {
+        serde_json::from_str(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"8.0.2","unique_id":"rl"}},"features":[{features}],"permissions":{{"list":true,"view":true,"launch":{launch},"host_control":false}}}}"#
+        ))
+        .unwrap()
+    };
+    let host = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert_eq!(
+        host.availability(Feature::GameUpdates),
+        Availability::Unknown
+    );
+    let offered = host.with_native(&native(r#""library.updates""#, true));
+    assert!(offered.has(Feature::GameUpdates));
+    let cached = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
+    assert_eq!(cached, offered);
+    for (features, launch) in [(r#""library.updates""#, false), (r#""library""#, true)] {
+        assert_eq!(
+            host.with_native(&native(features, launch))
+                .availability(Feature::GameUpdates),
+            Availability::NEVER
+        );
     }
 }
 

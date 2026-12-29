@@ -26,10 +26,13 @@ pub enum Outcome {
     Failed,
 }
 
-/// Genres, themes, ratings, synopsis, release info and time to beat from IGDB.
+/// A game's public facts. Older records and records without a Steam store id come from IGDB.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
-    /// IGDB's name for the game.
+    /// Also used to check the identity of cached Steam store facts before displaying them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_id: Option<u32>,
+    /// The provider's name for the game.
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -226,6 +229,26 @@ impl Record {
             super::job::Art::Logo => self.logo.as_deref(),
         }
     }
+}
+
+/// The most the looked-up pictures kept on disk may take, in bytes.
+pub const IMAGES_BUDGET: u64 = 512 << 20;
+
+/// Which of `files`, each with when it was last used and its size, go once they take more than `budget`
+/// bytes: the longest unused first, down to seven eighths of it, so the next picture does not start over.
+pub fn past_budget<T, U: Ord>(mut files: Vec<(T, U, u64)>, budget: u64) -> Vec<T> {
+    let mut total: u64 = files.iter().map(|f| f.2).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    let room = budget - budget / 8;
+    let gone = files.into_iter().take_while(|f| {
+        let over = total > room;
+        total = total.saturating_sub(f.2);
+        over
+    });
+    gone.map(|f| f.0).collect()
 }
 
 /// The file name an image URL is kept under: a stable hash of the URL in hex, with the URL's

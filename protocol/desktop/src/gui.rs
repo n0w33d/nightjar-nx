@@ -4,6 +4,7 @@
 
 mod ime;
 mod overlay_bounds;
+mod screen;
 mod stage;
 
 use std::collections::HashMap;
@@ -180,17 +181,13 @@ impl Scale {
     pub fn of(window: *mut SDL_Window) -> Self {
         let (mut w, mut h) = (0, 0);
         // SAFETY: a live window.
-        let (display, density) = unsafe {
+        let density = unsafe {
             SDL_GetWindowSize(window, &mut w, &mut h);
-            (
-                SDL_GetWindowDisplayScale(window),
-                SDL_GetWindowPixelDensity(window),
-            )
+            SDL_GetWindowPixelDensity(window)
         };
         let density = if density > 0.0 { density } else { 1.0 };
-        let pixels_per_point = if display > 0.0 { display } else { density };
         Self {
-            pixels_per_point,
+            pixels_per_point: screen::system_scale(window) / screen::enlarged(window),
             density,
             size: Vec2::new(w.max(0) as f32, h.max(0) as f32),
         }
@@ -213,33 +210,6 @@ impl Scale {
     pub fn point(&self, x: f32, y: f32) -> Pos2 {
         let f = self.density / self.pixels_per_point;
         Pos2::new(x * f, y * f)
-    }
-}
-
-/// The monitor's size in egui points (the OS scale divided out): Auto's zoom follows it, and it
-/// is read every frame, so docking or undocking changes the zoom without a restart.
-fn monitor_size(window: *mut SDL_Window, scale: &Scale) -> Option<Vec2> {
-    // SAFETY: a live window; the mode pointer is owned by SDL.
-    unsafe {
-        let mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-        if mode.is_null() {
-            return None;
-        }
-        let mode = &*mode;
-        let density = if mode.pixel_density > 0.0 {
-            mode.pixel_density
-        } else {
-            1.0
-        };
-        let points = if scale.pixels_per_point > 0.0 {
-            scale.pixels_per_point
-        } else {
-            1.0
-        };
-        Some(Vec2::new(
-            mode.w.max(0) as f32 * density / points,
-            mode.h.max(0) as f32 * density / points,
-        ))
     }
 }
 
@@ -273,6 +243,7 @@ fn key_of(code: SDL_Keycode) -> Option<Key> {
         SDLK_INSERT => Key::Insert,
         SDLK_F1 => Key::F1,
         SDLK_F2 => Key::F2,
+        SDLK_F6 => Key::F6,
         SDLK_F10 => Key::F10,
         SDLK_F11 => Key::F11,
         SDLK_EQUALS => Key::Equals,
@@ -381,47 +352,65 @@ fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
 }
 
 impl Gui {
-    /// Sizes the stream overlay pass for the current window and Control Center scale: while the
-    /// Control Center is open with its own scale (`control_center_scale != 0`), that scale applies
-    /// without resizing the stream or launcher; otherwise `ui_zoom` (including Auto for the active
-    /// display mode) applies.
+    /// Sizes the stream overlay pass for the current window: at `center` percent while the Control
+    /// Center is open, which has a size of its own and scales neither the stream nor the launcher,
+    /// otherwise at `ui_zoom` (including Auto for the active display mode).
     pub(crate) fn follow_overlay_zoom(
         &self,
         window: *mut SDL_Window,
-        menu_visible: bool,
         ui_zoom: u32,
-        control_center_scale: u32,
+        center: Option<f32>,
     ) -> f32 {
-        let zoom = if (menu_visible && control_center_scale != 0) || ui_zoom != 0 {
-            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
-                menu_visible,
-                ui_zoom,
-                control_center_scale,
-                None,
-                1.0,
-            ) as f32
-                / 100.0
-        } else {
-            let scale = Scale::of(window);
-            let height = monitor_size(window, &scale).map(|size| size.y);
-            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
-                menu_visible,
-                ui_zoom,
-                control_center_scale,
-                height,
-                scale.pixels_per_point,
-            ) as f32
-                / 100.0
-        };
+        use nightjar_desktop_ui::ui::viewport_scale;
+        let percent = center.unwrap_or_else(|| {
+            let percent = if ui_zoom != 0 {
+                viewport_scale::zoom_percent(ui_zoom, None, 1.0)
+            } else {
+                let height = screen::monitor_size(window).map(|size| size.y);
+                viewport_scale::zoom_percent(ui_zoom, height, screen::system_scale(window))
+            };
+            viewport_scale::fitted(percent, || {
+                let scale = Scale::of(window);
+                Some(scale.point(scale.size.x, scale.size.y).to_vec2())
+            }) as f32
+        });
+        let zoom = percent / 100.0;
         if (self.ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             self.ctx.set_zoom_factor(zoom);
         }
         zoom
     }
 
+    pub(crate) fn overlay_screen(
+        window: *mut SDL_Window,
+        scale: Scale,
+    ) -> nightjar_desktop_ui::ui::viewport_scale::Screen {
+        nightjar_desktop_ui::ui::viewport_scale::Screen {
+            height_points: screen::monitor_size(window).map(|size| size.y),
+            os_scale: screen::system_scale(window),
+            pixels_per_point: scale.pixels_per_point,
+            inches: screen::diagonal(window),
+            touch: crate::startup::has_touch_screen(),
+            game_mode: crate::handheld::gamescope(),
+        }
+    }
+
+    /// What the sizes of the performance overlay and the Control Center follow on this window's screen.
+    pub(crate) fn overlay_size_on(
+        &self,
+        window: *mut SDL_Window,
+        ui_zoom: u32,
+    ) -> nightjar_policy::overlay::SizeOn {
+        use nightjar_desktop_ui::ui::viewport_scale;
+        let scale = Scale::of(window);
+        let screen = Self::overlay_screen(window, scale);
+        let window = scale.point(scale.size.x, scale.size.y).to_vec2();
+        viewport_scale::overlay_for_window(ui_zoom, &screen, Some(window))
+    }
+
     pub fn new() -> Self {
         let ctx = egui::Context::default();
-        // The UI zoom is ours (85-250 % steps, saved in the settings); egui's own Ctrl+=/-/0 would
+        // The UI zoom is ours (85-400 % steps, saved in the settings); egui's own Ctrl+=/-/0 would
         // zoom outside those steps and never be saved.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
@@ -517,6 +506,15 @@ impl Gui {
             }
         }
         self.cancel_pointer_buttons(held, None);
+    }
+
+    /// The launcher after a stream. The game took the release of what was pressed over it, such as
+    /// the Enter that closed the Control Center: egui must not go on taking that key as held.
+    pub(crate) fn launcher_after_stream(&mut self, focused: bool) {
+        self.set_launcher_focus(false);
+        if focused {
+            self.set_launcher_focus(true);
+        }
     }
 
     const MOUSE_BUTTONS: [PointerButton; 3] = [
@@ -705,6 +703,15 @@ impl Gui {
     ) -> Result<(), String> {
         self.a11y = Some(crate::a11y::Accessibility::attach(window, wake)?);
         Ok(())
+    }
+
+    /// iPhone and iPad, once a turn of the main loop (`Accessibility::follow`).
+    #[cfg(target_os = "ios")]
+    pub fn follow_screen_reader(&mut self, window: *mut SDL_Window) {
+        let readable = self.readable;
+        if let Some(a11y) = &mut self.a11y {
+            a11y.follow(window, readable);
+        }
     }
 
     /// The launcher and a stream's menu are read to screen readers; a stream's frames without its
@@ -993,6 +1000,18 @@ impl Gui {
                 | SDL_EVENT_FINGER_UP
                 | SDL_EVENT_FINGER_CANCELED => {
                     let f = event.tfinger;
+                    // The Mac trackpad is already a mouse here. Its raw contacts belong to streams.
+                    // For an unknown touch ID SDL checks the video driver's ResetTouch callback.
+                    // Standalone events (including the GUI tests) may have no video driver.
+                    #[cfg(target_os = "macos")]
+                    if SDL_WasInit(SDL_INIT_VIDEO) != 0
+                        && matches!(
+                            SDL_GetTouchDeviceType(f.touchID),
+                            SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE | SDL_TOUCH_DEVICE_INDIRECT_RELATIVE
+                        )
+                    {
+                        return false;
+                    }
                     let at = point(f.x * scale.size.x, f.y * scale.size.y);
                     if self.tapping == Some(f.fingerID.0) {
                         match kind {
@@ -1120,7 +1139,7 @@ impl Gui {
                         }
                         // A key held since the game presses nothing that comes up under it.
                         // Typed spaces arrive as text.
-                        if !(k.repeat && matches!(key, Key::Enter | Key::Space)) {
+                        if !(k.repeat && matches!(key, Key::Enter | Key::Space | Key::Escape)) {
                             self.events.push(Event::Key {
                                 key,
                                 physical_key: None,
@@ -1193,7 +1212,7 @@ impl Gui {
         ui: impl FnMut(&mut egui::Ui),
     ) -> egui::FullOutput {
         let scale = Scale::of(window);
-        let monitor = monitor_size(window, &scale);
+        let monitor = screen::monitor_size(window);
         let (mut w, mut h) = (0, 0);
         // SAFETY: a live renderer.
         unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
@@ -1229,15 +1248,19 @@ impl Gui {
             max_texture_side: Some(max_texture_side),
             ..Default::default()
         };
+        // At 100 %: the size a larger Interface size step is measured against.
+        let inner = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32) / native);
         if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
             viewport.native_pixels_per_point = Some(native);
             viewport.monitor_size = monitor;
+            viewport.inner_rect = Some(inner);
         } else {
             input.viewports.insert(
                 egui::ViewportId::ROOT,
                 egui::ViewportInfo {
                     native_pixels_per_point: Some(native),
                     monitor_size: monitor,
+                    inner_rect: Some(inner),
                     focused: Some(self.focused),
                     ..Default::default()
                 },
@@ -1372,21 +1395,7 @@ impl Gui {
         let (mut w, mut h) = (0, 0);
         // SAFETY: a live renderer and two live integers.
         unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
-        // Only tvOS needs the current logical window size to compute the
-        // drawable scale. On other platforms density is only a fallback.
-        #[cfg(target_os = "tvos")]
         let scale = Scale::of(window).for_output(w);
-        #[cfg(not(target_os = "tvos"))]
-        // SAFETY: the live SDL window being rendered on the main thread.
-        let scale = unsafe {
-            let display = SDL_GetWindowDisplayScale(window);
-            if display > 0.0 {
-                display
-            } else {
-                let density = SDL_GetWindowPixelDensity(window);
-                if density > 0.0 { density } else { 1.0 }
-            }
-        };
         ((w, h), scale * self.ctx.zoom_factor())
     }
 
@@ -1674,7 +1683,7 @@ mod dda37_cache_tests {
         assert_eq!(theme::look(), theme::Look::Night);
 
         // Fixed Control Center scale (130%) or UI zoom (150%) never queries a window/display.
-        let cc_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), true, 0, 130);
+        let cc_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), 0, Some(130.0));
         assert!((cc_zoom - 1.30).abs() < 1e-4);
         gui.ctx
             .run_ui(egui::RawInput::default(), |_| {})
@@ -1682,7 +1691,7 @@ mod dda37_cache_tests {
             .clear();
         assert!((gui.ctx.zoom_factor() - 1.30).abs() < 1e-4);
 
-        let fixed_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), false, 150, 0);
+        let fixed_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), 150, None);
         assert!((fixed_zoom - 1.50).abs() < 1e-4);
         gui.ctx
             .run_ui(egui::RawInput::default(), |_| {})

@@ -132,7 +132,8 @@ fn a_saved_chord_replaces_the_built_in_with_the_same_keys() {
             "start_menu",
             "show_desktop",
             "game_bar",
-            "record_that"
+            "record_that",
+            "security_screen"
         ]
     );
     for built_in in BUILT_INS {
@@ -149,7 +150,8 @@ fn a_saved_chord_replaces_the_built_in_with_the_same_keys() {
             "start_menu",
             "show_desktop",
             "game_bar",
-            "record_that"
+            "record_that",
+            "security_screen"
         ]
     );
     let keys = |id: &str| BUILT_INS.iter().find(|b| b.id == id).unwrap().keys;
@@ -312,7 +314,8 @@ fn every_hotkey_has_a_default_and_no_client_binds_a_chord_twice() {
             "fetch_clipboard",
             "fullscreen",
             "minimize",
-            "pc_keyboard"
+            "pc_keyboard",
+            "system_keys"
         ]
     );
     assert_eq!(
@@ -327,6 +330,7 @@ fn every_hotkey_has_a_default_and_no_client_binds_a_chord_twice() {
             "send_clipboard",
             "fetch_clipboard",
             "pc_keyboard",
+            "system_keys",
             "cursor"
         ]
     );
@@ -376,6 +380,12 @@ fn old_android_chords_still_work_there_and_give_way_to_a_new_chord() {
         hotkey_at(&desktop, CTRL_ALT_SHIFT, u16::from(b'K')),
         Some(("pc_keyboard", false))
     );
+    for bound in [&desktop, &android] {
+        assert_eq!(
+            hotkey_at(bound, CTRL_ALT_SHIFT, u16::from(b'G')),
+            Some(("system_keys", false))
+        );
+    }
     // Exactly the chord's modifiers: Ctrl+Alt alone, or with Windows held too, reaches the PC.
     assert_eq!(hotkey_at(&desktop, 0x06, u16::from(b'Q')), None);
     assert_eq!(hotkey_at(&desktop, 0x0F, u16::from(b'Q')), None);

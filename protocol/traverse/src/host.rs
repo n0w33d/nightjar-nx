@@ -118,6 +118,9 @@ struct DeviceState {
     /// When a fresh record of the device last named this host's session.
     heard: Option<Millis>,
     answered: Option<[u8; 16]>,
+    /// The session whose record from the future was reported ([`HostService::clock_differs`]):
+    /// nodes keep that record for hours, also once the clock is right.
+    from_future: Option<[u8; 16]>,
 }
 
 /// How often a device's record is looked for: more often while it is trying to connect, or was
@@ -186,6 +189,7 @@ struct Shared {
     config: HostConfig,
     session: [u8; 16],
     devices: Mutex<Vec<DeviceState>>,
+    network_tags: RwLock<HashSet<[u8; 8]>>,
     /// Read for every datagram, written when a path starts or ends.
     tunnels: RwLock<Tunnels>,
     /// Incremented under `tunnels.write()` on every mutation so the single receive thread
@@ -262,6 +266,7 @@ impl HostService {
             config,
             session: crate::crypto::random(),
             devices: Mutex::new(Vec::new()),
+            network_tags: RwLock::new(HashSet::new()),
             tunnels: RwLock::new(HashMap::new()),
             tunnels_version: AtomicU64::new(0),
             outer_routes: RwLock::new(Vec::new()),
@@ -277,6 +282,33 @@ impl HostService {
         let handling = Arc::downgrade(&shared);
         node.set_handler(Box::new(move |datagram, from| {
             if let Some(shared) = handling.upgrade() {
+                if crate::overlay::is_virtual(from) && datagram.starts_with(b"RLN1") {
+                    let reply = {
+                        let devices = shared.devices.lock().unwrap();
+                        let allowed = shared.network_tags.read().unwrap();
+                        devices
+                            .iter()
+                            .filter(|device| allowed.contains(&device.tag))
+                            .find_map(|device| {
+                                crate::overlay::answer(
+                                    datagram,
+                                    &device.keys,
+                                    shared.session,
+                                    shared.config.ports,
+                                )
+                            })
+                    };
+                    if let Some(reply) = reply {
+                        shared.node.send(from, &reply);
+                    }
+                    return;
+                }
+                if crate::overlay::is_virtual(from)
+                    && !wire::tag(datagram)
+                        .is_some_and(|tag| shared.network_tags.read().unwrap().contains(&tag))
+                {
+                    return;
+                }
                 HostService { shared }.receive_cached(datagram, from);
             }
         }));
@@ -288,7 +320,12 @@ impl HostService {
         Ok(service)
     }
 
-    /// The host session nonce, which `/internet-play/v1` also hands a device on the LAN.
+    /// Admit paired tunnel packets from configured private networks.
+    pub fn listen_on_networks(&self) {
+        crate::overlay::listen(&self.shared.node);
+    }
+
+    /// The host session nonce, also supplied over paired HTTPS.
     pub fn session(&self) -> [u8; 16] {
         self.shared.session
     }
@@ -300,6 +337,12 @@ impl HostService {
 
     /// The devices that have a secret; others' paths close.
     pub fn set_devices(&self, devices: Vec<Device>) {
+        self.set_devices_with_networks(devices, &[]);
+    }
+
+    /// A subset of the rendezvous devices can use the app's own memberships.
+    /// Invites and guests never enter this list, even if they know a provider address.
+    pub fn set_devices_with_networks(&self, devices: Vec<Device>, members: &[String]) {
         let mut states = self.shared.devices.lock().unwrap();
         let mut next = Vec::with_capacity(devices.len());
         for device in devices {
@@ -319,10 +362,16 @@ impl HostService {
                         polling: false,
                         heard: None,
                         answered: None,
+                        from_future: None,
                     });
                 }
             }
         }
+        *self.shared.network_tags.write().unwrap() = next
+            .iter()
+            .filter(|d| members.contains(&d.device.id))
+            .map(|d| d.tag)
+            .collect();
         *states = next;
         let tags: Vec<[u8; 8]> = states.iter().map(|state| state.tag).collect();
         drop(states);
@@ -463,6 +512,21 @@ impl HostService {
             .lock()
             .unwrap()
             .insert(peer.tag, entry);
+    }
+
+    /// Notes that `peer` was turned away for its clock, `time` while this PC has `now`: neither side
+    /// could tell why otherwise. The limit itself stays, or a captured request could be replayed.
+    fn clock_differs(&self, peer: &Peer, now: u64, time: u64) {
+        let minutes = now.abs_diff(time).div_ceil(60);
+        let apart = match minutes {
+            0..120 => format!("{minutes} minutes"),
+            120..2880 => format!("{} hours", minutes / 60),
+            _ => format!("{} days", minutes / 1440),
+        };
+        self.path_error(peer, format!(
+            "the clocks of {} and this PC are {apart} apart: set the right time on both, then connect again",
+            peer.device.name
+        ));
     }
 
     pub(super) fn clear_receive_cache(&self) {
@@ -807,9 +871,14 @@ impl HostService {
         if !opened.payload.is_empty() && stamp.is_none() {
             return;
         }
+        let now = unix_now();
         if let Some(time) = stamp
-            && unix_now().abs_diff(time) > record::CLIENT_FRESH_SECONDS
+            && now.abs_diff(time) > record::CLIENT_FRESH_SECONDS
         {
+            // With a path open its clock was right: this one is a replay.
+            if replacing.is_none() {
+                self.clock_differs(&peer, now, time);
+            }
             return;
         }
         if let Some(current) = replacing {

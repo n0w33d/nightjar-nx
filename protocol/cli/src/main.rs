@@ -33,8 +33,8 @@ use nightjar_core::timing_record as record;
 
 use report::{distribution, IdrProbe, Measurements};
 use rubylight_protocol::control::{
-    HostTimingRequest, LinkNoticeRequest, CLOCK_SYNC_MESSAGE_TYPE, HOST_TIMING_MESSAGE_TYPE,
-    LINK_NOTICE_MESSAGE_TYPE,
+    HostTimingRequest, LinkNoticeRequest, SlowerGames, CLOCK_SYNC_MESSAGE_TYPE,
+    HOST_TIMING_MESSAGE_TYPE, LINK_NOTICE_MESSAGE_TYPE,
 };
 
 use harness::*;
@@ -393,24 +393,23 @@ fn run() -> i32 {
     let c = &state.counters;
     // With a timing CSV, ask for host timing reports and probe the clock offset four times a
     // second, when the host announced them.
-    let announced = |message_type| {
-        state.record.is_some()
-            && session
-                .outcome()
-                .host_control_messages
-                .contains(&message_type)
+    let listed = |message_type| {
+        session
+            .outcome()
+            .host_control_messages
+            .contains(&message_type)
     };
-    if announced(HOST_TIMING_MESSAGE_TYPE) {
+    let announced = |message_type| state.record.is_some() && listed(message_type);
+    if listed(HOST_TIMING_MESSAGE_TYPE) {
+        // Each picture once, also of a steady game at half the rate: a measurement counts the
+        // game's own pictures, with or without a CSV.
         let _ = session.send(ClientMessage::HostTimingRequest(HostTimingRequest {
-            enabled: true,
+            enabled: state.record.is_some(),
+            slower_games: SlowerGames::Even,
         }));
     }
     // The host's notice that it lowered the bitrate for the network is printed, with or without a CSV.
-    if session
-        .outcome()
-        .host_control_messages
-        .contains(&LINK_NOTICE_MESSAGE_TYPE)
-    {
+    if listed(LINK_NOTICE_MESSAGE_TYPE) {
         let _ = session.send(ClientMessage::LinkNoticeRequest(LinkNoticeRequest {
             enabled: true,
         }));
@@ -432,7 +431,7 @@ fn run() -> i32 {
                 while !stop.load(Ordering::Relaxed) {
                     sent.send(&input, step, 0);
                     step = -step;
-                    std::thread::sleep(period);
+                    wait_unless_stopped(period, &stop);
                 }
             })
         });
@@ -507,14 +506,16 @@ fn run() -> i32 {
         }
         std::thread::sleep(Duration::from_millis(if clock_sync { 50 } else { 100 }));
     }
+    // Before the input threads end: their ending is no part of the measurement.
+    let seconds = (clock::ms() - started) / 1000.0;
     mouse_stop.store(true, Ordering::Relaxed);
     if let Some(mouse) = mouse {
+        mouse.thread().unpark();
         let _ = mouse.join();
     }
     if let Some(look) = look {
         let _ = look.join();
     }
-    let seconds = (clock::ms() - started) / 1000.0;
     let premature =
         c.ended.load(Ordering::SeqCst) || (duration != 0 && seconds < duration as f64 * 0.98);
     session.stop();
@@ -709,6 +710,19 @@ fn run() -> i32 {
         && (!state.options.audio_tone || audio.peak > 0.01)
         && (env("BUTTERPOLLO_TEST_REQUIRE_PICTURE").is_none() || detailed > 0);
     i32::from(!passed)
+}
+
+/// Sleeps for `period`, or until `stop` is set and the thread unparked: a slow mouse rate leaves
+/// minutes between moves.
+fn wait_unless_stopped(period: Duration, stop: &AtomicBool) {
+    let start = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let left = period.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::park_timeout(left);
+    }
 }
 
 #[cfg(test)]

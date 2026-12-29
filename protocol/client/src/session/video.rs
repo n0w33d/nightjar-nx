@@ -6,7 +6,8 @@
 //! `VideoDepacketizer.c` (GPL-3.0, Cameron Gutman and contributors).
 //! Modified 2026-12-21 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
 //! to document the padded Wi-Fi return packet, and 2026-12-22 to repeat a lost recovery request
-//! while only Wi-Fi keep-awake packets arrive.
+//! while only Wi-Fi keep-awake packets arrive. On 2026-12-24, publish packet-only changes
+//! without taking the statistics lock.
 
 mod queue;
 mod refresh;
@@ -34,7 +35,7 @@ use sink::{Direct, Sink};
 use super::net::{self, NextSocket, PingHandle, Pinger, REBIND_WAIT};
 use super::shared::{JoinOutcome, TEARDOWN_JOIN_BUDGET, join_bounded, join_bounded_outcome};
 use super::trace::{PacketTrace, Stream};
-use super::{DecodeStatus, Shared, VideoDecoder, error, now_us};
+use super::{DecodeStatus, Shared, Timeline, VideoDecoder, error, now_us};
 use crate::control::driver::ControlHandle;
 #[cfg(test)]
 use crate::video::Frame;
@@ -99,9 +100,15 @@ pub(super) struct ReanchorState {
 /// State the receive thread, the decoder thread and the control thread share.
 pub struct VideoShared {
     pub receiver: Mutex<VideoReceiver>,
-    /// The receiver's counters, published after each datagram and decode so that reading the
-    /// stream's statistics needs no receiver lock.
-    pub stats: Mutex<crate::video::VideoStats>,
+    /// The receiver publishes changes after each batch without making readers lock the receiver.
+    /// Only the packet count can advance independently, read it through `stats` or `try_stats`.
+    stats: Mutex<VideoStats>,
+    packets_received: AtomicU64,
+    /// A single atomic snapshot for presentation. Even (0, 0) is a valid pair after wrap.
+    #[cfg(any(windows, target_os = "linux"))]
+    incoming_video: AtomicU64,
+    #[cfg(any(windows, target_os = "linux"))]
+    has_incoming_video: AtomicBool,
     pub queue: FrameQueue,
     pub counters: VideoCounters,
     /// `receivedFullFrame`: a key frame was reassembled.
@@ -113,6 +120,8 @@ pub struct VideoShared {
     pub(super) reanchor: Mutex<ReanchorState>,
     /// Lock-free mirror of `reanchor.gate.is_holding()` so clean streams pay zero mutex overhead.
     pub(super) reanchor_active: AtomicBool,
+    /// The launch that ends with this stream's first frame, and where its line is logged.
+    launch: Option<(Arc<Timeline>, Arc<Shared>)>,
 }
 
 impl VideoShared {
@@ -121,11 +130,38 @@ impl VideoShared {
         Self::with_queue_bound(receiver, DECODE_UNIT_QUEUE_BOUND)
     }
 
+    /// Logs `launch` once the decoder took the first frame.
+    pub(super) fn with_launch(mut self, launch: Arc<Timeline>, session: Arc<Shared>) -> Self {
+        self.launch = Some((launch, session));
+        self
+    }
+
+    /// Hands a frame to the decoder with `submit`, and counts it.
+    pub(super) fn submitted<T>(&self, submit: impl FnOnce() -> T) -> T {
+        let earlier = self.counters.submitted.fetch_add(1, Ordering::Relaxed);
+        let Some((timeline, session)) = self.launch.as_ref().filter(|_| earlier == 0) else {
+            return submit();
+        };
+        let status = timeline.step("first decode", submit);
+        if let Some((total, steps)) = timeline.finish() {
+            session.log(&format!(
+                "Launch timing: the decoder took the first frame after {total} ms (step=start+duration in ms): {steps}"
+            ));
+        }
+        status
+    }
+
     /// With a decode-unit queue of at most [`decode_queue_bound`]`(bound)` frames.
     pub fn with_queue_bound(receiver: VideoReceiver, bound: usize) -> Self {
-        let initial_drops = receiver.stats().frame_drops;
+        let stats = receiver.stats();
+        let initial_drops = stats.frame_drops;
         Self {
-            stats: Mutex::new(receiver.stats()),
+            stats: Mutex::new(stats),
+            packets_received: AtomicU64::new(stats.packets_received),
+            #[cfg(any(windows, target_os = "linux"))]
+            incoming_video: AtomicU64::new(0),
+            #[cfg(any(windows, target_os = "linux"))]
+            has_incoming_video: AtomicBool::new(false),
             receiver: Mutex::new(receiver),
             queue: FrameQueue::with_bound(bound),
             counters: VideoCounters::default(),
@@ -137,7 +173,56 @@ impl VideoShared {
                 losses: std::collections::VecDeque::new(),
             }),
             reanchor_active: AtomicBool::new(false),
+            launch: None,
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn incoming_video_timestamp(&self) -> Option<(u32, u32)> {
+        if !self.has_incoming_video.load(Ordering::Acquire) {
+            return None;
+        }
+        let pair = self.incoming_video.load(Ordering::Relaxed);
+        Some(((pair >> 32) as u32, pair as u32))
+    }
+
+    /// The receive thread is the sole publisher. An ordinary batch within a frame changes
+    /// only the packet count. Publish that count under the lock whenever anything else changes,
+    /// so a reader holding the lock cannot pair it with the wrong frame or loss counters.
+    fn publish_stats(&self, stats: VideoStats, previous: &mut Option<VideoStats>) {
+        if let Some(last) = previous {
+            let packets = std::mem::replace(&mut last.packets_received, stats.packets_received);
+            if *last == stats {
+                if packets != stats.packets_received {
+                    self.packets_received
+                        .store(stats.packets_received, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+        self.counters
+            .decoder_drops
+            .store(stats.decoder_drops, Ordering::Relaxed);
+        let mut published = lock(&self.stats);
+        *published = stats;
+        self.packets_received
+            .store(stats.packets_received, Ordering::Relaxed);
+        *previous = Some(stats);
+    }
+
+    fn snapshot(&self, published: MutexGuard<'_, VideoStats>) -> VideoStats {
+        VideoStats {
+            packets_received: self.packets_received.load(Ordering::Relaxed),
+            ..*published
+        }
+    }
+
+    pub(super) fn stats(&self) -> VideoStats {
+        self.snapshot(lock(&self.stats))
+    }
+
+    pub(super) fn try_stats(&self) -> Option<VideoStats> {
+        self.stats.try_lock().ok().map(|stats| self.snapshot(stats))
     }
 
     /// Checks whether `frame` may be submitted to the decoder under [`Self::reanchor`].
@@ -647,7 +732,7 @@ fn receive_thread(
                 .as_mut()
                 .is_some_and(|d| d.send_held(&shared, &mut signals));
             if shared.reanchor_active.load(Ordering::Acquire) {
-                let drops = lock(&shared.stats).frame_drops;
+                let drops = shared.stats().frame_drops;
                 if shared.reanchor_poll(drops, false, None, None) && !decoder_requested {
                     signals.push(VideoSignal::RequestIdr);
                 }
@@ -681,6 +766,9 @@ fn receive_thread(
                 "Received first video packet after {} ms",
                 waiting_since.elapsed().as_millis()
             ));
+            if let Some((timeline, _)) = &shared.launch {
+                timeline.mark("first packet");
+            }
             Instant::now()
         });
         if !shared.key_frame.load(Ordering::Relaxed) && first.elapsed() >= FIRST_FRAME_TIMEOUT {
@@ -926,14 +1014,7 @@ fn receive_batch_stamped_inner(
             {
                 signals.push(VideoSignal::RequestIdr);
             }
-            if *last_published_stats != Some(stats) {
-                shared
-                    .counters
-                    .decoder_drops
-                    .store(stats.decoder_drops, Ordering::Relaxed);
-                *lock(&shared.stats) = stats;
-                *last_published_stats = Some(stats);
-            }
+            shared.publish_stats(stats, last_published_stats);
         }
         // Outside the lock.
         let finished = next >= count && resume_at.is_none();
@@ -1075,8 +1156,7 @@ fn decode_loop(
             route_signals(&mut signals);
             continue;
         }
-        shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
-        let status = decoder.submit(&frame);
+        let status = shared.submitted(|| decoder.submit(&frame));
         let need_idr = status == DecodeStatus::NeedIdr;
         let decoded_idr = status == DecodeStatus::Ok
             && (std::mem::take(&mut skipped_idr) || frame.frame_type == FrameType::Idr);

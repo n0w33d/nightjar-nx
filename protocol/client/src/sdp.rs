@@ -174,6 +174,10 @@ pub struct StreamConfig {
     pub client_wireless: bool,
     /// Granted OS UDP video receive buffer in KiB (`x-rl-video[0].recvBufKiB`); 0 when unknown.
     pub recv_buf_kib: u32,
+    /// The rate x 100 the screen shows this stream at (`x-rl-video[0].screenRateX100`), only
+    /// where the platform told it; 0 when unknown. Lossless Scaling on the PC generates no more
+    /// frames than that. `client_refresh_rate_x100` can hold the stream's own rate instead.
+    pub screen_rate_x100: u32,
     /// CAPABILITY_* of the video decoder, with slices per frame in the top byte.
     pub video_capabilities: u32,
     /// CAPABILITY_* of the audio decoder.
@@ -205,6 +209,9 @@ pub struct StreamConfig {
     /// with that format, [`COLOR_RANGE_FULL`] and the host's
     /// [`hdr::DV_81_FULL_RANGE`](rubylight_protocol::hdr::DV_81_FULL_RANGE) offer flag.
     pub dolby_vision_full_range: bool,
+    /// This client can apply HDR10+ to the picture it unpacks from a packed 4:4:4 stream. The
+    /// ANNOUNCE asks for it only on a 10-bit packed stream whose host offers it.
+    pub packed_hdr10_plus: bool,
     /// The video FEC to ask a Foundation Sunshine host for in the ANNOUNCE
     /// ([`SdpParams::video_fec_percentage`]); Rubylight hosts take it at launch instead.
     pub video_fec: FecChoice,
@@ -248,6 +255,7 @@ impl Default for StreamConfig {
             pyrowave_pace_mbps: 0,
             client_wireless: false,
             recv_buf_kib: 0,
+            screen_rate_x100: 0,
             video_capabilities: 0,
             audio_capabilities: 0,
             audio_passthrough: 0,
@@ -259,6 +267,7 @@ impl Default for StreamConfig {
             pyrowave_row_order: false,
             hdr_format: 0,
             dolby_vision_full_range: false,
+            packed_hdr10_plus: false,
             video_fec: FecChoice::Host,
             fec_gf16: false,
             audio_pcm_format: None,
@@ -308,6 +317,8 @@ pub struct SdpParams<'a> {
     pub hdr_format: u8,
     /// The host's `DescribeInfo::hdr_formats`, its offer flags included.
     pub hdr_formats_offered: u8,
+    /// The DESCRIBE answer offered `a=x-rl-video.packed444Hdr10Plus:1`.
+    pub packed_hdr10_plus_offered: bool,
     /// The audio codec asked for (`x-rl-audio.codec`, one `audio_ext::CODEC_*` bit); 0 sends
     /// nothing and streams Opus. Sent only when `audio_codecs_offered` has it.
     pub audio_codec: u8,
@@ -412,6 +423,8 @@ pub struct Sdp {
     pub color_range: i32,
     /// The description asks for a full-range Dolby Vision 8.1 stream.
     pub dolby_vision_full_range: bool,
+    /// The description asks for HDR10+ in its 10-bit packed 4:4:4 stream.
+    pub packed_hdr10_plus: bool,
     /// The description asks for controller speaker PCM (0x5602).
     pub ps_speaker_pcm: bool,
     /// The description selected single-PKCS#7 microphone framing (`x-rl-mic.framing:1`).
@@ -653,6 +666,10 @@ pub fn generate(p: &SdpParams<'_>) -> Sdp {
     if sunshine && c.recv_buf_kib > 0 {
         a.add(rubylight_protocol::video_packet::RECV_BUF_KIB_ATTRIBUTE, c.recv_buf_kib);
     }
+    // The screen's own rate, never a guess: without it a host goes by the stream's rate.
+    if sunshine && c.screen_rate_x100 > 0 {
+        a.add(rubylight_protocol::video_packet::SCREEN_RATE_X100_ATTRIBUTE, c.screen_rate_x100);
+    }
     // The 3.0 extensions, only when asked for and offered: a host without them never sees
     // the keys.
     if let Some(hdr_format) = hdr_format {
@@ -660,6 +677,13 @@ pub fn generate(p: &SdpParams<'_>) -> Sdp {
     }
     if dolby_vision_full_range {
         a.add(rubylight_protocol::hdr::FULL_RANGE_ANNOUNCE_ATTRIBUTE, 1);
+    }
+    let packed_hdr10_plus = c.packed_hdr10_plus
+        && p.packed_hdr10_plus_offered
+        && c.experimental_packed_444
+        && format & VIDEO_FORMAT_MASK_10BIT != 0;
+    if packed_hdr10_plus {
+        a.add(rubylight_protocol::packed444::HDR10_PLUS_ANNOUNCE_ATTRIBUTE, 1);
     }
     let rl_audio_codec = one_offered_bit(p.audio_codec, p.audio_codecs_offered);
     if let Some(codec) = rl_audio_codec {
@@ -814,6 +838,7 @@ pub fn generate(p: &SdpParams<'_>) -> Sdp {
         hdr_format: hdr_format.unwrap_or(0),
         color_range,
         dolby_vision_full_range,
+        packed_hdr10_plus,
         ps_speaker_pcm,
         mic_single_pkcs7,
         fec_gf16,

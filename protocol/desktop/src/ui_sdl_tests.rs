@@ -22,8 +22,8 @@ use nightjar_desktop_ui::ui::{
 
 use crate::hosts::Hosts;
 use crate::{
-    LaunchApp, animations_seen, hdr_wait_goes_on, hotkey_sdl, launch_target, read_list_for_launch,
-    unreadable_list, window_shown,
+    LaunchApp, animations_seen, hdr_wait_goes_on, hotkey_sdl, launch_target, picture_seen,
+    read_list_for_launch, unreadable_list, window_shown,
 };
 
 struct Page {
@@ -179,15 +179,97 @@ fn record(name: &str, paired: bool, _native: bool) -> HostRecord {
 }
 
 #[test]
+fn apple_page_links_wait_for_dialogs_and_draw_without_a_launch() {
+    use crate::apple_page_link::Destination;
+    use crate::config::Recent;
+    use nightjar_policy::console::{ClassicApp, ClassicApps, classic_library};
+
+    let mut page = Page::new(vec![HostRecord {
+        unique_id: "pc".into(),
+        server_certificate: Some("paired".into()),
+        ..Default::default()
+    }]);
+    let host = &mut page.hosts.list[0];
+    let host_id = host.id;
+    host.classic = Some(Arc::new(classic_library(
+        &ClassicApps {
+            apps: vec![ClassicApp {
+                id: 7,
+                name: "Game".into(),
+                uuid: "game".into(),
+                art_version: String::new(),
+            }],
+            ..Default::default()
+        },
+        None,
+    )));
+    let recents = [Recent {
+        host: "pc".into(),
+        install_id: "game".into(),
+        app_id: 7,
+        title: "Game".into(),
+        at: 1,
+    }];
+    let links = crate::link_channel::Inbox::default();
+    for (path, expected) in [
+        (
+            "continue",
+            Screen::Game {
+                host: host_id,
+                app: 7,
+            },
+        ),
+        ("games", Screen::AllGames),
+        ("pcs", Screen::Hosts),
+    ] {
+        let mut play = crate::open_play::OpenPlay::default();
+        page.l.ask(Dialog::ConfirmRemove {
+            host: host_id,
+            name: "PC".into(),
+        });
+        assert!(crate::apple_page_link::take_page_link(
+            &format!("rubylight://nightjar/{path}"),
+            false,
+            &links,
+            &mut play,
+            &mut page.l.dialog,
+        ));
+        assert!(
+            crate::play_link::take_waiting_link(&links, page.l.can_open_link(), || false).is_none()
+        );
+        page.l.dialog = Dialog::None;
+        let link =
+            crate::play_link::take_waiting_link(&links, page.l.can_open_link(), || false).unwrap();
+        let root = page.l.root();
+        let sources = [crate::console::Source::of(&page.hosts.list[0])];
+        let screen = Destination::parse(&link)
+            .unwrap()
+            .page(&sources, &recents, &[], root);
+        assert_eq!(screen, expected);
+        page.l.switch(root);
+        page.l.open(screen);
+        assert!(page.settle().into_iter().all(|command| !matches!(
+            command,
+            Command::Launch { .. }
+                | Command::LaunchUnasked { .. }
+                | Command::LaunchInputOnly { .. }
+                | Command::QuitAndLaunch { .. }
+        )));
+    }
+}
+
+#[test]
 fn the_controller_labels_follow_a_pad_connected_later() {
     use sdl3_sys::everything::*;
     let _sdl = nightjar_desktop_media::sdl::TEST_LOCK.lock().unwrap();
     let mut page = Page::new(Vec::new());
     page.ctx.enable_accesskit();
     page.size = vec2(1600.0, 9000.0);
+    // Off by default, and Off has no buttons to name.
+    let quit = crate::config::GamepadQuitCombo::StartSelectLbRb;
+    page.l.settings.gamepad_quit_combo = quit;
     page.press(egui::Key::F1);
     page.settle();
-    let quit = page.l.settings.gamepad_quit_combo;
     let row = |style: Style| {
         format!(
             "{}: {}",
@@ -284,6 +366,20 @@ fn animations_wait_while_the_window_is_away() {
     assert!(!animations_seen(SDL_WindowFlags(0)), "in the background");
     assert!(window_shown(SDL_WindowFlags(0)) && window_shown(SDL_WINDOW_OCCLUDED));
     assert!(!window_shown(SDL_WINDOW_MINIMIZED) && !window_shown(SDL_WINDOW_HIDDEN));
+}
+
+#[test]
+fn a_stream_is_seen_unless_its_window_is_away_or_covered() {
+    use sdl3_sys::everything::*;
+    let seen = picture_seen;
+    assert!(seen(SDL_WindowFlags(0)), "beside another window");
+    assert!(seen(SDL_WINDOW_INPUT_FOCUS));
+    for away in [SDL_WINDOW_MINIMIZED, SDL_WINDOW_HIDDEN] {
+        assert!(!seen(away));
+        assert!(!seen(away | SDL_WINDOW_INPUT_FOCUS));
+    }
+    assert!(!seen(SDL_WINDOW_OCCLUDED), "minimized under Wayland");
+    assert!(seen(SDL_WINDOW_OCCLUDED | SDL_WINDOW_INPUT_FOCUS), "played");
 }
 
 #[test]

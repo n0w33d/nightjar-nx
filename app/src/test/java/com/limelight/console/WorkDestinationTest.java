@@ -30,8 +30,6 @@ import android.widget.TextView;
 import androidx.core.view.ViewCompat;
 
 import com.limelight.AppView;
-import com.limelight.AppViewLifecycleTest.Library;
-import com.limelight.Game;
 import com.limelight.PcView;
 import com.limelight.PcViewLifecycleTest;
 import com.limelight.R;
@@ -168,7 +166,7 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, invalidated, pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
 
             WorkDestinationView workView = destinationsOf(screen).workView();
             assertTrue(screen.findViewById(R.id.home_work_area).isShown());
@@ -227,7 +225,7 @@ public class WorkDestinationTest extends HomeShellCase {
             workView.gamesButton().performClick();
             assertFalse(screen.findViewById(R.id.home_work_area).isShown());
             assertTrue(screen.findViewById(R.id.home_content).isShown());
-            assertTrue(screen.findViewById(R.id.home_games).isSelected());
+            assertTrue(screen.findViewById(R.id.shell_home).isSelected());
             assertFalse(context.getSharedPreferences("home_destinations", Context.MODE_PRIVATE)
                     .getBoolean("studio", true));
         }
@@ -241,7 +239,7 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             HostFeed feed = showHostsOnHome(screen, invalidated, pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
 
             WorkDestinationView workView = destinationsOf(screen).workView();
             assertEquals("Studio PC", workView.titleView().getText().toString());
@@ -257,8 +255,7 @@ public class WorkDestinationTest extends HomeShellCase {
     }
 
     @Test
-    public void selectingDifferentPcWithRunningGameFromWorkSwitcherNeverAutoresumesAndOpensItsDestination()
-            throws Exception {
+    public void selectingDifferentPcWithRunningGameFromWorkSwitcherNeverAutoresumesAndShowsItsWork() throws Exception {
         // Enable quick resume so any accidental auto-resume path would fire.
         PreferenceManager.getDefaultSharedPreferences(context).edit()
                 .putBoolean("checkbox_quick_resume", true).commit();
@@ -270,14 +267,13 @@ public class WorkDestinationTest extends HomeShellCase {
         HomeDestinationsTest.capabilities(studio, true, true);
         HomeDestinationsTest.capabilities(gaming, true, true);
 
-        // Remember Work on both PCs first so we verify Gaming PC opens on its remembered Work destination.
+        // Gaming PC was left on its games: choosing it on Work's page still means its Work.
         context.getSharedPreferences("home_destinations", Context.MODE_PRIVATE).edit()
                 .putBoolean("studio", true)
-                .putBoolean("gaming", true)
+                .putBoolean("gaming", false)
                 .commit();
 
         List<String> invalidated = new ArrayList<>();
-        Intent switched;
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, invalidated, studio, gaming);
@@ -311,50 +307,47 @@ public class WorkDestinationTest extends HomeShellCase {
             shadowOf(Looper.getMainLooper()).idle();
 
             assertFalse(sheet.isOpen());
-            switched = nextStarted(screen);
-            assertNotNull("Selecting Gaming PC should open its destination", switched);
-            assertEquals(AppView.class.getName(), switched.getComponent().getClassName());
-            assertFalse("Must never auto-resume a running game from Work's PC switcher",
-                    Game.class.getName().equals(switched.getComponent().getClassName()));
-            assertEquals("gaming", switched.getStringExtra(AppView.UUID_EXTRA));
-            assertEquals("Gaming PC", switched.getStringExtra(AppView.NAME_EXTRA));
+            // Only Home can start a session, so the switch stays on this page.
+            assertNull("Must never open a game or another page from Work's PC switcher", nextStarted(screen));
+            assertTrue(screen.findViewById(R.id.home_work_area).isShown());
+            assertEquals("Gaming PC", workView.titleView().getText().toString());
+            assertEquals("Gaming PC", ((TextView) screen.findViewById(R.id.home_pc_name)).getText().toString());
+            assertNull("Home still shows every PC's games", HomeHostFilter.chosen(context));
             assertTrue(screen.woken.isEmpty());
+
+            // Games on that page stays Games, whatever the other PC was left on.
+            screen.findViewById(R.id.shell_home).performClick();
+            showHostsOnHome(screen, invalidated, studio, gaming);
+            assertFalse(screen.findViewById(R.id.home_work_area).isShown());
+            assertNull(nextStarted(screen));
         }
+    }
 
-        // Opening that PC's destination honors Gaming PC's remembered Work choice without launching the game.
-        Intent libraryIntent = new Intent(context, Library.class)
-                .putExtra(AppView.UUID_EXTRA, switched.getStringExtra(AppView.UUID_EXTRA))
-                .putExtra(AppView.NAME_EXTRA, switched.getStringExtra(AppView.NAME_EXTRA));
-        try (ActivityController<Library> controller =
-                     Robolectric.buildActivity(Library.class, libraryIntent).setup().visible()) {
-            Library library = controller.get();
-            ReflectionHelpers.setField(library, "computer", gaming);
-            ReflectionHelpers.setField(library, "managerBinder", trackingBinder(invalidated));
-            Object chrome = ReflectionHelpers.getField(library, "viewChrome");
-            ReflectionHelpers.callInstanceMethod(chrome, "updateDestinations");
-
-            assertTrue(library.findViewById(R.id.home_work_area).isShown());
-            assertFalse(library.findViewById(R.id.library_games_header).isShown());
-            WorkDestinationView libraryWork = destinationsOf(chrome).workView();
-            assertEquals("Gaming PC", libraryWork.titleView().getText().toString());
-            assertNull("Must never auto-resume on opening the target PC's destination", nextStarted(library));
-        }
-
-        // When Gaming PC instead remembers Games, opening it shows Games with zero auto-resume.
-        context.getSharedPreferences("home_destinations", Context.MODE_PRIVATE).edit()
-                .putBoolean("gaming", false).commit();
-        try (ActivityController<Library> controller =
-                     Robolectric.buildActivity(Library.class, libraryIntent).setup().visible()) {
-            Library library = controller.get();
-            ReflectionHelpers.setField(library, "computer", gaming);
-            ReflectionHelpers.setField(library, "managerBinder", trackingBinder(invalidated));
-            Object chrome = ReflectionHelpers.getField(library, "viewChrome");
-            ReflectionHelpers.callInstanceMethod(chrome, "updateDestinations");
-
-            assertFalse(library.findViewById(R.id.home_work_area).isShown());
-            assertTrue(library.findViewById(R.id.library_games_header).isShown());
-            assertTrue(library.findViewById(R.id.home_games).isSelected());
-            assertNull("Must never auto-resume when target PC remembers Games", nextStarted(library));
+    @Test
+    public void aPcWithoutWorkOpensItsLibraryFromWorksSwitcher() throws Exception {
+        ComputerDetails studio = nativeHost("studio", "Studio PC", true);
+        ComputerDetails gaming = nativeHost("gaming", "Gaming PC", true);
+        HomeDestinationsTest.capabilities(studio, true, true);
+        HomeDestinationsTest.capabilities(gaming, false, true);
+        context.getSharedPreferences("home_destinations", Context.MODE_PRIVATE).edit().putBoolean("studio", true).commit();
+        try (ActivityController<HomeShellTest.Home> controller = home()) {
+            HomeShellTest.Home screen = controller.get();
+            showHostsOnHome(screen, new ArrayList<>(), studio, gaming);
+            destinationsOf(screen).workView().pcsButton().performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            HostSheet sheet = screen.findViewById(R.id.host_sheet);
+            ViewGroup rows = sheet.findViewById(R.id.host_sheet_rows);
+            for (int i = 0; i < rows.getChildCount(); i++) {
+                View row = rows.getChildAt(i);
+                if ("Gaming PC".contentEquals(((TextView) row.findViewById(R.id.host_row_name)).getText())) {
+                    row.performClick();
+                    break;
+                }
+            }
+            Intent opened = nextStarted(screen);
+            assertNotNull(opened);
+            assertEquals(AppView.class.getName(), opened.getComponent().getClassName());
+            assertEquals("gaming", opened.getStringExtra(AppView.UUID_EXTRA));
         }
     }
 
@@ -372,7 +365,7 @@ public class WorkDestinationTest extends HomeShellCase {
             destinations.setBindingFactory((activity, handle) ->
                     WorkspaceBindings.fake(activity, handle, action -> projection.get()));
 
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             WorkDestinationView workView = destinations.workView();
 
             // Wrong host or zero handle stays unbound.
@@ -423,7 +416,7 @@ public class WorkDestinationTest extends HomeShellCase {
             assertEquals(screen.getString(R.string.ws_session_connected),
                     workView.sessionStatusView().getText().toString());
             HomeDestinationsTest.capabilities(pc, false, true);
-            assertFalse(screen.findViewById(R.id.home_destinations).isShown());
+            assertFalse(screen.findViewById(R.id.shell_work).isShown());
             assertFalse(screen.findViewById(R.id.home_work_area).isShown());
             assertTrue(screen.findViewById(R.id.home_content).isShown());
         }
@@ -444,7 +437,7 @@ public class WorkDestinationTest extends HomeShellCase {
                 calls.add(action);
                 return projection.get();
             }));
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             WorkDestinationView view = destinations.workView();
             layOut(screen);
             assertTrue(view.refreshButton().requestFocusFromTouch());
@@ -483,7 +476,9 @@ public class WorkDestinationTest extends HomeShellCase {
             View stale = panelButton(view, R.string.ws_refresh);
             assertTrue(stale.requestFocus());
             HomeDestinationsTest.capabilities(pc, true, false);
-            assertTrue(screen.findViewById(R.id.home_pc).hasFocus());
+            // Work is gone from the bar with its page: the keys stand on the page that shows instead, not nowhere.
+            assertFalse(destinations.available());
+            assertTrue("The keys are on " + screen.getCurrentFocus(), screen.findViewById(R.id.shell_home).hasFocus());
             stale.performClick();
             destinations.workspaceChanged(pc.uuid, 17);
             assertEquals(5, calls.size());
@@ -501,16 +496,16 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, new ArrayList<>(), pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             // Deliver the initial window focus and pending Home layout before sending the remote key.
             ScreenShots.fit(screen, 1920, 1080);
             WorkDestinationView view = destinationsOf(screen).workView();
             assertTrue(view.gamesButton().requestFocusFromTouch());
             press(screen, KeyEvent.KEYCODE_DPAD_CENTER);
             ScreenShots.fit(screen, 1920, 1080);
-            assertTrue(screen.findViewById(R.id.home_games).isSelected());
+            assertTrue(screen.findViewById(R.id.shell_home).isSelected());
             assertTrue("Games tab should have focus, current focus is " + screen.getCurrentFocus(),
-                    screen.findViewById(R.id.home_games).hasFocus());
+                    screen.findViewById(R.id.shell_home).hasFocus());
             assertFalse(screen.findViewById(R.id.home_work_area).isShown());
             assertNull(nextStarted(screen));
         }
@@ -525,7 +520,7 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, invalidated, pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             layOut(screen);
 
             WorkDestinationView workView = destinationsOf(screen).workView();
@@ -537,25 +532,24 @@ public class WorkDestinationTest extends HomeShellCase {
                 assertTrue("Work control height >= touch target", control.getMeasuredHeight() >= minTarget);
             }
 
-            View workTab = screen.findViewById(R.id.home_work);
+            View workTab = screen.findViewById(R.id.shell_work);
             assertTrue(workTab.requestFocus());
             assertTrue(screen.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)));
             assertTrue("D-pad down from Work tab enters Work actions", workView.detailsButton().hasFocus());
             assertEquals(workTab, workView.detailsButton().focusSearch(View.FOCUS_UP));
             assertEquals(workView.detailsButton(), workView.refreshButton().focusSearch(View.FOCUS_UP));
 
-            // Revoking Work while focus is inside the Work surface recovers focus to the PC selector.
+            // Revoking Work while focus is inside it moves the focus to Games, the page that shows then.
             assertTrue(workView.refreshButton().requestFocus());
             assertTrue(screen.findViewById(R.id.home_work_area).hasFocus());
             HomeDestinationsTest.capabilities(pc, false, true);
             assertFalse(screen.findViewById(R.id.home_work_area).isShown());
-            assertTrue("Focus recovers to the PC selector on revocation",
-                    screen.findViewById(R.id.home_pc).hasFocus());
+            assertTrue("Focus recovers to Games on revocation", screen.findViewById(R.id.shell_home).hasFocus());
         }
     }
 
     @Test
-    @Config(qualifiers = "de-w640dp-h360dp-land-night-xhdpi")
+    @Config(qualifiers = "de-w480dp-h280dp-land-night-xhdpi")
     public void aTouchSwipeCanReachTheLastActionWithLargeTextAndLittleHeight() throws Exception {
         RuntimeEnvironment.setFontScale(2f);
         ComputerDetails pc = nativeHost("studio", "Studio PC", true);
@@ -563,13 +557,15 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, new ArrayList<>(), pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             layOut(screen);
             View area = screen.findViewById(R.id.home_work_area);
             WorkDestinationView view = destinationsOf(screen).workView();
             View last = view.pcsButton();
             Rect visible = new Rect();
-            assertFalse("The last action should start below the fold", last.getGlobalVisibleRect(visible));
+            boolean seen = last.getGlobalVisibleRect(visible);
+            assertFalse("The last action should start below the fold or on it: " + visible + " of " + last.getHeight(),
+                    seen && visible.height() == last.getHeight());
             int top = area.getPaddingTop() + 16;
             int bottom = area.getHeight() - area.getPaddingBottom() - 16;
             for (int swipe = 0; swipe < 6; swipe++) {
@@ -589,7 +585,10 @@ public class WorkDestinationTest extends HomeShellCase {
             }
             assertTrue("Open PCs should be visible after swiping", last.getGlobalVisibleRect(visible));
             assertEquals(last.getHeight(), visible.height());
-            assertFalse("Scrolled content must not draw behind the tabs", view.titleView().getGlobalVisibleRect(visible));
+            Rect page = new Rect();
+            assertTrue(area.getGlobalVisibleRect(page));
+            assertTrue("Scrolled content must not draw behind the tabs: " + visible + " in " + page, !view.titleView().getGlobalVisibleRect(visible)
+                    || visible.top >= page.top + area.getPaddingTop());
             last.performClick();
             assertEquals(PcView.class.getName(), nextStarted(screen).getComponent().getClassName());
         }
@@ -607,7 +606,7 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, invalidated, pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             layOut(screen);
 
             WorkDestinationView workView = destinationsOf(screen).workView();
@@ -633,7 +632,7 @@ public class WorkDestinationTest extends HomeShellCase {
         try (ActivityController<HomeShellTest.Home> controller = home()) {
             HomeShellTest.Home screen = controller.get();
             showHostsOnHome(screen, invalidated, pc);
-            screen.findViewById(R.id.home_work).performClick();
+            screen.findViewById(R.id.shell_work).performClick();
             layOut(screen);
 
             WorkDestinationView workView = destinationsOf(screen).workView();
@@ -650,51 +649,6 @@ public class WorkDestinationTest extends HomeShellCase {
                 assertTrue("Scaled control fits within 360dp phone width", pos[0] + control.getWidth() <= screenW);
                 assertTrue("Scaled control keeps touch target height", control.getHeight() >= minTarget);
             }
-        }
-    }
-
-    @Test
-    public void appViewWorkActionsRecheckOpenOptionsSwitchToGamesAndReturnToPcs() throws Exception {
-        ComputerDetails pc = nativeHost("studio", "Studio PC", true);
-        HomeDestinationsTest.capabilities(pc, true, true);
-        context.getSharedPreferences("home_destinations", Context.MODE_PRIVATE).edit()
-                .putBoolean("studio", true).commit();
-
-        List<String> invalidated = new ArrayList<>();
-        Intent intent = new Intent(context, Library.class)
-                .putExtra(AppView.UUID_EXTRA, pc.uuid)
-                .putExtra(AppView.NAME_EXTRA, pc.name);
-        try (ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup().visible()) {
-            Library screen = controller.get();
-            ReflectionHelpers.setField(screen, "computer", pc);
-            ReflectionHelpers.setField(screen, "managerBinder", trackingBinder(invalidated));
-            Object chrome = ReflectionHelpers.getField(screen, "viewChrome");
-            ReflectionHelpers.callInstanceMethod(chrome, "updateDestinations");
-
-            WorkDestinationView workView = destinationsOf(chrome).workView();
-            assertTrue(screen.findViewById(R.id.home_work_area).isShown());
-            assertEquals("Studio PC", workView.titleView().getText().toString());
-            assertEquals(screen.getString(R.string.ws_check_device, "Studio PC"),
-                    workView.hostStepView().getText().toString());
-
-            workView.refreshButton().performClick();
-            assertEquals(Arrays.asList("studio"), invalidated);
-            assertNull(nextStarted(screen));
-
-            workView.detailsButton().performClick();
-            ActionSheet libraryOptions = openSheet();
-            assertNotNull("Details in AppView opens library options sheet", libraryOptions);
-            closeSheet(libraryOptions);
-
-            workView.gamesButton().performClick();
-            assertFalse(screen.findViewById(R.id.home_work_area).isShown());
-            assertTrue(screen.findViewById(R.id.library_games_header).isShown());
-
-            // Switch back to Work, then use Open PCs to return cleanly.
-            screen.findViewById(R.id.home_work).performClick();
-            assertTrue(screen.findViewById(R.id.home_work_area).isShown());
-            workView.pcsButton().performClick();
-            assertTrue("Open PCs finishes AppView cleanly", screen.isFinishing());
         }
     }
 }

@@ -5,6 +5,7 @@ import android.annotation.TargetApi;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
@@ -54,6 +55,7 @@ final class GameLifecycle {
     // callback, so a window-state change before it mutes rather than plays unseen.
     private boolean topResumedActivity;
     private boolean callMuted;
+    private boolean awayMuted;
     private boolean audioFocusMuted;
     // The call on this device now: any, and one by phone.
     private boolean inCall;
@@ -74,6 +76,9 @@ final class GameLifecycle {
     private AudioManager.OnModeChangedListener modeListener;
     private final AudioManager.OnAudioFocusChangeListener focusListener = this::onAudioFocusChange;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // Android reported the unlock (ACTION_USER_PRESENT) since the device last went to sleep.
+    private boolean unlockedSinceSleep;
+    private final Runnable unlockCheck = this::resumeOnceUnlocked;
     private final Runnable callPoll = new Runnable() {
         @Override
         public void run() {
@@ -115,6 +120,7 @@ final class GameLifecycle {
     void onScreenOff() {
         game.videoOutput.pauseDecoderWarmup();
         maybeAutoSuspendForSleep(false);
+        game.background.expire();
     }
 
     /** Lock screen dismissed: reconnect a sleep-stopped stream or resume a still-connected quick-wake stream. */
@@ -122,7 +128,10 @@ final class GameLifecycle {
         if (game.isFinishing() || game.isDestroyed()) return;
         game.videoOutput.updatePlaybackState();
         game.sleepSuspendAttempted = false;
+        // Not in front yet: onResume then no longer waits, even if the lock screen still counts as shown.
+        unlockedSinceSleep = true;
         if (!game.foreground) return;
+        mainHandler.removeCallbacks(unlockCheck);
         if (game.streamRecovery.resumeStoppedStreamIfNeeded(true)) {
             game.recoveryCancelledOnPause = false;
             restoreInputOnResume = false;
@@ -145,6 +154,7 @@ final class GameLifecycle {
      * Deduplicated within a single sleep cycle via {@link Game#sleepSuspendAttempted}.
      */
     void maybeAutoSuspendForSleep(boolean isInteractive) {
+        if (!isInteractive) unlockedSinceSleep = false;
         if (game.sleepSuspendAttempted) return;
         boolean settingOn = game.prefConfig != null && game.prefConfig.autoQuickSuspend;
         if (!settingOn || game.menuActions == null) return;
@@ -180,6 +190,20 @@ final class GameLifecycle {
         }
     }
 
+    /**
+     * In front, but the resume waits for the unlock. ACTION_USER_PRESENT alone is not enough to wait for: it can come
+     * before this screen is in front, or not at all, and the stream stayed black until it was left (nightjar#444).
+     */
+    private void resumeOnceUnlocked() {
+        if (!game.foreground || !game.autoSuspendedForSleep || game.isFinishing() || game.isDestroyed()) return;
+        if (game.isKeyguardLocked()) {
+            mainHandler.postDelayed(unlockCheck, AutoQuickSuspendPolicy.UNLOCK_CHECK_MS);
+            return;
+        }
+        LimeLog.info("Auto Quick Suspend: the lock screen is gone, resuming");
+        onUserPresent();
+    }
+
     /** Quick-wake path: screen turned back on and unlocked before onStop() tore down ENet. */
     private boolean resumeFromSleepIfNeeded() {
         if (!game.autoSuspendedForSleep || !game.connected) return false;
@@ -190,7 +214,30 @@ final class GameLifecycle {
         return true;
     }
 
+    /** The configuration the stream's window was last set up for. */
+    private Configuration followed;
+
+    /** The stream's window is set up for the current configuration. */
+    void followConfiguration() {
+        followed = new Configuration(game.getResources().getConfiguration());
+    }
+
+    /** Whether {@code now} differs from the configuration followed last in nothing but a physical keyboard. */
+    private boolean onlyKeyboardChanged(Configuration now) {
+        Configuration before = followed;
+        followed = new Configuration(now);
+        int changed = before == null ? 0 : before.diff(now);
+        return changed != 0 && (changed & ~(ActivityInfo.CONFIG_KEYBOARD | ActivityInfo.CONFIG_KEYBOARD_HIDDEN
+                | ActivityInfo.CONFIG_NAVIGATION)) == 0;
+    }
+
     void onConfigurationChanged(Configuration newConfig) {
+        // A Bluetooth keyboard that drops out or comes back changes nothing about the picture, so its window is not
+        // set up again: on a MediaTek tablet an HDR picture's dark tones changed for a moment each time (nightjar#360).
+        if (onlyKeyboardChanged(newConfig)) {
+            if (game.controllerHandler != null && !game.isFinishing()) game.keyboardInput.reportKeyboardLayout();
+            return;
+        }
         game.videoOutput.configureStreamWindow();
         if (game.controllerHandler == null || game.isFinishing()) {
             return;
@@ -220,6 +267,7 @@ final class GameLifecycle {
             boolean inPictureInPicture = game.isInPictureInPictureMode();
             boolean leftPictureInPicture = wasInPictureInPicture && !inPictureInPicture;
             wasInPictureInPicture = inPictureInPicture;
+            if (game.usbDriverBinder != null) game.usbDriverBinder.pauseRumble(inPictureInPicture || game.background.held());
             // Entering or leaving PiP changes whether the stream is in front for audio.
             followFocusForAudioForWindowState();
             if (inPictureInPicture) {
@@ -242,6 +290,7 @@ final class GameLifecycle {
                 game.overlays.dismissStreamMenuHint(false);
                 game.callNotice.refresh();
                 game.radialWheel.dismiss(false);
+                game.magnifier.onOverlaysHidden();
 
                 // Disable sensors while in PiP mode
                 game.controllerHandler.disableSensors();
@@ -264,6 +313,7 @@ final class GameLifecycle {
             // way out of PiP restores what it hid.
             else if (leftPictureInPicture) {
                 game.isHidingOverlays = false;
+                game.magnifier.onOverlaysHidden();
                 boolean canSendInput = game.conn != null && game.conn.canSendInput();
                 if (game.trackpadPointer != null) game.trackpadPointer.setCursorShown(true);
                 // A session without input permission keeps its controls hidden.
@@ -306,9 +356,21 @@ final class GameLifecycle {
      */
     void reapplySystemKeys() {
         if (game.prefConfig == null || game.keyboardInput == null) return;
-        if (!game.prefConfig.captureSystemKeys || !game.prefConfig.systemKeysFullscreenOnly) return;
+        // Toggled in the stream, the choice does not follow the window.
+        if (!game.prefConfig.captureSystemKeys || !game.prefConfig.systemKeysFullscreenOnly
+                || game.systemKeysToggled() != null) return;
         if (game.conn != null && game.touchInput != null) game.keyboardInput.releaseKeyboardInput();
-        game.setMetaKeyCaptureState(game.grabbedInput && game.prefConfig.sendsSystemKeys(game.inWindow()));
+        game.setMetaKeyCaptureState(game.grabbedInput && game.sendsSystemKeys());
+    }
+
+    /** The hotkey and the Control Center row: system keys to the PC, or kept on this device. */
+    void toggleSystemKeys() {
+        boolean toPc = !game.sendsSystemKeys();
+        // What is held goes up first, an Alt or Win without opening anything on the PC.
+        game.keyboardInput.releaseForSystemKeys();
+        game.getIntent().putExtra(Game.EXTRA_SYSTEM_KEYS, toPc);
+        game.setMetaKeyCaptureState(game.grabbedInput && toPc);
+        game.messages.alert(toPc ? R.string.stream_system_keys_to_pc : R.string.stream_system_keys_here, Toast.LENGTH_SHORT);
     }
 
     void onUserLeaveHint() {
@@ -362,7 +424,10 @@ final class GameLifecycle {
             }
         }
         if (game.controllerHandler != null) {
-            game.controllerHandler.setInputEnabled(hasFocus && game.grabbedInput);
+            boolean play = game.controllersPlay(hasFocus);
+            // Whatever has the focus now may keep the release of what is held.
+            if (play && !hasFocus) game.controllerHandler.releaseInput();
+            game.controllerHandler.setInputEnabled(play && game.grabbedInput);
         }
         if (hasFocus && game.modernController != null) game.modernController.refreshGyro();
         if (game.audioHapticsEngine != null) {
@@ -470,6 +535,7 @@ final class GameLifecycle {
             mainHandler.postDelayed(() -> giveSoundBack(latest), SOUND_BACK_CHECK_MS);
             return;
         }
+        awayMuted = false;
         applyAudioFrontState(true);
         if (soundOwner == this) soundOwner = null;
     }
@@ -540,7 +606,7 @@ final class GameLifecycle {
      * PC muted and that left during the call.
      */
     private void restoreMicAfterCall() {
-        if (!mutedMicForCall) return;
+        if (awayMuted || !mutedMicForCall) return;
         mutedMicForCall = false;
         if (game.conn != null && game.conn.isMicrophoneMuted() && game.conn.microphoneMutes() == callMute
                 && !game.conn.controllerLeftMuted()) {
@@ -634,7 +700,7 @@ final class GameLifecycle {
         lastInFront = inFront;
         if (soundOwner != null && soundOwner != this) return;
         boolean muted = (!inFront && game.prefConfig != null && game.prefConfig.muteOnFocusLoss)
-                || callMuted || audioFocusMuted;
+                || awayMuted || callMuted || audioFocusMuted;
         // Every screen sets it whenever it gains or loses the front: a stream screen that takes over from another
         // (a recovery hand-off) never trusts an older screen to have cleared it.
         if (!com.limelight.nvstream.jni.NightjarJni.isAvailable()) return;
@@ -675,6 +741,7 @@ final class GameLifecycle {
         }
 
         game.videoOutput.updatePipAutoEnter();
+        game.videoOutput.screens.look();
         game.videoOutput.scheduleReconfigureCheck();
 
         // Correct the system UI visibility flags
@@ -691,9 +758,9 @@ final class GameLifecycle {
         // A message still waiting for its turn would show over the screen after the stream.
         game.messages.dropWaiting();
         game.streamConnection.stopConnection();
-        boolean silentForCall = callSilencesSound();
+        boolean silenced = awayMuted || callSilencesSound();
         stopCallAudioWatch(true);
-        giveSoundBack(silentForCall ? android.os.SystemClock.uptimeMillis() + GameConnection.STOP_REPORT_MS : 0);
+        giveSoundBack(silenced ? android.os.SystemClock.uptimeMillis() + GameConnection.STOP_REPORT_MS : 0);
         if (game.keyboardInput != null) game.keyboardInput.cancelShortcutReleases();
         game.streamConnection.dropAllCovers();
         game.streamConnection.clearVideoActive();
@@ -720,7 +787,7 @@ final class GameLifecycle {
                 .unregisterDisplayListener(game.inputDisplayListener);
         game.videoOutput.unregisterExternalDisplayListener();
         if (game.streamMenu != null) { game.streamMenu.dismiss(); }
-        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+        game.streamConnection.dismissConnecting();
         SpinnerDialog.closeDialogs(game);
         Dialog.closeDialogs(game);
         game.getWindow().getDecorView().removeCallbacks(game.hideSystemUi);
@@ -770,14 +837,56 @@ final class GameLifecycle {
     }
 
     void onNewIntent(Intent intent) {
+        if (game.streamRecovery.handedOffInPlace) return;
         // singleTask can deliver a new shortcut launch to a stream still visible in PiP.
         game.touchInput.setInputGrabState(false);
         game.streamConnection.stopConnection();
         game.streamRecovery.handOff(new Intent(intent));
     }
 
+    // A call and an app switch can overlap. They share the original mute and its generation:
+    // neither one can unmute while the other is still active, or override a player's later mute.
+    void silenceForAppSwitch() {
+        awayMuted = true;
+        game.conn.blockMicrophoneUnmute(true);
+        muteMicForCall();
+        applyAudioFrontState(false);
+        restoreInputOnResume |= game.grabbedInput;
+        game.touchInput.setInputGrabState(false);
+        if (game.controllerHandler != null) {
+            game.controllerHandler.setInputEnabled(false);
+            game.controllerHandler.holdGameOutput(true);
+        }
+        if (game.usbDriverBinder != null) game.usbDriverBinder.pauseRumble(true);
+        if (game.clipboardSync != null) game.clipboardSync.pauseForAppSwitch();
+    }
+
+    void restoreAfterAppSwitch() {
+        awayMuted = false;
+        game.conn.blockMicrophoneUnmute(false);
+        if (!callMuted) restoreMicAfterCall();
+        applyAudioFrontState(lastInFront);
+        if (game.controllerHandler != null) game.controllerHandler.holdGameOutput(false);
+        if (game.usbDriverBinder != null) game.usbDriverBinder.pauseRumble(game.isInPictureInPictureMode());
+        if (game.clipboardSync != null) game.clipboardSync.resumeAfterAppSwitch(game.hasWindowFocus());
+        restoreInput();
+    }
+
+    /** Home can cancel the queued menu action before focus returns. The stream still needs its controls back. */
+    void rememberMenuInput() {
+        restoreInputOnResume |= game.restoreInputAfterMenu;
+        game.restoreInputAfterMenu = false;
+    }
+
+    void restoreInput() {
+        if (game.background.held()) return;
+        if (restoreInputOnResume && game.connected) game.touchInput.setInputGrabState(true);
+        restoreInputOnResume = false;
+    }
+
     void onResume() {
         game.foreground = true;
+        game.background.resume();
         game.callNotice.refresh();
         if (game.audioHapticsEngine != null) {
             game.audioHapticsEngine.setPaused(false);
@@ -786,13 +895,17 @@ final class GameLifecycle {
         game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.videoOutput.armHdrRecomposition();
-        if (AutoQuickSuspendPolicy.shouldDeferResumeForKeyguard(game.autoSuspendedForSleep, game.isKeyguardLocked())
+        if (AutoQuickSuspendPolicy.shouldDeferResumeForKeyguard(
+                game.autoSuspendedForSleep, !unlockedSinceSleep && game.isKeyguardLocked())
                 && (game.stoppedStreamResumeIntent != null || game.connected)) {
             LimeLog.info("Auto Quick Suspend: deferring resume until device is unlocked");
+            mainHandler.removeCallbacks(unlockCheck);
+            mainHandler.postDelayed(unlockCheck, AutoQuickSuspendPolicy.UNLOCK_CHECK_MS);
             return;
         }
         game.sleepSuspendAttempted = false;
-        if (game.streamRecovery.resumeStoppedStreamIfNeeded()) {
+        // The lock screen was asked about just above.
+        if (game.streamRecovery.resumeStoppedStreamIfNeeded(true)) {
             game.recoveryCancelledOnPause = false;
             restoreInputOnResume = false;
             return;
@@ -801,15 +914,12 @@ final class GameLifecycle {
         if (game.recoveryCancelledOnPause && !game.connected && !game.isFinishing()) {
             game.displayedFailureDialog = true;
             game.streamConnection.stopConnection();
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            game.streamConnection.dismissConnecting();
             game.streamRecovery.showReconnectDialog(R.string.conn_terminated_title,
                     game.getString(R.string.stream_recovery_paused));
         }
         game.recoveryCancelledOnPause = false;
-        if (restoreInputOnResume && game.connected) {
-            game.touchInput.setInputGrabState(true);
-        }
-        restoreInputOnResume = false;
+        restoreInput();
         if (game.modernController != null) game.modernController.refreshGyro();
         if (game.connected) {
             game.videoOutput.hideSystemUi(150);
@@ -829,6 +939,7 @@ final class GameLifecycle {
         // Shown again on the next stream unless it was read.
         game.overlays.dismissStreamMenuHint(false);
         game.foreground = false;
+        mainHandler.removeCallbacks(unlockCheck);
         game.callNotice.refresh();
         if (game.modernController != null) game.modernController.refreshGyro();
         maybeAutoSuspendForSleep(game.isScreenInteractive());
@@ -852,7 +963,7 @@ final class GameLifecycle {
             game.launchConfirmationFinished();
         }
         if (game.streamMenu != null && (!game.menuActions.isTerminalDialog() || game.isFinishing())) {
-            restoreInputOnResume = game.restoreInputAfterMenu;
+            rememberMenuInput();
             game.streamMenu.dismiss();
         }
         if (game.isFinishing()) {
@@ -876,7 +987,7 @@ final class GameLifecycle {
             game.streamMenu.dismiss();
         }
 
-        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+        game.streamConnection.dismissConnecting();
         SpinnerDialog.closeDialogs(game);
         Dialog.closeDialogs(game);
 
@@ -908,12 +1019,14 @@ final class GameLifecycle {
     }
 
     /**
-     * Back: leaves the layout editor (confirming when edits are unsaved), per-game touch controls
+     * Back: shows the reconnect screen in place of a held last picture, leaves the layout editor (confirming when edits are unsaved), per-game touch controls
      * move mode, Desktop Controls, the PC keyboard or the system keyboard, else opens the menu,
      * focused when a controller or remote sent it. Returns true if consumed.
      */
     boolean onBack(boolean byController) {
-        if (game.modernController != null && game.modernController.isEditing()) {
+        if (game.streamRecovery.endHoldEarly()) {
+            return true;
+        } else if (game.modernController != null && game.modernController.isEditing()) {
             game.modernController.requestCancelEditing();
         } else if (game.gameTouchControls != null && game.gameTouchControls.isEditing()) {
             game.gameTouchControls.finishEditing(true);

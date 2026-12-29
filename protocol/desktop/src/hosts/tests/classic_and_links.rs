@@ -4,6 +4,29 @@ use super::covers::art_store;
 use super::*;
 
 #[test]
+fn home_quit_keeps_its_game_across_a_replacement_and_return() {
+    let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
+    let pc = &mut hosts.list[0];
+    let running = |returns| {
+        let mut info = native_info();
+        info.current_game = 7;
+        let mut fields = info.capabilities.evidence().unwrap().clone();
+        fields.game_quit_target = Some(format!("7.321cc676-7410-4bdf-bd40-ad077d399d19.{returns}"));
+        info.capabilities = nightjar_core::http::HostCapabilities::from_evidence(fields);
+        info
+    };
+    pc.info = Some(running(0));
+    let confirmed = pc.quit_target().unwrap().unwrap();
+    pc.info = Some(running(1));
+    assert_ne!(confirmed, pc.quit_target().unwrap().unwrap());
+    assert_eq!(confirmed.returns, 0);
+    pc.info.as_mut().unwrap().current_game = 0;
+    assert!(pc.quit_target().is_err());
+    pc.info = Some(stock_info());
+    assert_eq!(pc.quit_target().unwrap(), None);
+}
+
+#[test]
 fn the_hosts_placeholder_box_art_shows_the_title() {
     let placeholder =
         include_bytes!("../../../../client/tests/fixtures/box-placeholder.png").to_vec();
@@ -581,26 +604,9 @@ fn names_a_pc_reports_or_is_given_later_are_kept_out_of_the_log() {
 }
 
 #[test]
-fn a_pc_reads_as_away_before_its_punched_path_is_tried() {
-    // The first failed poll of a PC shown online or not known yet does not wait for the punch.
-    assert!(!punches_now(false, || false));
-    // Once it reads as away, or while a punched path is up (it answers at once), the punch is tried.
-    assert!(punches_now(true, || panic!("not asked")));
-    assert!(punches_now(false, || true));
-    // A punched invite's loopback address or an in-flight tunnel punches immediately before Offline.
-    assert!(super::super::poll::should_punch_for_tunnel(
-        "127.78.1.2",
-        || panic!("not asked")
-    ));
-    assert!(super::super::poll::should_punch_for_tunnel(
-        "192.0.2.1",
-        || true
-    ));
-    assert!(!super::super::poll::should_punch_for_tunnel(
-        "192.0.2.1",
-        || false
-    ));
-    // A failed poll marks the PC Offline, which the next poll punches from.
+fn a_pc_reads_as_offline_before_a_poll_waits_for_its_punched_path() {
+    // The first failed poll waits for no path (`path_plan`) and marks the PC Offline, from where
+    // the next poll waits for it.
     let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
     let id = hosts.list[0].id;
     let seq = hosts.list[0].info_seq + 1;

@@ -1,9 +1,11 @@
 //! Blocking HTTP/1.1 over TCP, or over TLS with the client certificate and a pinned server
 //! certificate, as NvHTTP.java configures OkHttp.
 
+mod kept;
 mod tls;
 mod transfer;
 
+pub(crate) use kept::{After, Kept, idle_time, learn};
 pub(crate) use tls::{io_tls_error, tls_config, tls_config_observe_server_cert, tls_error};
 use transfer::{CONTINUE_WAIT, ContinueBy, continue_elapsed};
 #[cfg(test)]
@@ -12,6 +14,7 @@ pub(crate) use transfer::{Upload, download, download_optional, upload};
 
 use super::Error;
 use super::wire::{Reader, read_response_with_headers};
+use rubylight_traverse::tunnel::{Protocol, local_end};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use socket2::{SockRef, TcpKeepalive};
@@ -39,7 +42,8 @@ pub(super) fn user_agent() -> &'static str {
     USER_AGENT.get().map_or("Nightjar", String::as_str)
 }
 
-/// A host address: an IP literal (IPv6 may carry a numeric `%scope`) or a host name.
+/// A host address: an IP literal (IPv6 may carry a `%scope`, the number of an interface or, except
+/// on Windows, its name) or a host name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Host {
     /// Without brackets or scope.
@@ -63,7 +67,11 @@ impl Host {
         let scope_id = match scope {
             Some(scope) => scope
                 .parse()
-                .map_err(|_| Error::InvalidArgument(format!("unsupported IPv6 scope: {scope}")))?,
+                .ok()
+                .or_else(|| Some(crate::wol::scope_id_from_name(scope)).filter(|id| *id != 0))
+                .ok_or_else(|| {
+                    Error::InvalidArgument(format!("unsupported IPv6 scope: {scope}"))
+                })?,
             None => 0,
         };
         // An IPv4-mapped IPv6 literal is used as plain IPv4.
@@ -92,6 +100,13 @@ impl Host {
                 IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, self.scope_id)),
                 v4 => SocketAddr::new(v4, port),
             }]);
+        }
+        #[cfg(test)]
+        if self.name == "dual-stack.test" {
+            return Ok(vec![
+                SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+                SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+            ]);
         }
         Ok((self.name.as_str(), port).to_socket_addrs()?.collect())
     }
@@ -687,31 +702,40 @@ fn connection<T>(
     )
     .and_then(|tcp| {
         let abort = Abort::new(&tcp)?;
-        let mut ids = Vec::with_capacity(cancels.len());
-        let result = cancels
-            .iter()
-            .try_for_each(|cancel| cancel.register(&abort).map(|id| ids.push(id)))
-            .and_then(|()| {
-                open(
-                    request,
-                    tcp,
-                    abort,
-                    deadline,
-                    write_timeout,
-                    head,
-                    continue_by,
-                )
-            })
-            .and_then(|(mut stream, peer)| exchange(&mut *stream, peer));
-        for (cancel, id) in cancels.iter().zip(ids) {
-            cancel.unregister(id);
-        }
-        result
+        abortable(&abort.clone(), cancels, || {
+            let (mut stream, peer) = open(
+                request,
+                tcp,
+                abort,
+                deadline,
+                write_timeout,
+                head,
+                continue_by,
+            )?;
+            exchange(&mut *stream, peer)
+        })
     });
     match result {
         Err(_) if cancelled() => Err(Error::Cancelled),
         other => other,
     }
+}
+
+/// Runs `call` on a connection that any of `cancels` can end from another thread meanwhile.
+fn abortable<T>(
+    abort: &Arc<Abort>,
+    cancels: &[&Cancel],
+    call: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut ids = Vec::with_capacity(cancels.len());
+    let result = cancels
+        .iter()
+        .try_for_each(|cancel| cancel.register(abort).map(|id| ids.push(id)))
+        .and_then(|()| call());
+    for (cancel, id) in cancels.iter().zip(ids) {
+        cancel.unregister(id);
+    }
+    result
 }
 
 pub(crate) fn connect(
@@ -730,14 +754,26 @@ pub(crate) fn connect_with_cancels(
     deadline: Option<std::time::Instant>,
     cancels: &[&Cancel],
 ) -> Result<TcpStream, Error> {
-    let addresses = host.socket_addrs(port)?;
+    let mut addresses = host.socket_addrs(port)?;
+    for address in &mut addresses {
+        *address = local_end(*address, Protocol::Tcp);
+    }
     if addresses.len() > 1 {
         connect_happy_eyeballs(&addresses, timeout, deadline, cancels)
     } else {
-        connect_each_with(&addresses, timeout, deadline, cancels, |address, budget| {
-            connect_timeout_cancellable(address, budget, cancels)
-        })
+        connect_in_turn(&addresses, timeout, deadline, cancels)
     }
+}
+
+fn connect_in_turn(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+    cancels: &[&Cancel],
+) -> Result<TcpStream, Error> {
+    connect_each_with(addresses, timeout, deadline, cancels, |address, budget| {
+        connect_timeout_cancellable(address, budget, cancels)
+    })
 }
 
 /// Non-blocking TCP connect that checks `cancels` every ~15 ms so cancelling a poll or request
@@ -1143,6 +1179,29 @@ fn open(
     head: &str,
     continue_by: Option<&ContinueBy>,
 ) -> Result<(Box<dyn Stream>, SocketAddr), Error> {
+    let (tcp, peer) = socket(request, tcp, abort, deadline, write_timeout, continue_by)?;
+    let mut stream: Box<dyn Stream> = match &request.tls {
+        None => Box::new(tcp),
+        Some(config) => Box::new(handshake(config, request.host, peer, tcp)?),
+    };
+    stream.write_all(head.as_bytes()).map_err(io_tls_error)?;
+    if let Some(continue_by) = continue_by {
+        continue_by.set(Some(std::time::Instant::now() + CONTINUE_WAIT));
+    }
+    Ok((stream, peer))
+}
+
+type TlsStream = StreamOwned<ClientConnection, DeadlineSocket>;
+
+/// A connected socket with the request's timeouts, and the host's address.
+fn socket(
+    request: &Request<'_>,
+    tcp: TcpStream,
+    abort: Arc<Abort>,
+    deadline: Deadline,
+    write_timeout: Option<Duration>,
+    continue_by: Option<&ContinueBy>,
+) -> Result<(DeadlineSocket, SocketAddr), Error> {
     let peer = tcp.peer_addr()?;
     tcp.set_read_timeout(request.timeouts.read)?;
     tcp.set_write_timeout(write_timeout)?;
@@ -1164,27 +1223,27 @@ fn open(
         write_timeout,
         continue_by: continue_by.cloned(),
         capped: false,
+        launch_response: false,
     };
-    let mut stream: Box<dyn Stream> = match &request.tls {
-        None => Box::new(tcp),
-        Some(config) => {
-            let name = tls_server_name(request.host, peer);
-            let connection = ClientConnection::new(config.clone(), name).map_err(tls_error)?;
-            let mut stream = StreamOwned::new(connection, tcp);
-            while stream.conn.is_handshaking() {
-                stream
-                    .conn
-                    .complete_io(&mut stream.sock)
-                    .map_err(io_tls_error)?;
-            }
-            Box::new(stream)
-        }
-    };
-    stream.write_all(head.as_bytes()).map_err(io_tls_error)?;
-    if let Some(continue_by) = continue_by {
-        continue_by.set(Some(std::time::Instant::now() + CONTINUE_WAIT));
+    Ok((tcp, peer))
+}
+
+fn handshake(
+    config: &Arc<ClientConfig>,
+    host: &Host,
+    peer: SocketAddr,
+    tcp: DeadlineSocket,
+) -> Result<TlsStream, Error> {
+    let name = tls_server_name(host, peer);
+    let connection = ClientConnection::new(config.clone(), name).map_err(tls_error)?;
+    let mut stream = StreamOwned::new(connection, tcp);
+    while stream.conn.is_handshaking() {
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(io_tls_error)?;
     }
-    Ok((stream, peer))
+    Ok(stream)
 }
 
 fn request_head(request: &Request<'_>, body: Option<Body<'_>>) -> String {
@@ -1209,8 +1268,19 @@ fn head_with_headers(
     extra_headers: &[(&str, &str)],
     body: Option<(&str, u64)>,
 ) -> Result<String, Error> {
+    head_on("close", method, request, extra_headers, body)
+}
+
+/// [`head_with_headers`] with its `Connection` field.
+fn head_on(
+    connection: &str,
+    method: &str,
+    request: &Request<'_>,
+    extra_headers: &[(&str, &str)],
+    body: Option<(&str, u64)>,
+) -> Result<String, Error> {
     let mut head = format!(
-        "{method} /{} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nUser-Agent: {}\r\n",
+        "{method} /{} HTTP/1.1\r\nHost: {}:{}\r\nConnection: {connection}\r\nUser-Agent: {}\r\n",
         request.target,
         request.host.url_host(),
         request.port,
@@ -1245,9 +1315,36 @@ struct DeadlineSocket {
     continue_by: Option<ContinueBy>,
     /// Whether the last read had its timeout cut short by `continue_by`.
     capped: bool,
+    launch_response: bool,
 }
 
 impl DeadlineSocket {
+    /// Takes the timeouts of the next request on a kept connection.
+    fn start(
+        &mut self,
+        request: &Request<'_>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), Error> {
+        self.deadline = deadline;
+        self.read_timeout = request.timeouts.read;
+        self.write_timeout = Some(write_timeout(request));
+        self.socket.set_read_timeout(self.read_timeout)?;
+        self.socket.set_write_timeout(self.write_timeout)?;
+        Ok(())
+    }
+
+    /// Whether something arrives within `wait`, without taking it. A connection that ended or
+    /// failed counts: the next read says so.
+    fn arrives_within(&self, wait: Duration) -> std::io::Result<bool> {
+        self.socket.set_read_timeout(Some(wait))?;
+        let peeked = self.abort.guard(|| self.socket.peek(&mut [0]));
+        self.socket.set_read_timeout(self.read_timeout)?;
+        Ok(!matches!(
+            peeked,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        ))
+    }
+
     fn remaining(&self) -> std::io::Result<Option<Duration>> {
         self.deadline
             .map(|deadline| {
@@ -1275,6 +1372,30 @@ impl DeadlineSocket {
     }
 }
 
+/// Windows can report SO_RCVTIMEO early and leave the socket indeterminate.
+/// Keep that error until the deadline without touching the socket again.
+fn read_launch_response(
+    limit: Duration,
+    aborted: &AtomicBool,
+    read: impl FnOnce() -> std::io::Result<usize>,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<usize> {
+    let result = read();
+    if matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+    {
+        while !aborted.load(Ordering::SeqCst) {
+            let remaining = limit.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            // Poll cancellation at the same interval as a pending connect.
+            sleep(remaining.min(Duration::from_millis(15)));
+        }
+    }
+    result
+}
+
 impl Read for DeadlineSocket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         let left = self.remaining()?;
@@ -1287,6 +1408,19 @@ impl Read for DeadlineSocket {
             return Err(continue_elapsed());
         }
         let limit = [self.read_timeout, left].into_iter().flatten().min();
+        if self.launch_response
+            && let Some(limit) = limit
+        {
+            self.socket.set_read_timeout(Some(limit))?;
+            let started = std::time::Instant::now();
+            return read_launch_response(
+                limit,
+                &self.abort.aborted,
+                || self.abort.guard(|| self.socket.read(bytes)),
+                || started.elapsed(),
+                std::thread::sleep,
+            );
+        }
         let capped = wait.filter(|wait| limit.is_none_or(|limit| *wait < limit));
         if left.is_some() || capped.is_some() || self.capped {
             self.socket.set_read_timeout(capped.or(limit))?;

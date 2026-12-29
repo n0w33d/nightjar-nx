@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::HostPlatform;
 
+pub mod pad;
+
 pub const MAX_SHORTCUTS: usize = 32;
 pub const MAX_KEYS: usize = 8;
 pub const MAX_BYTES: usize = 64 * 1024;
@@ -212,7 +214,7 @@ impl Shortcuts {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -505,6 +507,12 @@ pub const BUILT_INS: &[BuiltIn] = &[
         id: "record_that",
         keys: &["WIN", "ALT", "G"],
     },
+    // Windows takes it from a real keyboard only, as the Rubylight driver's virtual one is to it:
+    // a PC that injects keys ignores it.
+    BuiltIn {
+        id: "security_screen",
+        keys: &["CTRL", "ALT", "DELETE"],
+    },
 ];
 
 /// Built-in chords tailored to Linux desktops (uses `Super` labels via [`key_label_for_platform`]).
@@ -747,6 +755,8 @@ pub const HOTKEYS: &[Hotkey] = &[
         &["CTRL", "ALT", "SHIFT", "D"],
     ),
     hotkey("pc_keyboard", On::Both, &["CTRL", "ALT", "SHIFT", "K"]),
+    // Alt+Tab, the Windows key and the like: to the PC or kept on this device, for the stream.
+    hotkey("system_keys", On::Both, &["CTRL", "ALT", "SHIFT", "G"]),
     Hotkey {
         old: &[(Client::Android, &["CTRL", "ALT", "SHIFT", "C"])],
         ..hotkey(

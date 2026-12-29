@@ -355,10 +355,13 @@ public final class NativeWorkstation {
         public final String reason;
         /** Plain English the UI can show as it is. */
         public final String message;
+        /** Which sentence that is, for the UI's own text; empty from older hosts. */
+        public final String code;
 
         Refused(Json.Obj json) {
             this.reason = json.getString("reason");
             this.message = json.getString("message");
+            this.code = json.optString("code", "");
         }
 
         @Override
@@ -388,7 +391,8 @@ public final class NativeWorkstation {
             if ("refused".equals(result)) {
                 Json.Obj refused = Json.obj()
                         .put("reason", json.getString("reason"))
-                        .put("message", json.getString("message"));
+                        .put("message", json.getString("message"))
+                        .put("code", json.optString("code", ""));
                 return new SessionReply(requestId, null, new Refused(refused));
             }
             throw new Json.SyntaxException("unknown workstation session reply: " + result);
@@ -423,6 +427,10 @@ public final class NativeWorkstation {
         public final boolean microphone;
         /** Host supports full-desktop presentation mode in addition to app windows. */
         public final boolean desktopPresentation;
+        /** Host says when it stops one of the windows, if the video request asks for it. */
+        public final boolean windowEnd;
+        /** The PC's owner wants Work in the size of the controlling device's screen. */
+        public final boolean matchScreen;
 
         public Capabilities(Json.Obj raw) {
             this.securityKey = raw != null && raw.optBoolean("security_key", false);
@@ -434,6 +442,8 @@ public final class NativeWorkstation {
             this.multiApp = raw != null && raw.optBoolean("multi_app", false);
             this.microphone = raw != null && raw.optBoolean("microphone", false);
             this.desktopPresentation = raw != null && raw.optBoolean("desktop_presentation", false);
+            this.windowEnd = raw != null && raw.optBoolean("window_end", false);
+            this.matchScreen = raw != null && raw.optBoolean("match_screen", false);
         }
 
         public static Capabilities fromJson(Json.Obj json) {
@@ -443,7 +453,7 @@ public final class NativeWorkstation {
 
         public boolean isEmpty() {
             return !securityKey && !wheelInput && !penInput && !clipboardImage && !filesDownload && !fileCancel
-                    && !multiApp && !microphone && !desktopPresentation;
+                    && !multiApp && !microphone && !desktopPresentation && !windowEnd;
         }
     }
 

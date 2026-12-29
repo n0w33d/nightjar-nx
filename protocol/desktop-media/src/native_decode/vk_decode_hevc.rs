@@ -28,15 +28,8 @@
 //!   Annex-B start code per slice segment, the `vk_decode` H.264 packing convention)
 //!   plus `StdVideoDecodeH265PictureInfo { PicOrderCntVal, NumDeltaPocsOfRefRpsIdx,
 //!   NumBitsForSTRefPicSetInSlice, RefPicSetStCurrBefore/After/LtCurr slot arrays }`.
-//! - `NumBitsForSTRefPicSetInSlice` is derived here for slice-signalled
-//!   short-term RPSs: a non-predicted set counts its exact `st_ref_pic_set`
-//!   ue(v) bits from the resolved deltas, an inter-predicted set counts the
-//!   inter-prediction bits plus one used-by-current bit per referenced
-//!   position and a `use_delta_flag` bit wherever the mirrored
-//!   `used_by_curr_pic_flag` is clear (the parser reconstructs both per-entry
-//!   flags from cros's resolved deltas; see `hevc.rs`). A predicted set whose
-//!   mirror flags are missing or inconsistent (directly-built picture info)
-//!   still refuses `BadParams` rather than guessing the count.
+//! - For inter-predicted slice RPSs, `NumBitsForSTRefPicSetInSlice` uses the parser's
+//!   measured length. A delta shifted to zero disappears from the resolved set.
 //! - Scaling lists are handed over resolved exactly when the corresponding
 //!   `*_scaling_list_data_present_flag` is set (SPS lists when the SPS signals
 //!   data, PPS lists only when the PPS signals data); otherwise the pointers
@@ -1827,14 +1820,7 @@ fn st_ref_pic_set_bits(set: &HevcShortTermRefPicSet, has_sps_sets: bool) -> Resu
     Ok(bits)
 }
 
-/// Bit length of an inter-predicted slice-signalled `st_ref_pic_set( )` plus
-/// the referenced SPS set's `NumDeltaPocs` (for
-/// `NumDeltaPocsOfRefRpsIdx`): the inter-prediction bit, `ue(delta_idx_minus1)`,
-/// the sign bit, `ue(abs_delta_rps_minus1)`, then per referenced position one
-/// used-by-current bit and — where that bit is clear — one `use_delta_flag`
-/// bit, all counted from the parser-reconstructed mirror flags. A missing
-/// referenced SPS set, or mirror flags that do not cover exactly the
-/// referenced set's positions, refuses `BadParams`.
+/// Validate the resolved positions and report the syntax length and referenced SPS count.
 fn predicted_st_ref_pic_set_bits(info: &HevcPictureInfo) -> Result<(u32, u32)> {
     let set = &info.short_term_ref_pic_set;
     if info.params.num_short_term_ref_pic_sets == 0
@@ -1861,13 +1847,14 @@ fn predicted_st_ref_pic_set_bits(info: &HevcPictureInfo) -> Result<(u32, u32)> {
              derived)",
         );
     }
-    let mut bits = 1
-        + ue_bits(u32::from(set.delta_idx_minus1))
-        + 1
-        + ue_bits(u32::from(set.abs_delta_rps_minus1));
-    for &used in &set.used_by_curr_pic_flag {
-        bits += 1 + u32::from(!used);
-    }
+    // A shifted delta of zero leaves no picture. Its original flag may have
+    // consumed one bit or two, which the reconstructed flags cannot tell apart.
+    let bits =
+        info.slice_rps_bit_length
+            .filter(|&bits| bits > 0)
+            .ok_or(VkHevcDecodeError::BadParams(
+                "missing inter-predicted HEVC slice RPS bit length",
+            ))?;
     Ok((bits, ref_idx.num_delta_pocs))
 }
 
@@ -2020,6 +2007,22 @@ fn dedup_references(refs: &[PocRef]) -> smallvec::SmallVec<[PocRef; 16]> {
         }
     }
     out
+}
+
+/// The pictures the driver is told of for the one [`HevcPocDpb::apply`] placed in `current`: those
+/// it predicts from (`used`), then those its reference picture set only keeps for later ones, as
+/// far as `limit` goes. FFmpeg's `vk_hevc_start_frame` lists both. AMD's decoder forgets the motion
+/// of a picture that is not listed, which a later picture may still predict from.
+fn listed_references(
+    dpb: &HevcPocDpb,
+    current: usize,
+    used: &[PocRef],
+    limit: usize,
+) -> smallvec::SmallVec<[PocRef; 16]> {
+    let mut listed = dedup_references(used);
+    listed.extend(dpb.kept_unused(current, used));
+    listed.truncate(limit);
+    listed
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2668,11 +2671,10 @@ impl Session {
         }
         let refs = self.poc_dpb.resolve(info)?;
         let std_picture = build_std_picture_info(info, &refs)?;
-        // Reference entries, deduplicated by slot (long-term marks merged),
-        // short-term (signalled order) first, then long-term. Checked against
-        // the probed active limit before anything mutates.
-        let references = dedup_references(&refs);
-        if references.len() as u32 > self.core.active_reference_pictures {
+        // Deduplicated by slot, and checked against the probed active limit before
+        // anything mutates.
+        let active_references = self.core.active_reference_pictures as usize;
+        if dedup_references(&refs).len() > active_references {
             return bad(
                 "the picture's used reference count exceeds the device's probed \
                  max active reference pictures",
@@ -2732,6 +2734,7 @@ impl Session {
             offsets
         };
         let slot_index = self.poc_dpb.apply(info, &refs)?;
+        let references = listed_references(&self.poc_dpb, slot_index, &refs, active_references);
         self.core.submit_scratch.clear();
         let SubmitScratch {
             std_references,

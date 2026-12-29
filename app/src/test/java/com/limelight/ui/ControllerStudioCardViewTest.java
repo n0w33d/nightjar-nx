@@ -86,20 +86,25 @@ public class ControllerStudioCardViewTest {
         assertEquals(0.25f, ControllerStudioCardView.stickOutput(0.25f, 10), 1e-4f);
         assertEquals(0.5f, ControllerStudioCardView.stickOutput(0.45f, 10, 20), 1e-4f);
         assertEquals(1.0f, ControllerStudioCardView.stickOutput(0.80f, 10, 20), 1e-4f);
-        String desc = String.valueOf(card.getContentDescription());
+        // German puts a space that doesn't break between the number and the sign.
+        String desc = withoutPercentSpace(String.valueOf(card.getContentDescription()));
         assertTrue("expected German TalkBack summary with outer dead zone, got: " + desc,
                 desc.contains("Controller-Studio") && desc.contains("B A Y X")
                         && desc.contains("-10%") && desc.contains("5%")
                         && desc.contains("20%")
                         && desc.contains(deContext.getString(R.string.title_seekbar_stick_outer_deadzone)));
-        String readout = card.deadzoneReadout();
+        String readout = withoutPercentSpace(card.deadzoneReadout());
         assertTrue("expected header readout with outer dead zone, got: " + readout,
                 readout.contains("-10%") && readout.contains("20%") && readout.contains("5%"));
-        String freshReadout = freshCard.deadzoneReadout();
+        String freshReadout = withoutPercentSpace(freshCard.deadzoneReadout());
         assertTrue("default 0% outer dead zone keeps compact readout, got: " + freshReadout,
                 freshReadout.contains("7%") && freshReadout.contains("2%") && !freshReadout.contains("Außen"));
         assertTrue("worst-case inner dead zone ring (20%) must stay strictly inside outer ring (50%)",
                 ControllerStudioCardView.stickRingShare(0.20f) < ControllerStudioCardView.stickRingShare(0.50f));
+    }
+
+    private static String withoutPercentSpace(String text) {
+        return text.replaceAll("[ \\u00a0\\u202f]%", "%");
     }
 
     @Test
@@ -304,5 +309,38 @@ public class ControllerStudioCardViewTest {
         btn.performClick();
         assertEquals("Unsupported controller must not fire hardware vibration", 2, vibrateCalls[0]);
         assertTrue("Visual rumble wave still runs for unsupported controller", card.isRumblePreviewActive());
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void germanLargeFontNarrowCardWrapsCaptionToTwoLinesWithoutEllipsis() {
+        Context base = RuntimeEnvironment.getApplication();
+        Configuration cfg = new Configuration(base.getResources().getConfiguration());
+        cfg.setLocale(Locale.GERMAN);
+        cfg.fontScale = 2.0f;
+        Context deLarge = base.createConfigurationContext(cfg);
+        deLarge.setTheme(R.style.AppTheme);
+
+        ControllerStudioCardView card = new ControllerStudioCardView(deLarge);
+        int width = Math.round(411 * deLarge.getResources().getDisplayMetrics().density);
+        card.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED));
+        card.layout(0, 0, width, card.getMeasuredHeight());
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                width, card.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+            card.draw(canvas);
+            android.text.StaticLayout first = org.robolectric.util.ReflectionHelpers.getField(card, "captionLayout");
+            assertTrue("Expected cached 2-line StaticLayout for German 2.0x caption",
+                    first != null && first.getLineCount() == 2);
+            assertEquals("German heading must not be ellipsized on narrow 2.0x screen",
+                    0, first.getEllipsisCount(first.getLineCount() - 1));
+            card.draw(canvas);
+            android.text.StaticLayout second = org.robolectric.util.ReflectionHelpers.getField(card, "captionLayout");
+            assertTrue("Repeated onDraw must reuse cached caption StaticLayout", first == second);
+        } finally {
+            bmp.recycle();
+        }
     }
 }

@@ -6,6 +6,10 @@
 
 use std::ffi::c_void;
 
+#[cfg(target_os = "ios")]
+pub mod launcher;
+pub mod monitor;
+
 /// Live iOS/iPadOS display capabilities and safe-area geometry in logical points / physical pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -50,6 +54,7 @@ mod ffi {
         pub fn nj_ios_match_screen_scale(ui_window: *mut c_void) -> bool;
         pub fn nj_ios_touch_radius(touch: *mut c_void) -> f32;
         pub fn nj_ios_hold_full_rate(hold: bool);
+        pub fn nj_ios_finish_in_background(wanted: bool);
         pub fn nj_ios_rest_display(callback_link: *mut c_void, rest: bool);
         pub fn nj_ios_fold_division(ui_window: *mut c_void, out_rect: *mut f32) -> bool;
         pub fn nj_ios_orientations_changed(ui_window: *mut c_void, stay_sideways: bool);
@@ -64,15 +69,32 @@ mod ffi {
     }
 
     unsafe extern "C" {
+        pub fn nj_ios_on_main(work: extern "C" fn());
+        pub fn nj_ios_watch_pads(moved: extern "C" fn());
+        #[cfg(target_os = "ios")]
+        pub fn nj_ios_exclude_backup(path: *const c_char) -> bool;
+        #[cfg(target_os = "tvos")]
+        pub fn nj_tv_cover_login(hide: bool);
         pub fn nj_ios_display_info(ui_window: *mut c_void, out: *mut DisplayInfo) -> bool;
         pub fn nj_ios_reduces_motion() -> bool;
+        #[cfg(target_os = "ios")]
+        pub fn nj_ios_screen_reader_view(ui_window: *mut c_void) -> *mut c_void;
         pub fn nj_ios_set_hdr_brightness(ui_window: *mut c_void, boost: bool);
         pub fn nj_ios_request_orientation(ui_window: *mut c_void, mode: i32);
         pub fn nj_ios_audio_configure(with_mic: bool, allow_bluetooth: bool) -> bool;
         pub fn nj_ios_audio_deactivate();
         pub fn nj_ios_audio_route_generation() -> u64;
         pub fn nj_ios_audio_is_interrupted() -> bool;
+        pub fn nj_ios_audio_route() -> i32;
         pub fn nj_ios_request_mic_permission();
+        pub fn nj_ios_set_trigger(
+            controller: *mut c_void,
+            left: bool,
+            mode: i32,
+            values: *const f32,
+            count: usize,
+            frequency: f32,
+        ) -> bool;
         pub fn nj_ios_haptics_set_rumble(low_freq: f32, high_freq: f32);
         pub fn nj_ios_haptics_stop();
         pub fn nj_ios_haptics_tap(style: i32);
@@ -117,6 +139,8 @@ mod ffi {
         pub fn nj_ios_share_file(ui_window: *mut c_void, path: *const c_char) -> bool;
         pub fn nj_ios_install_pencil_interaction(ui_window: *mut c_void);
         pub fn nj_ios_take_pencil_taps() -> u32;
+        pub fn nj_ios_search_show(games: *const c_char);
+        pub fn nj_ios_search_take_press(buf: *mut c_char, cap: usize) -> usize;
         pub fn nj_ios_qr_scan_start(cancel: *const c_char) -> bool;
         pub fn nj_ios_qr_scan_problem() -> i32;
         pub fn nj_ios_qr_scan_take(buf: *mut c_char, cap: usize) -> usize;
@@ -124,6 +148,23 @@ mod ffi {
         pub fn nj_ios_bonjour_stop();
         pub fn nj_ios_bonjour_poll(buf: *mut c_char, cap: usize) -> usize;
     }
+}
+
+/// Keep provider identities local to this installation, including after device migration.
+#[cfg(target_os = "ios")]
+pub fn exclude_backup(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+        // SAFETY: Foundation consumes this NUL-terminated filesystem path synchronously.
+        unsafe { ffi::nj_ios_exclude_backup(path.as_ptr()) }
+    })
+}
+
+/// Cover the Apple TV launcher for the system snapshot.
+#[cfg(target_os = "tvos")]
+pub fn cover_login(hide: bool) {
+    // SAFETY: Called on the UIKit main thread by the SDL app lifecycle callbacks.
+    unsafe { ffi::nj_tv_cover_login(hide) }
 }
 
 /// Extracts the native `UIWindow*` from an `SDL_Window*` via `SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER`.
@@ -315,6 +356,19 @@ pub fn hold_full_rate(hold: bool) {
     let _ = hold;
 }
 
+/// Lets a file transfer go on for the seconds iOS grants after the player leaves the app or locks the
+/// screen, while `wanted`. Ask before the app leaves the front, on the main thread; asking again for
+/// what already holds costs nothing.
+pub fn finish_in_background(wanted: bool) {
+    #[cfg(target_os = "ios")]
+    // SAFETY: called on the main thread, where iOS also calls the end of the time it grants.
+    unsafe {
+        ffi::nj_ios_finish_in_background(wanted);
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = wanted;
+}
+
 /// Lets a ProMotion screen rest while the home screen stands still
 /// ([`nightjar_policy::power::HomeScreen`]). An input event wakes it by itself. Main thread only.
 #[cfg(target_os = "ios")]
@@ -349,6 +403,29 @@ fn is_use(kind: u32) -> bool {
     matches!(kind >> 8, 0x02..=0x04 | 0x07 | 0x13)
 }
 
+/// Calls `work` once on the main queue, after what already waits there. From any thread.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub fn on_main(work: extern "C" fn()) {
+    // SAFETY: a function without arguments or captures.
+    unsafe { ffi::nj_ios_on_main(work) }
+}
+
+/// Calls `moved` on the main thread each time a button or stick of a game controller changes, for
+/// the controllers connected now and later. Call on the main thread; only the first call counts.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub fn watch_pads(moved: extern "C" fn()) {
+    // SAFETY: on the main thread, and `moved` lives as long as the app.
+    unsafe { ffi::nj_ios_watch_pads(moved) }
+}
+
+/// SDL's `UIView` in this window while VoiceOver, Switch Control or Speak Screen runs, else null: a
+/// screen reader gets the tree from it (`a11y.rs`). Main thread only.
+#[cfg(target_os = "ios")]
+pub fn screen_reader_view(ui_window: *mut c_void) -> *mut c_void {
+    // SAFETY: SDL's live window or null, on the main thread.
+    unsafe { ffi::nj_ios_screen_reader_view(ui_window) }
+}
+
 /// iPhone Duo: the active fold across the window (the division reserved region, active only while
 /// the phone is partially open) in window points; `None` when flat, closed, or on other devices.
 pub fn fold_division(ui_window: *mut c_void) -> Option<nightjar_policy::panel_follow::Rect> {
@@ -377,6 +454,24 @@ pub fn reduces_motion() -> bool {
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         false
+    }
+}
+
+/// The patched SDL's window property for forwarding remote Back to tvOS (`vendor/sdl3-src/patches/tvos-back-leaves.patch`).
+#[cfg(any(target_os = "tvos", test))]
+const BACK_LEAVES: &std::ffi::CStr = c"SDL.window.uikit.back_leaves";
+
+/// Only the remote's Back may leave. Gamepads stay on SDL's gamepad path, including
+/// when launcher gamepad navigation is disabled. Main thread only.
+#[cfg(target_os = "tvos")]
+pub fn back_leaves(window: *mut sdl3_sys::everything::SDL_Window, remote: bool) {
+    use sdl3_sys::everything::*;
+    // SAFETY: a live window on the main thread and a static property name.
+    unsafe {
+        let props = SDL_GetWindowProperties(window);
+        if SDL_GetBooleanProperty(props, BACK_LEAVES.as_ptr(), false) != remote {
+            SDL_SetBooleanProperty(props, BACK_LEAVES.as_ptr(), remote);
+        }
     }
 }
 
@@ -453,6 +548,9 @@ pub fn request_orientation(
 pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
+        // Tell SDL CoreAudio (`ios-audio-session-close.patch`) that `ios_bridge` owns
+        // `AVAudioSession` before any stream playback/mic device opens or closes.
+        crate::sdl::set_external_audio_session(true);
         // SAFETY: `AVAudioSession` singleton configuration.
         unsafe { ffi::nj_ios_audio_configure(with_mic, allow_bluetooth) }
     }
@@ -466,9 +564,12 @@ pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
 /// Deactivates `AVAudioSession` after a stream ends so background music can resume.
 pub fn deactivate_audio_session() {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    // SAFETY: `AVAudioSession` singleton deactivation.
-    unsafe {
-        ffi::nj_ios_audio_deactivate();
+    {
+        // SAFETY: `AVAudioSession` singleton deactivation.
+        unsafe {
+            ffi::nj_ios_audio_deactivate();
+        }
+        crate::sdl::set_external_audio_session(false);
     }
 }
 
@@ -483,6 +584,14 @@ pub fn audio_route_generation() -> u64 {
     {
         0
     }
+}
+
+/// What the sound comes out of: 1 headphones, 2 the device's own speakers, 3 other speakers, 0 for
+/// Bluetooth and USB, which may be either.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub fn audio_route() -> i32 {
+    // SAFETY: reads the shared `AVAudioSession`'s route.
+    unsafe { ffi::nj_ios_audio_route() }
 }
 
 /// Returns true while an OS audio interruption (call, Siri) is active.
@@ -838,6 +947,51 @@ pub fn share_file(ui_window: *mut c_void, path: &std::path::Path) -> bool {
     }
 }
 
+/// Sets what a DualSense's trigger does. `gamepad` is an open one on the main thread; another
+/// controller, or one just unplugged, is left alone: false.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub(crate) fn set_trigger(
+    gamepad: *mut sdl3_sys::everything::SDL_Gamepad,
+    left: bool,
+    trigger: crate::gamepad::trigger_modes::Trigger,
+) -> bool {
+    use crate::gamepad::trigger_modes::Trigger;
+    let weapon;
+    let (mode, values, frequency): (i32, &[f32], f32) = match &trigger {
+        Trigger::Off => (0, &[][..], 0.0),
+        Trigger::Feedback(strengths) => (1, &strengths[..], 0.0),
+        Trigger::Weapon {
+            start,
+            end,
+            strength,
+        } => {
+            weapon = [*start, *end, *strength];
+            (2, &weapon[..], 0.0)
+        }
+        Trigger::Vibration {
+            amplitudes,
+            frequency,
+        } => (3, &amplitudes[..], *frequency),
+    };
+    // SAFETY: the patched SDL keeps the framework's controller in this property while it is
+    // connected (patches/ios-dualsense-triggers.patch); the values outlive the call.
+    unsafe {
+        let controller = sdl3_sys::everything::SDL_GetPointerProperty(
+            sdl3_sys::everything::SDL_GetGamepadProperties(gamepad),
+            c"SDL.joystick.ios.gc_controller".as_ptr(),
+            std::ptr::null_mut(),
+        );
+        ffi::nj_ios_set_trigger(
+            controller,
+            left,
+            mode,
+            values.as_ptr(),
+            values.len(),
+            frequency,
+        )
+    }
+}
+
 /// Shows the system's file picker (On My iPhone, iCloud Drive and other places the Files app knows),
 /// for one file or `many`, only those with `extension` when one is given. `done` gets copies of the
 /// chosen files, none when the player closed the picker. Main thread only.
@@ -852,7 +1006,10 @@ pub fn pick_files(extension: Option<&std::ffi::CStr>, many: bool, done: crate::s
             // SAFETY: the box made below, given back in the picker's one answer.
             let done = unsafe { Box::from_raw(userdata.cast::<crate::sdl::FilesChosen>()) };
             // SAFETY: the bridge's list of `count` strings lives until this returns.
-            done(unsafe { picked_paths(paths, count) });
+            done(
+                unsafe { picked_paths(paths, count) }
+                    .map(|files| files.into_iter().map(keep_apart).collect()),
+            );
         }
         let userdata = Box::into_raw(Box::new(done)).cast();
         let extension = extension.map_or(std::ptr::null(), std::ffi::CStr::as_ptr);
@@ -895,6 +1052,33 @@ unsafe fn picked_paths(
         .collect())
 }
 
+/// Moves the picker's copy into a folder of its own beside it. An upload opens its file only when
+/// its turn comes, and a file of the same name chosen meanwhile must not be sent in its place.
+#[cfg(any(target_os = "ios", test))]
+fn keep_apart(copy: std::path::PathBuf) -> std::path::PathBuf {
+    let (Some(inbox), Some(name)) = (copy.parent(), copy.file_name()) else {
+        return copy;
+    };
+    for n in 1..10_000 {
+        let folder = inbox.join(n.to_string());
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                let apart = folder.join(name);
+                return match std::fs::rename(&copy, &apart) {
+                    Ok(()) => apart,
+                    Err(_) => {
+                        let _ = std::fs::remove_dir(&folder);
+                        copy
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    copy
+}
+
 /// Attaches a `UIPencilInteraction` observer to the root view and drains double-tap counts.
 pub fn install_pencil_interaction(ui_window: *mut c_void) {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -918,6 +1102,41 @@ pub fn take_pencil_taps() -> u32 {
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         0
+    }
+}
+
+/// Whether this device has a search of its own that shows the app's games: iPhone and iPad.
+pub const fn has_device_search() -> bool {
+    cfg!(target_os = "ios")
+}
+
+/// Puts `games` into the device's own search in place of those of before: a JSON array of
+/// `{"link", "title", "pc"}`. The index stays on the device.
+pub fn show_in_search(games: &str) {
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    if let Ok(games) = std::ffi::CString::new(games) {
+        // SAFETY: a NUL-terminated string the call reads before it returns.
+        unsafe { ffi::nj_ios_search_show(games.as_ptr()) }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    {
+        let _ = games;
+    }
+}
+
+/// Takes the link of the game that was pressed in the device's search, if one was since the last call.
+pub fn take_search_press() -> Option<String> {
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    {
+        // Longer than any link this app makes.
+        let mut buf = [0u8; 4096];
+        // SAFETY: `buf` is valid writable memory of length `buf.len()`.
+        let len = unsafe { ffi::nj_ios_search_take_press(buf.as_mut_ptr().cast(), buf.len()) };
+        (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    {
+        None
     }
 }
 
@@ -1080,6 +1299,30 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    /// The second file of a name may replace the picker's first copy, which still waits to be sent.
+    #[test]
+    fn two_picked_files_of_one_name_stay_two_files() {
+        let inbox = std::env::temp_dir().join(format!("nightjar-{}-Inbox", std::process::id()));
+        std::fs::create_dir_all(&inbox).unwrap();
+        let copy = inbox.join("video.mp4");
+        let apart = [b"one", b"two"].map(|content| {
+            std::fs::write(&copy, content).unwrap();
+            let apart = keep_apart(copy.clone());
+            assert_eq!(apart.file_name(), copy.file_name());
+            assert!(!copy.exists() && apart.starts_with(&inbox));
+            apart
+        });
+        assert_eq!(std::fs::read(&apart[0]).unwrap(), b"one");
+        assert_eq!(std::fs::read(&apart[1]).unwrap(), b"two");
+        let gone = inbox.join("gone.mp4");
+        assert_eq!(
+            keep_apart(gone.clone()),
+            gone,
+            "what cannot be moved stays where it is"
+        );
+        std::fs::remove_dir_all(inbox).unwrap();
+    }
+
     #[test]
     fn a_touch_a_key_and_a_pointer_wake_the_screen_and_a_sensor_does_not() {
         use sdl3_sys::everything::*;
@@ -1158,6 +1401,30 @@ mod tests {
         let quit = SDL_Event { r#type: SDL_EVENT_QUIT.0 };
         // SAFETY: only the tag is read for a non-touch event.
         assert_eq!(unsafe { delivered_finger(&quit) }, None);
+    }
+
+    #[test]
+    fn the_back_patch_has_the_property_asked_for_and_is_built_for_apple_tv() {
+        let patch = include_str!("../../vendor/sdl3-src/patches/tvos-back-leaves.patch");
+        assert!(patch.contains(&format!("\"{}\"", BACK_LEAVES.to_str().unwrap())));
+        assert!(include_str!("../ios-deps.sh").contains("tvos-back-leaves.patch"));
+        assert!(!include_str!("../macos-deps.sh").contains("tvos-back-leaves.patch"));
+    }
+
+    #[test]
+    fn ios_audio_configure_gates_voice_chat_on_bluetooth_and_pins_builtin_mic() {
+        let bridge = include_str!("ios_bridge.m");
+        assert!(
+            bridge.contains("(with_mic && allow_bluetooth)\n            ? AVAudioSessionModeVoiceChat\n            : AVAudioSessionModeDefault"),
+            "ModeVoiceChat implicitly enables Bluetooth HFP and must only be used when allow_bluetooth is true"
+        );
+        assert!(bridge.contains("AVAudioSessionPortHeadsetMic"));
+        assert!(bridge.contains("AVAudioSessionPortUSBAudio"));
+        assert!(bridge.contains("AVAudioSessionPortBuiltInMic"));
+        assert!(bridge.contains("[session setPreferredInput:builtin_mic error:&err]"));
+        assert!(bridge.contains("[session setPreferredInput:nil error:&err]"));
+        assert!(bridge.contains("AVAudioSessionRouteChangeNotification"));
+        assert!(bridge.contains("g_audio_prefer_builtin_mic"));
     }
 
     #[test]

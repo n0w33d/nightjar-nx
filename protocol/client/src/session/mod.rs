@@ -7,6 +7,8 @@
 //! `Connection.c`, the thread and socket parts of `VideoStream.c`, `AudioStream.c` and
 //! `ControlStream.c`, with Nightjar's `android_connection.c` (input-only sessions, the
 //! microphone with the last stage), its network grace and video receive buffer patches.
+//! Modified 2026-12-24 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
+//! to read packet and frame counters together.
 //!
 //! Applications plug in a [`VideoDecoder`], an [`AudioRenderer`] and a [`Listener`]; the
 //! session never decodes, renders or plays anything itself. It is platform-neutral: the
@@ -30,6 +32,7 @@ use std::time::{Duration, Instant};
 
 pub use audio::AUDIO_QUEUE_BOUND;
 pub use gauges::{AudioGauges, VideoGauges};
+pub(crate) use net::route_toward;
 pub use net::{is_nat64_with, is_on_link, is_private, ReceiveBuffer};
 pub(crate) use net::local_address_toward;
 pub use roam::{NetworkChange, NetworkHint, RoamingConfig};
@@ -40,6 +43,8 @@ use shared::{lost_code, HostWatch, Microphone, Parts};
 use start::start;
 
 use crate::audio::AudioStats;
+use crate::connect::jumbo_memory::JumboPath;
+pub use rubylight_wire::launch_timeline::Timeline;
 use crate::control::driver::ControlHandle;
 use crate::control::{
     ClientMessage, ConnectionStatus, ControlEvent, HdrMetadata, SendError,
@@ -149,6 +154,8 @@ pub struct SessionConfig {
     /// Control and input only: no video or audio threads, decoders or timeouts
     /// (Nightjar's input-only sessions).
     pub input_only: bool,
+    /// Play host audio only. No decoder, input stream or microphone.
+    pub speakers_only: bool,
     /// A remote monitor session (Nightjar's `AndroidRemoteMonitor`): view-only. The input
     /// stream is never started, so nothing is sent from this client, and the mouse is not
     /// wiggled to wake the host's cursor.
@@ -189,6 +196,11 @@ pub struct SessionConfig {
     /// The host advertised `CursorShapeVersion` 3: automatic mouse mode may ask for cursor
     /// state (visibility, clip, composited) on `0x5542`.
     pub cursor_state: bool,
+    /// The path the packet size was picked for: how the stream ends decides whether the next start
+    /// there needs a jumbo packet test.
+    pub jumbo_path: Option<JumboPath>,
+    /// The launch this session belongs to, begun by the app; logged with the first frame.
+    pub timeline: Arc<Timeline>,
 }
 
 /// The decoder's answer for a frame (`DR_OK`, `DR_NEED_IDR`).
@@ -355,9 +367,13 @@ pub trait Listener: Send + Sync {
     /// name why a 10-bit packed request streams 8-bit, and so the client can remember them for
     /// its next launch (which comes before DESCRIBE).
     fn host_packed444_modes(&self, _modes: u8) {}
+    /// The Dolby codecs the host would send for this stream's channels (`RtspOutcome::host_dolby`),
+    /// so the client can suggest passthrough only where it works.
+    fn host_dolby(&self, _codecs: u8) {}
     /// The HDR format this stream's ANNOUNCE asked for (one `rubylight_protocol::hdr` bit, 0 for
     /// stock HDR), with the `hdr::DV_81_FULL_RANGE` flag beside a Dolby Vision 8.1 asked for full
-    /// range; called with [`Listener::host_packed444_modes`]: before the decoder's setup, so
+    /// range and `hdr::PACKED_HDR10_PLUS` on a packed 4:4:4 stream asked for with HDR10+; called
+    /// with [`Listener::host_packed444_modes`]: before the decoder's setup, so
     /// it decodes what the host was actually asked for.
     fn announced_hdr_format(&self, _format: u8) {}
     /// Called alongside [`Listener::host_control_messages`] when RTSP negotiated capture-start
@@ -367,6 +383,14 @@ pub trait Listener: Send + Sync {
     /// failure, a video timeout or a socket error. Called once, on its own thread, so it may
     /// stop the session.
     fn connection_terminated(&self, _error: i32) {}
+    /// Why the PC says this device's last stream failed (`RustHostLastFailure`), asked of the PC
+    /// now; None without an answer. Called before [`Listener::connection_terminated`], on its
+    /// thread's behalf, when the PC ended the stream in a long silence
+    /// ([`Session::host_gave_up`]): only it knows whether it merely lost this device. May block; a
+    /// late answer is not waited for.
+    fn host_failure(&self) -> Option<String> {
+        None
+    }
     /// Everything else the host sends or the control stream notices: connection status,
     /// rumble, trigger rumble, motion requests, LEDs, adaptive triggers, HDR mode, controller
     /// haptics and audio, host timing, clock sync replies and cursor shapes. Called on the
@@ -522,6 +546,7 @@ impl Session {
         listener: Arc<dyn Listener>,
         interrupt: &Interrupt,
     ) -> Result<Session, StartError> {
+        let jumbo_path = config.jumbo_path.clone();
         let mut parts = Parts::new(
             listener.clone(),
             config.network_priority,
@@ -538,6 +563,8 @@ impl Session {
         ) {
             Ok(()) => {
                 parts.shared.started();
+                // Only now: a start that failed says nothing about the packets.
+                parts.jumbo_path = jumbo_path;
                 Ok(Session { parts })
             }
             Err(mut error) => {
@@ -558,6 +585,13 @@ impl Session {
     /// ([`ControlHandle::said_goodbye`]).
     pub fn host_said_goodbye(&self) -> bool {
         self.control_opt().is_some_and(|control| control.said_goodbye())
+    }
+
+    /// Whether the PC said that the stream failed, just back from a long silence
+    /// ([`ControlHandle::gave_up`]). For the Android app, which asks the PC itself instead of in
+    /// [`Listener::host_failure`].
+    pub fn host_gave_up(&self) -> bool {
+        self.control_opt().is_some_and(|control| control.gave_up())
     }
 
     /// Readies the check after the host's goodbye ([`crate::host_loss`]): `port` is the PC's HTTPS
@@ -801,6 +835,13 @@ impl Session {
         self.parts.video_shared.as_ref().map_or(0, |video| video.queue.len())
     }
 
+    /// The newest video frame number and its raw 90 kHz RTP timestamp, available from
+    /// the first accepted packet. Both wrap. The frame may still be incomplete or lost.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn incoming_video_timestamp(&self) -> Option<(u32, u32)> {
+        self.parts.video_shared.as_ref()?.incoming_video_timestamp()
+    }
+
     /// ENet's round-trip time and its variance, while connected.
     pub fn rtt(&self) -> Option<(Duration, Duration)> {
         self.control_opt().and_then(|control| control.round_trip_time())
@@ -841,7 +882,7 @@ impl Session {
             ..Default::default()
         };
         if let Some(video) = &self.parts.video_shared {
-            stats.video = *video.stats.lock().unwrap_or_else(|p| p.into_inner());
+            stats.video = video.stats();
             stats.frames_submitted = video.counters.submitted.load(Ordering::Relaxed);
             stats.frames_need_idr = video.counters.need_idr.load(Ordering::Relaxed);
             stats.decode_queue_overflows = video.counters.queue_overflows.load(Ordering::Relaxed);

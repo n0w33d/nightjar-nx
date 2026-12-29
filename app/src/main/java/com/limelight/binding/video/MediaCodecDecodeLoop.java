@@ -401,7 +401,9 @@ final class MediaCodecDecodeLoop {
      */
     int beforeDecodeUnit(int decodeUnitLength, int frameNumber, int frameType,
                          char frameHostProcessingLatency, long receiveTimeUs,
-                         long receiveTimeNs, long presentationTimeUs) {
+                         long receiveTimeNs, long presentationTimeUs, long enqueueTimeUs) {
+        // An IDR's parameter sets come first, each far too small to count.
+        r.telemetry.onCompletePicture(decodeUnitLength, receiveTimeUs, enqueueTimeUs);
         // A frame's first unit (an IDR's VPS or SPS, or its picture): the frame may be the first at
         // a size the UI asked for.
         boolean restartForSize = frameNumber != r.lastFrameNumber && r.reconfigure.applyStreamChanges();
@@ -572,9 +574,14 @@ final class MediaCodecDecodeLoop {
         return timestampUs;
     }
 
-    void logVividDropIfNeeded(String vividDecoder, int[] vividRange) {
+    void logVividDropIfNeeded(String vividDecoder, boolean dolbyVision, int[] vividRange) {
         if (vividRange != null && !vividSeiDropLogged) {
             vividSeiDropLogged = true;
+            if (dolbyVision) {
+                LimeLog.info("Dolby Vision: frames reach " + vividDecoder + " without the host's HDR10+ and HDR Vivid SEI (" +
+                        (vividRange[1] - vividRange[0]) + " bytes)");
+                return;
+            }
             LimeLog.warning("HDR Vivid: " + vividDecoder + " shows Vivid as SDR on displays without it;" +
                     " frames reach it without the host's Vivid SEI (" + (vividRange[1] - vividRange[0]) +
                     " bytes), with HDR10+ and HDR10");
@@ -601,7 +608,7 @@ final class MediaCodecDecodeLoop {
                               char frameHostProcessingLatency, long receiveTimeNs, long enqueueTimeNs,
                               long presentationTimeUs) {
         // Before queuing: the decoder may hand the frame back before queueInputBuffer returns.
-        if (r.hostFrameTimes || r.session.trackContentRate) r.hostFrameClock.onQueued(timestampUs, presentationTimeUs);
+        r.hostFrameClock.onQueued(timestampUs, presentationTimeUs);
         if (!queueNextInputBuffer(timestampUs, currentCodecFlags, frameNumber, receiveTimeNs, enqueueTimeNs,
                 frameHostProcessingLatency, presentationTimeUs)) {
             return MoonBridge.DR_NEED_IDR;

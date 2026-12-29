@@ -7,6 +7,7 @@
 //! `android_present_clock.c`), which built on moonlight-common-c (GPL-3.0, Cameron Gutman and
 //! contributors); the golden tests in `client/tests` keep what it recorded.
 
+pub mod advice;
 pub mod audio_haptics;
 mod bridge;
 pub mod capabilities;
@@ -14,14 +15,17 @@ pub mod collections;
 pub mod color_lut;
 pub mod connect;
 pub mod console;
+pub mod controller_maps;
 pub mod display_profile;
 pub mod doctor_v2;
 pub mod echo;
 mod engine;
 pub mod extras;
 pub mod files;
+mod frame_gen;
 mod frame_warp;
 pub mod game_info;
+pub mod games_outside;
 pub mod hdr_calibration;
 pub mod hosts;
 pub mod hosts_meta;
@@ -51,6 +55,7 @@ pub mod policy_power;
 pub mod policy_quality;
 pub mod policy_recovery;
 pub mod policy_roaming;
+pub mod policy_screen;
 pub mod policy_ui_70;
 pub mod policy_video_codec;
 pub mod policy_video_pacing;
@@ -59,7 +64,9 @@ mod renderers;
 pub mod session_actions;
 pub mod sharp_color;
 pub mod simple_profile;
+pub mod split_screen;
 mod slab;
+pub mod spatial_sound;
 pub mod stream_menu;
 pub mod stun;
 mod touchpad;
@@ -127,6 +134,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     color_range: jint,
     host_features: jint,
     input_only: jboolean,
+    speakers_only: jboolean,
     enable_mic: jboolean,
     haptics_pcm: jboolean,
     pyrowave_link_mbps: jint,
@@ -150,6 +158,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     receive_coalescing: jboolean,
     decode_queue_bound: jint,
     wifi_keep_awake_requested: jboolean,
+    screen_rate_x100: jint,
 ) -> jint {
     let Some(bridge) = bridge::get() else {
         platform::error("RustBridge.startConnection before init");
@@ -198,17 +207,21 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     stream.pyrowave_pace_mbps = pyrowave_pace_mbps.max(0);
     stream.client_wireless = client_wireless == JNI_TRUE;
     stream.wifi_keepawake = wifi_keep_awake_requested == JNI_TRUE;
+    stream.screen_rate_x100 = screen_rate_x100.max(0) as u32;
     stream.audio_passthrough = extras::audio_passthrough(audio_passthrough);
     stream.hdr_format = hdr_format as u8 & rubylight_protocol::hdr::ALL;
     // Java adds the flag when its Dolby Vision decoder takes the stream full range.
     stream.dolby_vision_full_range =
         hdr_format as u8 & rubylight_protocol::hdr::DV_81_FULL_RANGE != 0;
+    // And this one when it hands HDR10+ to the window it draws the unpacked picture into.
+    stream.packed_hdr10_plus = hdr_format as u8 & rubylight_protocol::hdr::PACKED_HDR10_PLUS != 0;
     stream.video_fec = extras::video_fec(video_fec_percentage);
     let config = SessionConfig {
         stream,
         location: extras::location(streaming_remotely),
         network_grace: Duration::from_millis(network_grace_ms.max(0) as u64),
         input_only,
+        speakers_only: speakers_only == JNI_TRUE,
         remote_monitor: remote_monitor == JNI_TRUE,
         unbatched_input: unbatched_input == JNI_TRUE,
         network_priority: network_priority == JNI_TRUE,
@@ -227,6 +240,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
         cursor_shape_large: extras::cursor_shape_large(host_features),
         // HostCapabilities.NATIVE_CURSOR_STATE: CursorShapeVersion 3.
         cursor_state: extras::cursor_state(host_features),
+        jumbo_path: engine::take_jumbo_path(),
+        timeline: engine::launch(),
     };
     engine::start(
         bridge,
@@ -241,6 +256,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
             pen_barrel_roll: host_features & 16 != 0,
         },
     )
+}
+
+/// "Gyro button" for the streams started from now on; an unknown value is Always.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_setGyroButton(
+    mut env: JNIEnv,
+    _: JClass,
+    button: JString,
+) {
+    engine::set_gyro_button(&string(&mut env, &button).unwrap_or_default());
 }
 
 #[unsafe(no_mangle)]
@@ -277,6 +302,19 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_hostSaidGoodb
     _: JClass,
 ) -> jboolean {
     if engine::with_session(false, |s| s.host_said_goodbye()) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// Whether the PC ended the Rust engine's stream in a long silence, reported as a lost connection.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_hostGaveUp(
+    _: JNIEnv,
+    _: JClass,
+) -> jboolean {
+    if engine::with_session(false, |s| s.host_gave_up()) {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -369,6 +407,15 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_setWifiKeepAw
     enabled: jboolean,
 ) {
     engine::with_session((), |s| s.set_wifi_keepawake_uplink(enabled == JNI_TRUE));
+}
+
+/// The address of frame generation's C table for the native renderers (`frame_gen_api.h`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameGenApi(
+    _: JNIEnv,
+    _: JClass,
+) -> jlong {
+    frame_gen::api_address()
 }
 
 /// The address of the C table the native renderers call (`frame_warp_api.h`).

@@ -590,14 +590,39 @@ public class HostCapabilitiesTest {
     }
 
     @Test
+    public void losingNativeHostControlKeepsTheSameTargetForTheHttpRequest() throws Exception {
+        String run = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+        String host = "<RustHostVersion>8.1.6</RustHostVersion><PairStatus>1</PairStatus>"
+                + "<NativeApiVersion>1</NativeApiVersion>";
+        String grants = "{\"api_version\":1,\"host\":{\"name\":\"RL\",\"version\":\"8.1.6\",\"unique_id\":\"rl\"},"
+                + "\"features\":[\"session.targeted_quit\",\"session.targeted_end\"],\"permissions\":{\"list\":true,"
+                + "\"view\":true,\"launch\":true,\"host_control\":true}}";
+        HostCapabilities base = caps(host + "<GameQuitTarget>" + run + "</GameQuitTarget>");
+        assertEquals(run, base.gameQuitTarget().checked());
+        assertFalse(base.has(TARGETED_QUIT));
+        HostCapabilities authorized = base.withNativeCapabilities(grants);
+        assertTrue(authorized.has(TARGETED_QUIT));
+        HostCapabilities denied = authorized.withNativeCapabilities(grants.replace("\"host_control\":true", "\"host_control\":false"));
+        assertFalse(denied.has(TARGETED_QUIT));
+        assertTrue(denied.has(TARGETED_END));
+        assertFalse(base.withNativeCapabilities(grants.replace("\"launch\":true", "\"launch\":false")).has(TARGETED_END));
+        assertEquals(run, denied.gameQuitTarget().checked());
+        HostCapabilities missing = caps(host).withNativeCapabilities(grants);
+        assertFalse(missing.has(TARGETED_QUIT));
+        assertFalse(missing.has(TARGETED_END));
+        assertFalse("a native-only offer cannot authorize legacy Quit", missing.gameQuitTarget().canQuit());
+    }
+
+    @Test
     public void unrecognizedHostsRuleNothingOutAndNeverSeenHostsKnowNothing() {
         HostCapabilities other = caps("<appversion>7.1.431.0</appversion><PairStatus>1</PairStatus>");
         for (Feature feature : Feature.values()) {
             assertFalse(other.has(feature));
             assertTrue(HostCapabilities.UNKNOWN.availability(feature).isUnknown());
-            if (feature == SLEEP) {
-                // Paired: a host with Sleep PC would have sent its power fields.
-                assertTrue(other.availability(feature).isNever());
+            if (feature == SLEEP || feature == TARGETED_QUIT || feature == TARGETED_END) {
+                // A paired host would have sent its power fields or the game-target marker, even when idle.
+                assertTrue(feature.name(), other.availability(feature).isNever());
+                assertFalse(feature.name(), other.mayHave(feature));
                 continue;
             }
             assertTrue(feature.name(), other.availability(feature).isUnknown());
@@ -645,6 +670,16 @@ public class HostCapabilitiesTest {
                     HostCapabilities.parseRubylightVersion(ascending[i]), HostCapabilities.parseRubylightVersion(ascending[i + 1])));
             assertTrue(ascending[i + 1], HostCapabilities.versionAtLeast(
                     HostCapabilities.parseRubylightVersion(ascending[i + 1]), HostCapabilities.parseRubylightVersion(ascending[i])));
+        }
+    }
+
+    @Test
+    public void aVersionThatNobodyKnowsIsNeverNewEnough() {
+        for (String version : new String[] {"8.1.1", "8.1.2", "8.2.0-rc.1", "9.0.0"}) {
+            assertTrue(version, HostCapabilities.rubylightAtLeast(version, "8.1.1"));
+        }
+        for (String version : new String[] {null, "", "test", "8.1.0", "8.1.1-rc.4", "8.0.12"}) {
+            assertTrue(String.valueOf(version), !HostCapabilities.rubylightAtLeast(version, "8.1.1"));
         }
     }
 
@@ -873,32 +908,47 @@ public class HostCapabilitiesTest {
     }
 
     @Test
+    public void screenChangeNeedsExactlyTheVersionThisClientSpeaks() {
+        String host = "<RustHostVersion>8.1.0</RustHostVersion>";
+        HostCapabilities offered = caps(host + "<ScreenChangeVersion>1</ScreenChangeVersion>");
+        assertTrue(offered.has(SCREEN_CHANGE));
+        assertTrue(HostCapabilities.fromJson(offered.toJson()).has(SCREEN_CHANGE));
+        assertFalse(caps(host + "<ScreenChangeVersion>2</ScreenChangeVersion>").has(SCREEN_CHANGE));
+        for (String version : new String[] {"", "<ScreenChangeVersion>0</ScreenChangeVersion>",
+                "<ScreenChangeVersion>bad</ScreenChangeVersion>"}) {
+            assertNever(caps(host + version), SCREEN_CHANGE);
+        }
+        assertUnknown(HostCapabilities.UNKNOWN, SCREEN_CHANGE);
+        assertFalse(HostCapabilities.UNKNOWN.has(SCREEN_CHANGE));
+    }
+
+    @Test
     public void privacyCurtainMonitorSwitchAndDvrDownloadAreCapabilityGated() throws Exception {
         HostCapabilities base = TestHosts.fixture("rubylight-native-serverinfo.xml");
-        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, DVR_DOWNLOAD}) {
+        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD}) {
             assertUnknown(base, f);
             assertFalse(base.has(f));
         }
 
         String offeredJson = "{\"api_version\":1,\"host\":{\"name\":\"RL\",\"version\":\"8.0.0\",\"unique_id\":\"rl\"},"
-                + "\"features\":[\"session.privacy_curtain\",\"session.monitor_switch\",\"stream.dvr.download\"],"
+                + "\"features\":[\"session.privacy_curtain\",\"session.monitor_switch\",\"session.frame_generation\",\"stream.dvr.download\"],"
                 + "\"permissions\":{\"list\":true,\"view\":true,\"launch\":false,\"host_control\":false}}";
         HostCapabilities offered = base.withNativeCapabilities(offeredJson);
         HostCapabilities restored = HostCapabilities.fromJson(offered.toJson());
-        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, DVR_DOWNLOAD}) {
+        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD}) {
             assertTrue(offered.has(f));
             assertTrue(restored.has(f));
         }
 
         String listOnlyJson = offeredJson.replace("\"view\":true", "\"view\":false");
         HostCapabilities listOnly = base.withNativeCapabilities(listOnlyJson);
-        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, DVR_DOWNLOAD}) {
+        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD}) {
             assertNever(listOnly, f);
         }
 
         for (String fixture : new String[] {"sunshine-serverinfo.xml", "apollo-serverinfo.xml", "gamestream-serverinfo.xml"}) {
             HostCapabilities other = TestHosts.fixture(fixture);
-            for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, DVR_DOWNLOAD, WORKSTATION_AGENT}) {
+            for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD, WORKSTATION_AGENT}) {
                 assertNever(other, f);
             }
         }

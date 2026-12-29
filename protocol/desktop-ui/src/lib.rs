@@ -3,14 +3,17 @@
 
 pub use nightjar_desktop_config::VERSION;
 pub use nightjar_desktop_config::{
-    app_types, config, gamepad_types, hosts_types, latency_bench_state, network_types, pads_view,
-    pin_lock, power_types, shortcuts, stream_types, strings, window_place_types, wol_types,
+    app_types, config, controller_layers, gamepad_types, hosts_types, latency_bench_state,
+    network_types, pads_view, pin_lock, power_types, shortcuts, stream_types, strings,
+    window_place_types, wol_types,
 };
 
 pub mod ambient;
 pub mod conn_test;
 pub mod console;
 pub mod coop_page;
+pub mod cover_choice;
+pub mod cover_queue;
 pub mod device;
 pub mod folders_page;
 pub mod glyphs;
@@ -18,6 +21,7 @@ pub mod gui;
 pub mod host_page;
 pub mod hosts_model;
 pub mod input_source;
+pub mod lens_frame;
 pub mod live_glass;
 pub mod menu_style;
 pub mod nav_repeat;

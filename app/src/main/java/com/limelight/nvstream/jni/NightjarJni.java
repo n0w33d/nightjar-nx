@@ -112,7 +112,7 @@ public final class NightjarJni {
             int audioConfiguration, int supportedVideoFormats,
             int clientRefreshRateX100, byte[] riAesKey, byte[] riAesIv,
             int videoCapabilities, int colorSpace, int colorRange,
-            int hostFeatures, boolean inputOnly, boolean enableMic,
+            int hostFeatures, boolean inputOnly, boolean speakersOnly, boolean enableMic,
             boolean hapticsPcm, int pyrowaveLinkMbps, int pyrowavePaceMbps,
             boolean clientWireless, int networkGracePeriodMs, boolean packed444,
             int packed444Modes, boolean remoteMonitor, boolean unbatchedInput,
@@ -121,7 +121,10 @@ public final class NightjarJni {
             boolean pyrowaveEarly, boolean codecDirect,
             boolean receiveDecodePriority, boolean frameWarpRequested,
             boolean receiveCoalescing, int decodeQueueBound,
-            boolean wifiKeepAwakeRequested);
+            boolean wifiKeepAwakeRequested, int screenRateX100);
+
+    /** {@code list_gyro_button} for the streams started from now on. */
+    public static native void setGyroButton(String button);
 
     public static native void stopConnection();
 
@@ -145,6 +148,8 @@ public final class NightjarJni {
     }
 
     public static native boolean hostSaidGoodbye();
+
+    public static native boolean hostGaveUp();
 
     public static native String getHostAddress();
 
@@ -272,9 +277,13 @@ public final class NightjarJni {
 
     public static native boolean frameWarpOffered();
 
+    public static native void frameWarpDisplay(float refreshHz, int rotation);
+
     public static native boolean wifiKeepAwakeActive();
 
     public static native void setWifiKeepAwakeUplink(boolean enabled);
+
+    public static native long frameGenApi();
 
     public static native long frameWarpApi();
 
@@ -297,6 +306,7 @@ public final class NightjarJni {
     public static native int getMicrophoneState();
 
     public static native int getHostPacked444Modes();
+    public static native int getHostDolby();
 
     public static native int getAnnouncedHdrFormat();
 
@@ -304,7 +314,7 @@ public final class NightjarJni {
 
     public static native boolean requestReconfigure(int width, int height, int fpsMillihz);
 
-    public static native boolean sendHostTimingRequest(boolean enabled);
+    public static native boolean sendHostTimingRequest(boolean enabled, int framePacing, boolean leftToPc);
 
     public static native boolean sendLinkNoticeRequest(boolean enabled);
 
@@ -347,6 +357,8 @@ public final class NightjarJni {
     public static native boolean sendTextInputRequest(boolean enabled);
 
     public static native boolean sendRateChange(int serial, int bitrateKbps, int fpsMillihz);
+
+    public static native boolean sendScreenChange(int sequence, int panel, int width, int height);
 
     public static native boolean sendStreamDvr(int requestId, int op, int durationSecs);
 
@@ -570,11 +582,12 @@ public final class NightjarJni {
     public static String workSessionSetCapabilities(
             long handle, boolean securityKey, boolean wheelInput, boolean penInput,
             boolean clipboardImage, boolean filesDownload, boolean fileCancel, boolean multiApp,
-            boolean microphone, boolean desktopPresentation, boolean tabletGranted) {
+            boolean microphone, boolean desktopPresentation, boolean windowEnd,
+            boolean tabletGranted) {
         ensureLibraryLoaded();
         return nativeWorkSessionSetCapabilities(handle, securityKey, wheelInput, penInput,
                 clipboardImage, filesDownload, fileCancel, multiApp, microphone, desktopPresentation,
-                tabletGranted);
+                windowEnd, tabletGranted);
     }
 
     public static boolean workSessionSendWheel(long handle, long windowId, long incarnation,
@@ -737,13 +750,6 @@ public final class NightjarJni {
                 version, destination, size, sha256, stagingPath, name);
     }
 
-    private static native String nativeWorkSessionOpen(
-            String address, int httpPort, int httpsPort, int workPort,
-            String serverCertificatePem, String uniqueId,
-            byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8,
-            String attachmentToken, long generation, String role, String scope,
-            boolean workspacesOffered);
-
     private static native String nativeWorkSessionOpenWithBinding(
             String address, int httpPort, int httpsPort, int workPort,
             String serverCertificatePem, String uniqueId,
@@ -788,7 +794,8 @@ public final class NightjarJni {
     private static native String nativeWorkSessionSetCapabilities(
             long handle, boolean securityKey, boolean wheelInput, boolean penInput,
             boolean clipboardImage, boolean filesDownload, boolean fileCancel, boolean multiApp,
-            boolean microphone, boolean desktopPresentation, boolean tabletGranted);
+            boolean microphone, boolean desktopPresentation, boolean windowEnd,
+            boolean tabletGranted);
 
     private static native boolean nativeWorkSessionSendWheel(
             long handle, long windowId, long incarnation, int x, int y, int dx, int dy);
@@ -844,10 +851,6 @@ public final class NightjarJni {
     private static native String nativeWorkSessionPollFileEvent(long handle);
 
     private static native int nativeWorkSessionTakeDownloadFd(long handle, long transferId);
-
-    private static native String nativeWorkSessionReconnect(
-            long handle, int workPort, String attachmentToken, long generation, String role,
-            String scope);
 
     private static native String nativeWorkSessionReconnectWithBinding(
             long handle, int workPort, String attachmentToken, long generation, String role,
@@ -956,6 +959,40 @@ public final class NightjarJni {
 
     private static native String nativeWakeRelayRequest(long id, String bundle, WakeRelayListener listener);
 
+    /** Opens the TV wake-relay worker on the app's private files directory; 0 on failure. */
+    public static long wakeRelayHostOpen(String filesDir, String deviceName) {
+        ensureLoaded();
+        return nativeWakeRelayHostOpen(filesDir, deviceName);
+    }
+
+    /** Starts, stops or pauses the TV wake-relay worker. False when it cannot serve yet: nothing is paired. */
+    public static boolean wakeRelayHostSync(long handle, boolean enabled, boolean streaming) {
+        if (handle <= 0) return false;
+        ensureLoaded();
+        return nativeWakeRelayHostSync(handle, enabled, streaming);
+    }
+
+    /** The worker's JSON status, without secrets. */
+    public static String wakeRelayHostStatus(long handle) {
+        if (handle <= 0) return "{}";
+        ensureLoaded();
+        return nativeWakeRelayHostStatus(handle);
+    }
+
+    public static void wakeRelayHostStop(long handle) {
+        if (handle <= 0) return;
+        ensureLoaded();
+        nativeWakeRelayHostStop(handle);
+    }
+
+    private static native long nativeWakeRelayHostOpen(String filesDir, String deviceName);
+
+    private static native boolean nativeWakeRelayHostSync(long handle, boolean enabled, boolean streaming);
+
+    private static native String nativeWakeRelayHostStatus(long handle);
+
+    private static native void nativeWakeRelayHostStop(long handle);
+
     public static String gameInfoCall(String request) {
         ensureLoaded();
         return nativeGameInfoCall(request);
@@ -973,6 +1010,14 @@ public final class NightjarJni {
 
     private static native String nativeInternetPlayCall(String request);
 
+    // Membership edits return an empty string on success or an error to show locally.
+    public static native String privateNetworksInit(String root, String device, boolean tailscale, boolean zerotier);
+    public static native void privateNetworksEnabled(boolean enabled);
+    public static native String privateNetworksConfigure(String provider, String network, boolean routes);
+    public static native String privateNetworksRemove(String id);
+    public static native String privateNetworksLogin(String id);
+    public static native String privateNetworksStatus();
+
     private static native String nativeOpenPlayCall(String request);
 
     private static native String nativeGameInfoCall(String request);
@@ -985,6 +1030,11 @@ public final class NightjarJni {
     public static String uriCall(String request) {
         ensureLibraryLoaded();
         return nativeUriCall(request);
+    }
+
+    public static String gamesOutsideCall(String request) {
+        ensureLibraryLoaded();
+        return nativeGamesOutsideCall(request);
     }
 
     public static String hdrCalibrationCall(String request) {
@@ -1010,6 +1060,8 @@ public final class NightjarJni {
     private static native String nativeCapabilitiesCall(String request);
 
     private static native String nativeUriCall(String request);
+
+    private static native String nativeGamesOutsideCall(String request);
 
     private static native String nativeHdrCalibrationCall(String request);
 

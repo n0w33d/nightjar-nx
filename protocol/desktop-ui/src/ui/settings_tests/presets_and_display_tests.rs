@@ -98,7 +98,7 @@ fn presets_show_only_on_the_sections_they_change_with_chips_of_one_size() {
         "Audio",
         "Streaming",
         "App",
-        "Advanced",
+        "Expert",
     ] {
         f.l.settings_view.section = SETTINGS_SECTIONS
             .iter()
@@ -117,11 +117,11 @@ fn presets_show_only_on_the_sections_they_change_with_chips_of_one_size() {
     assert!(shows(&f, "Presets"), "{:?}", f.drawn);
 }
 
-/// The four presets are one line of chips down to a 900-point window and past it: beside the
-/// label while the row has room for both, then under it. Narrower still they are two lines of two
-/// whose second chips start under each other, as on a phone, and no chip leaves the window.
+/// The presets stand under their label: one line of chips where the rows have their full width, and two
+/// columns whose second chips start under each other beside the list of a small window and on a phone. No
+/// chip leaves the window.
 #[test]
-fn the_presets_are_one_line_at_900_points_and_two_lines_of_two_in_a_narrow_window() {
+fn the_presets_are_one_line_in_a_wide_column_and_two_columns_in_a_narrow_one() {
     const CHIPS: [&str; 5] = [
         "Native (recommended)",
         "Enthusiast",
@@ -158,37 +158,33 @@ fn the_presets_are_one_line_at_900_points_and_two_lines_of_two_in_a_narrow_windo
     };
     // The chips' words start under the label's last line when they are under it.
     let under = |chips: &[Rect; 5], label: Rect| chips[0].top() > label.bottom() + 12.0;
-    for width in [1280.0, 960.0] {
+    for width in [1280.0, 760.0] {
         let (chips, label) = chips_at(width);
-        assert!(one_line(&chips), "{width}: one line, in order: {chips:?}");
         assert!(
-            chips[0].left() > label.right() && !under(&chips, label),
-            "{width}: beside the label: {chips:?} {label:?}"
+            one_line(&chips) && under(&chips, label),
+            "{width}: one line under the label: {chips:?} {label:?}"
         );
     }
-    let (chips, label) = chips_at(760.0);
-    assert!(
-        one_line(&chips) && under(&chips, label),
-        "one line under the label: {chips:?} {label:?}"
-    );
-    let (chips, label) = chips_at(520.0);
-    assert!(
-        under(&chips, label) && one_line(&chips[..2]) && one_line(&chips[2..4]),
-        "two columns under the label: {chips:?} {label:?}"
-    );
-    assert!(
-        chips[2].top() > chips[0].bottom(),
-        "the second line is under the first: {chips:?}"
-    );
-    assert!(
-        chips[4].top() > chips[2].bottom(),
-        "the third line is under the second: {chips:?}"
-    );
-    assert!(
-        (chips[0].left() - chips[2].left()).abs() < 1.0
-            && (chips[1].left() - chips[3].left()).abs() < 1.0,
-        "in two columns: {chips:?}"
-    );
+    for width in [960.0, 520.0] {
+        let (chips, label) = chips_at(width);
+        assert!(
+            under(&chips, label) && one_line(&chips[..2]) && one_line(&chips[2..4]),
+            "two columns under the label: {chips:?} {label:?}"
+        );
+        assert!(
+            chips[2].top() > chips[0].bottom(),
+            "the second line is under the first: {chips:?}"
+        );
+        assert!(
+            chips[4].top() > chips[2].bottom(),
+            "the third line is under the second: {chips:?}"
+        );
+        assert!(
+            (chips[0].left() - chips[2].left()).abs() < 1.0
+                && (chips[1].left() - chips[3].left()).abs() < 1.0,
+            "in two columns: {chips:?}"
+        );
+    }
 }
 
 /// Native puts back what the presets set, the desktop's defaults among them, and turns on every
@@ -222,7 +218,7 @@ fn a_preset_sets_and_reads_the_desktops_settings() {
             frame_pacing: crate::config::FramePacing::Latency,
             ..Settings::default()
         },
-        "Native's Lowest latency, and the rest are the defaults"
+        "Native's Low latency, and the rest are the defaults"
     );
     assert_eq!(
         presets::chosen(&preset_current(&Settings::default(), true)),
@@ -341,19 +337,21 @@ fn frame_pacing_is_one_row_when_vrr_is_off() {
             ..Settings::default()
         });
         f.l.tearing_supported = true;
-        f.l.settings_view.section = "Essentials";
+        f.l.settings_view.section = "Quick settings";
         f.settle();
-        assert_eq!(
-            setting_keys(&f).contains(&"frame_pacing"),
-            frame_pacing_shown
-        );
+        assert!(setting_keys(&f).contains(&"simple_smoothness"));
+        assert!(!setting_keys(&f).contains(&"frame_pacing"));
         open_folds(&mut f);
         f.l.settings_view.section = "Display & image";
         f.settle();
         let what = format!("VRR {vrr} {pacing:?}: {:?}", f.drawn);
         assert_eq!(shows(&f, "Frame pacing"), frame_pacing_shown, "{what}");
         assert_eq!(shows(&f, "V-Sync"), vsync_shown, "{what}");
-        assert_eq!(shows(&f, "Fractional V-Sync"), vsync_shown, "{what}");
+        assert_eq!(
+            shows(&f, "Fractional V-Sync"),
+            fractional_vsync_applies(&video_driver()),
+            "{what}"
+        );
         assert!(!shows(&f, "Keep only the newest frame"), "{what}");
         if frame_pacing_shown {
             assert!(setting_keys(&f).contains(&"frame_pacing"), "{what}");
@@ -622,8 +620,8 @@ fn a_games_settings_offer_the_rtx_enhancements_its_host_reports() {
     }
 }
 
-/// V-Sync and Fractional V-Sync sit side by side and explain when VRR, V-Sync off, or a
-/// desktop without presentation feedback leaves them unused.
+/// V-Sync always stands there. Its two switches say why they do nothing with VRR, which can fall back
+/// to V-Sync once the stream runs, and leave with V-Sync off.
 #[test]
 fn the_even_cadence_says_why_where_it_holds_nothing() {
     let mut f = settings_with(Settings {
@@ -634,39 +632,34 @@ fn the_even_cadence_says_why_where_it_holds_nothing() {
     f.l.tearing_supported = true;
     open_folds(&mut f);
     in_section(&mut f, "Display & image");
+    // A desktop that never reports when pictures are shown (every Mac) isn't offered that row.
+    let fractional = fractional_vsync_applies(&video_driver());
     assert!(
-        shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Display phase lock"),
+        shows(&f, "V-Sync")
+            && shows(&f, "Fractional V-Sync") == fractional
+            && shows(&f, "Display phase lock"),
         "{:?}",
         f.drawn
     );
     let keys = setting_keys(&f);
     let vsync_pos = keys.iter().position(|k| *k == "vsync").expect("vsync row");
-    assert_eq!(
-        keys.get(vsync_pos + 1),
-        Some(&"fractional_vsync"),
-        "Fractional V-Sync sits right next to V-Sync: {keys:?}"
-    );
-    assert_eq!(
-        keys.get(vsync_pos + 2),
-        Some(&"phase_lock"),
-        "Display phase lock sits right next to V-Sync and Fractional V-Sync: {keys:?}"
-    );
-    let desktop_note = !fractional_vsync_applies(&video_driver());
-    assert_eq!(
-        shows(
-            &f,
-            "Not used: this desktop doesn’t report when pictures are shown"
-        ),
-        desktop_note,
-        "{:?}",
-        f.drawn
+    let own: &[&str] = if fractional {
+        &["fractional_vsync", "phase_lock"]
+    } else {
+        &["phase_lock"]
+    };
+    assert!(
+        keys[vsync_pos + 1..].starts_with(own),
+        "its switches stand right under V-Sync: {keys:?}"
     );
     f.l.settings.vrr = true;
     f.settle();
+    // Frame pacing above them is gone.
+    let keys = setting_keys(&f);
+    let vsync_pos = keys.iter().position(|k| *k == "vsync").expect("vsync row");
     assert!(
         shows(&f, "V-Sync")
-            && shows(&f, "Fractional V-Sync")
-            && shows(&f, "Display phase lock")
+            && keys[vsync_pos + 1..].starts_with(own)
             && shows(&f, "Not used with Variable refresh rate"),
         "{:?}",
         f.drawn
@@ -675,21 +668,27 @@ fn the_even_cadence_says_why_where_it_holds_nothing() {
     f.l.settings.vsync = false;
     f.settle();
     assert!(
-        shows(&f, "V-Sync")
-            && shows(&f, "Fractional V-Sync")
-            && shows(&f, "Display phase lock")
-            && shows(&f, "Not used without V-Sync"),
-        "V-Sync off marks Fractional V-Sync and Display phase lock unused: {:?}",
+        shows(&f, "V-Sync") && !shows(&f, "Fractional V-Sync") && !shows(&f, "Display phase lock"),
+        "V-Sync off takes Fractional V-Sync and Display phase lock along: {:?}",
         f.drawn
     );
-    assert!(
-        !shows(
-            &f,
-            "Not used: this desktop doesn’t report when pictures are shown"
-        ),
-        "V-Sync off: no desktop cadence note: {:?}",
-        f.drawn
-    );
+}
+
+/// Display phase lock has the pictures arrive a few milliseconds before the refresh, where they wait
+/// for it. So its text promises no delay it can't keep, in the same words as Android's.
+#[test]
+fn display_phase_lock_is_described_as_on_android() {
+    let strings = include_str!("../../../../../app/src/main/res/values/strings.xml");
+    let android = strings
+        .split("<string name=\"summary_phase_lock\">")
+        .nth(1)
+        .and_then(|text| text.split("</string>").next())
+        .expect("Android's text");
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    in_section(&mut f, "Display & image");
+    point_at(&mut f, "Display phase lock");
+    assert!(shows(&f, android), "{:?}", f.drawn);
 }
 
 /// V-Sync, Fractional V-Sync, and Display phase lock are independent user-overridable switches next to each other.
@@ -737,7 +736,7 @@ fn vsync_and_fractional_vsync_are_independent_overridable_switches() {
     );
 
     // Picking Balanced turns V-Sync on automatically while keeping the user's Fractional V-Sync and Display phase lock.
-    click_value(&mut f, "Frame pacing", "Lowest latency");
+    click_value(&mut f, "Frame pacing", "Low latency");
     click_last(&mut f, "Balanced");
     f.settle();
     assert_eq!(
@@ -782,7 +781,7 @@ fn vsync_and_fractional_vsync_are_independent_overridable_switches() {
     );
     assert!(
         shows(&f, "Not used without V-Sync"),
-        "note explains Frame pacing / Fractional V-Sync / Display phase lock are unused: {:?}",
+        "the two switches the user changed stay and say why: {:?}",
         f.drawn
     );
     click_switch(&mut f, "Fractional V-Sync");
@@ -1158,4 +1157,17 @@ fn update_check_status_shows_live_feedback_in_settings_and_about() {
     f.l.update_status = UpdateCheckStatus::UpToDate;
     f.settle();
     assert!(shows(&f, "You have the latest version"));
+}
+
+#[test]
+fn about_names_the_package_managers_command() {
+    use crate::ui::about::installed_by_line;
+    assert_eq!(
+        installed_by_line("winget", "winget upgrade", true),
+        "Installed with winget. You can also update it with: winget upgrade"
+    );
+    assert_eq!(
+        installed_by_line("Flatpak", "flatpak update", false),
+        "Installed with Flatpak. Update it with: flatpak update"
+    );
 }

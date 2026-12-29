@@ -101,14 +101,13 @@ public class ConsoleAndControlCenterUxPolishTest {
             assertEquals("Day DANGER uses soft rose fill token",
                     ContextCompat.getColor(activity, R.color.nj_day_color_danger_soft_fill), danger.restFill());
 
-            ActionSheet sheet = new ActionSheet(activity, "Options", true);
-            MaterialButton quit = sheet.addFooterAction(R.drawable.ic_stop, "Quit game", true);
+            MaterialButton quit = ActionSheetRows.addFooterAction(activity, new ActionSheet.FooterBar(activity, 6),
+                    R.drawable.ic_stop, "Quit game", true, null, 8, true, false);
             int dangerText = quit.getCurrentTextColor();
             assertEquals("Day footer destructive action uses dark crimson ink",
                     ContextCompat.getColor(activity, R.color.nj_day_color_danger_text), dangerText);
             double dangerRatio = ColorUtils.calculateContrast(dangerText, danger.restFill() | 0xFF000000);
             assertTrue("Day DANGER contrast >= 4.5:1 (was " + dangerRatio + ")", dangerRatio >= 4.5);
-            sheet.dismiss();
         }
     }
 
@@ -285,7 +284,7 @@ public class ConsoleAndControlCenterUxPolishTest {
                 assertTrue("Chip enforces min touch target", chip.shouldEnsureMinTouchTargetSize());
                 assertTrue("Chip minHeight >= touchMin", chip.getMinHeight() >= touchMin);
             }
-            assertEquals("6 metric switches + 1 HDR contrast switch", 7, switches.size());
+            assertEquals("5 metric switches + 1 HDR contrast switch", 6, switches.size());
             for (MaterialSwitch sw : switches) {
                 assertTrue("Switch minHeight >= touchMin", sw.getMinimumHeight() >= touchMin);
                 assertTrue("Switch carries GlassControlDrawable focus ring background",

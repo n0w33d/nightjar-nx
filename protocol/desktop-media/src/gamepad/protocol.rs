@@ -3,6 +3,7 @@
 //! Controller types, capability flags, and arrival/rumble reporting follow moonlight-qt's
 //! `app/streaming/input/gamepad.cpp` (GPL-3.0, Cameron Gutman and contributors).
 
+use nightjar_core::control::events::{ADAPTIVE_TRIGGER_LEFT, ADAPTIVE_TRIGGER_RIGHT};
 use nightjar_core::input::InputQueue;
 use nightjar_core::input::packets::{button, capability, motion_type};
 use nightjar_core::session::InputHandle;
@@ -10,14 +11,16 @@ use nightjar_policy::controllers::Controllers;
 use rubylight_protocol::ps_speaker_pcm::PS_SPEAKER_CAPABILITY;
 use sdl3_sys::everything::*;
 
+use crate::controller_layers::MappingLayers;
 use crate::gamepad_types::*;
 use crate::steam_controller_2026::{
     Sc26Manager, Sc26QueuedEvent, moonlight_buttons_to_sdl_mask, sc26_joystick_id,
-    sdl_button_bit_to_moonlight, synth_removed_event,
+    sdl_button_bit_to_moonlight, synth_removed_event, with_sdl_buttons,
 };
 
 use super::pad::Guide;
 use super::{Action, Gamepads, Pad, quit_mask};
+use nightjar_policy::controller::pad_shortcut::trigger_pulled;
 
 /// How long a rumble of the PC lasts at most, in milliseconds. The PC sends one only when it changes
 /// and a zero to stop it, which never comes once the connection is gone.
@@ -43,6 +46,130 @@ fn with_device_motion(kind: u8, caps: u16, connect_as: u8) -> (u8, u16) {
         kind
     };
     (kind, caps | capability::ACCEL | capability::GYRO)
+}
+
+/// Only hardware facts and the main mappings of connected pads cross to the connecting thread.
+/// No SDL handles, per-game maps, or access to a controller that's playing another stream.
+#[derive(Clone, Default)]
+pub struct LaunchControllers {
+    pub(crate) playstation_mask: u32,
+    pads: Vec<LaunchPad>,
+}
+
+#[derive(Clone)]
+struct LaunchPad {
+    sent: u8,
+    key: String,
+    main: Mapping,
+    /// Direct Steam Controllers derive their capabilities from their protocol instead of SDL.
+    sdl: Option<SdlDescription>,
+}
+
+#[derive(Clone, Copy)]
+struct SdlDescription {
+    kind: u8,
+    caps: u16,
+    physical: u32,
+    deck_grips: Option<bool>,
+    deck_touchpads: bool,
+}
+
+impl SdlDescription {
+    fn buttons(self, mapping: &Mapping, swap: bool) -> u32 {
+        let mut supported = mapping.map_buttons(self.physical, swap);
+        if let Some(all) = self.deck_grips {
+            let grips = super::steam_deck_imu::DeckImu::grip_buttons(all, mapping);
+            let click = if self.deck_touchpads {
+                button::TOUCHPAD
+            } else {
+                0
+            };
+            supported |= mapping.map_buttons(moonlight_buttons_to_sdl_mask(grips | click), false);
+        }
+        supported
+    }
+}
+
+impl LaunchControllers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pads.is_empty()
+    }
+
+    pub(crate) fn add_steam(
+        &mut self,
+        sc26: &Sc26Manager,
+        settings: &crate::config::Settings,
+        mut listed: u16,
+        mappings: &std::collections::BTreeMap<String, Mapping>,
+    ) {
+        let players = Controllers::from_saved(settings.controllers, settings.multi_controller);
+        self.playstation_mask |= sc26.launch_playstation_mask(settings);
+        for (index, key) in sc26.launch_slots() {
+            let Some(sent) = players.sent_index(index) else {
+                continue;
+            };
+            if listed & (1 << sent) == 0 {
+                listed |= 1 << sent;
+                self.pads.push(LaunchPad {
+                    sent,
+                    main: mappings.get(&key).cloned().unwrap_or_default(),
+                    key,
+                    sdl: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn list(
+        &self,
+        settings: &crate::config::Settings,
+        layers: &MappingLayers,
+    ) -> String {
+        let (_, forced) = nightjar_policy::controller::resolve_emulated_controller(
+            &settings.emulated_controller,
+            false,
+        );
+        self.pads
+            .iter()
+            .map(|pad| {
+                let mapping = layers.resolve(&pad.key, Some(&pad.main));
+                let (kind, caps, buttons) = match pad.sdl {
+                    Some(sdl) => (
+                        sdl.kind,
+                        sdl.caps,
+                        sdl.buttons(&mapping, settings.swap_face_buttons),
+                    ),
+                    None => crate::steam_controller_2026::Sc26Controller::arrival_with(
+                        &mapping,
+                        settings.into(),
+                        forced,
+                        settings.controller_motion,
+                    ),
+                };
+                format!("{}:{kind}:{caps}:{buttons}", pad.sent)
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(key: &str, physical: u32) -> Self {
+        Self {
+            playstation_mask: 1,
+            pads: vec![LaunchPad {
+                sent: 0,
+                key: key.to_owned(),
+                main: Mapping::default(),
+                sdl: Some(SdlDescription {
+                    kind: CTYPE_PS,
+                    caps: 0,
+                    physical,
+                    deck_grips: None,
+                    deck_touchpads: false,
+                }),
+            }],
+        }
+    }
 }
 
 impl Gamepads {
@@ -72,69 +199,58 @@ impl Gamepads {
         let _ = queue.send_controller_arrival(0, self.active_mask() | 1, kind, buttons, caps);
     }
 
-    /// Rubylight's prepared controller list for a launch with `settings`: empty with "Controllers"
-    /// Off, with One player the first controller as player 1 alone.
-    pub fn launch_controllers(&self, settings: &crate::config::Settings) -> String {
+    /// Capture hardware once, even if a Resume only learns its game's identity after serverinfo.
+    /// Scoped remaps affect the supported buttons, never Connect as or the PlayStation mask.
+    pub fn launch_snapshot(&self, settings: &crate::config::Settings) -> LaunchControllers {
+        let mut snapshot = LaunchControllers::default();
+        if !settings.controllers {
+            return snapshot;
+        }
         let players = Controllers::from_saved(settings.controllers, settings.multi_controller);
-        let (_, forced_ctype) = nightjar_policy::controller::resolve_emulated_controller(
+        let (_, forced) = nightjar_policy::controller::resolve_emulated_controller(
             &settings.emulated_controller,
             false,
         );
         let device_motion = device_motion(settings) && !self.has_gyro();
         let mut listed = 0u16;
-        let mut entries: Vec<String> = self
-            .pads
-            .iter()
-            .filter_map(|pad| {
-                let sent = players.sent_index(pad.index)?;
-                if listed & (1 << sent) != 0 {
-                    return None;
-                }
+        for pad in &self.pads {
+            let Some(sent) = players.sent_index(pad.index).filter(|sent| *sent < 16) else {
+                continue;
+            };
+            let main = self.mappings.get(&pad.key).cloned().unwrap_or_default();
+            let mut sdl = sdl_description(pad, &main, forced);
+            if !settings.controller_motion {
+                sdl.caps &= !(capability::ACCEL | capability::GYRO);
+            }
+            if device_motion && sent == 0 {
+                (sdl.kind, sdl.caps) =
+                    with_device_motion(sdl.kind, sdl.caps, main.effective_connect_as(forced));
+            }
+            if sdl.kind == CTYPE_UNKNOWN {
+                sdl.kind = CTYPE_XBOX;
+            }
+            snapshot.playstation_mask |= u32::from(sdl.kind == CTYPE_PS) << sent;
+            if listed & (1 << sent) == 0 {
                 listed |= 1 << sent;
-                let (mut kind, buttons, mut caps) = describe_with(pad, forced_ctype);
-                if !settings.controller_motion {
-                    caps &= !(capability::ACCEL | capability::GYRO);
-                }
-                if device_motion && sent == 0 {
-                    let connect_as = pad.mapping.effective_connect_as(forced_ctype);
-                    (kind, caps) = with_device_motion(kind, caps, connect_as);
-                }
-                let kind = if kind == CTYPE_UNKNOWN {
-                    CTYPE_XBOX
-                } else {
-                    kind
-                };
-                Some(format!("{sent}:{kind}:{caps}:{buttons}"))
-            })
-            .collect();
-        entries.extend(self.sc26.launch_controllers(settings, &mut listed));
-        entries.join(",")
+                snapshot.pads.push(LaunchPad {
+                    sent,
+                    key: pad.key.clone(),
+                    main,
+                    sdl: Some(sdl),
+                });
+            }
+        }
+        snapshot.add_steam(&self.sc26, settings, listed, &self.mappings);
+        snapshot
     }
 
-    /// The gamepad slots a launch sends as PlayStation controllers (`psmap`), as
-    /// [`Self::launch_controllers`] numbers them; the launch masks it by the gamepad mask.
-    pub fn launch_playstation_mask(&self, settings: &crate::config::Settings) -> u32 {
-        let players = Controllers::from_saved(settings.controllers, settings.multi_controller);
-        let (_, forced_ctype) = nightjar_policy::controller::resolve_emulated_controller(
-            &settings.emulated_controller,
-            false,
-        );
-        let device_motion = device_motion(settings) && !self.has_gyro();
-        let sdl_mask = self
-            .pads
-            .iter()
-            .fold(0, |mask, pad| match players.sent_index(pad.index) {
-                Some(sent) if sent < 16 => {
-                    let (mut kind, _, caps) = describe_with(pad, forced_ctype);
-                    if device_motion && sent == 0 {
-                        let connect_as = pad.mapping.effective_connect_as(forced_ctype);
-                        kind = with_device_motion(kind, caps, connect_as).0;
-                    }
-                    mask | (u32::from(kind == CTYPE_PS) << sent)
-                }
-                _ => mask,
-            });
-        sdl_mask | self.sc26.launch_playstation_mask(settings)
+    #[cfg(test)]
+    pub(crate) fn launch_controllers(
+        &self,
+        settings: &crate::config::Settings,
+        layers: &MappingLayers,
+    ) -> String {
+        self.launch_snapshot(settings).list(settings, layers)
     }
 
     /// Scans and probes physical SC26 devices outside the `InputQueue` mutex before stream start
@@ -143,6 +259,7 @@ impl Gamepads {
         if self.sc26_disabled {
             return;
         }
+        self.sc26_rescan = false;
         // Exclude Steam Virtual Gamepad (`28de:11ff`) from reserved SDL slots so a newly linked
         // physical SC26 claims its slot cleanly before the duplicate virtual pad is evicted below.
         let used: Vec<u8> = self
@@ -183,8 +300,17 @@ impl Gamepads {
         let mask = self.active_mask();
         let forced_ctype = self.forced_ctype;
         let device_motion = self.device_motion && !self.has_gyro();
+        let swap = self.swap_face_buttons;
         for pad in self.pads.iter_mut().filter(|pad| !pad.refused) {
-            announce(pad, mask, self.motion, device_motion, forced_ctype, queue);
+            announce(
+                pad,
+                Some(mask),
+                self.motion,
+                device_motion,
+                swap,
+                forced_ctype,
+                queue,
+            );
         }
         self.sc26.announce_all(mask, self.motion, queue);
     }
@@ -193,14 +319,28 @@ impl Gamepads {
         let mask = self.active_mask();
         let forced_ctype = self.forced_ctype;
         let device_motion = self.device_motion && !self.has_gyro();
+        let mut arrived = self.sc26.has_unannounced();
+        let swap = self.swap_face_buttons;
         for pad in self
             .pads
             .iter_mut()
             .filter(|pad| !pad.announced && !pad.refused)
         {
-            announce(pad, mask, self.motion, device_motion, forced_ctype, queue);
+            announce(
+                pad,
+                (!self.one_player).then_some(mask),
+                self.motion,
+                device_motion,
+                swap,
+                forced_ctype,
+                queue,
+            );
+            arrived = true;
         }
         self.sc26.announce_new(mask, self.motion, queue);
+        if arrived && self.one_player {
+            self.send_removed(0, queue);
+        }
     }
 
     pub(crate) fn has_unannounced(&self) -> bool {
@@ -211,17 +351,8 @@ impl Gamepads {
     /// `InputQueue` mutex. Always flushes disconnects (`scan_removed`, `poll_removed`) and
     /// `cancelled_touches` when `input` is present, while gating new announcements and live
     /// `Input`/`Battery` reports on `send_live`. Locks `input` ONLY when there is actual host work.
-    pub fn poll_sc26_handle(
-        &mut self,
-        input: Option<&InputHandle>,
-        send_live: bool,
-    ) -> Option<Action> {
-        self.poll_sc26_handle_with_local_actions(input, send_live, true)
-    }
-
-    /// Like [`Self::poll_sc26_handle`], gating local SC26 chords (Hold-Guide, Back-as-menu,
-    /// Quit/Menu combos) on `local_actions` while preserving live gameplay forwarding when
-    /// `send_live` is true.
+    /// Gates local SC26 chords (Hold-Guide, Back-as-menu, Quit/Menu combos) on `local_actions`
+    /// while preserving live gameplay forwarding when `send_live` is true.
     pub fn poll_sc26_handle_with_local_actions(
         &mut self,
         input: Option<&InputHandle>,
@@ -280,12 +411,13 @@ impl Gamepads {
             }
         }
         let before_scan = self.sc26.count();
+        let force_scan = std::mem::take(&mut self.sc26_rescan);
         let (scan_removed, scan_removed_indices, scan_cancelled) = self.sc26.scan_ex(
             &self.arbitration,
             &used_buf[..used_len],
             self.one_player,
             self.controller_limit(),
-            false,
+            force_scan,
         );
         self.sc26.probe_needed();
         let mut suppressed_slots = Vec::new();
@@ -325,6 +457,7 @@ impl Gamepads {
             if local_actions {
                 action = self.apply_sc26_live_chords(&mut drained);
             } else {
+                self.off_sc26_shortcuts(&drained);
                 self.sync_sc26_unfocused_chords(&mut drained);
             }
         }
@@ -350,7 +483,7 @@ impl Gamepads {
                     if u16::from(slot) < u16::from(self.controller_limit()) {
                         let cleared_mask = mask & !(1u16 << slot);
                         if let Some(pad) = self.sent_as(u16::from(slot)).find(|pad| pad.announced) {
-                            send_state(pad, mask, q);
+                            send_state(pad, self.peers(pad.id, q.controller_identity()), mask, q);
                         } else {
                             let _ = q.send_controller(
                                 u16::from(slot),
@@ -366,15 +499,20 @@ impl Gamepads {
                 }
                 if needs_announce {
                     self.sc26.announce_new(mask, motion, q);
+                    if self.one_player {
+                        self.send_removed(0, q);
+                    }
                 }
                 if let Some(pending) = drained.take() {
-                    let poll_removed = Sc26Manager::flush_drained_mode_with(
+                    let sdl = self.sdl_reports(q.controller_identity());
+                    let poll_removed = Sc26Manager::flush_combined(
                         pending,
                         mask,
                         motion,
                         forced_ctype,
                         send_live,
                         q,
+                        |i, report| self.sc26.share_report(i, report, sdl),
                     );
                     for slot in poll_removed {
                         self.send_removed(slot, q);
@@ -471,6 +609,7 @@ impl Gamepads {
             if back_opens_menu {
                 decoded.buttons &= !button::BACK;
             }
+            decoded.buttons = c.chord.visible_buttons(decoded.buttons);
             if back_as_guide && (decoded.buttons & button::BACK) != 0 {
                 decoded.buttons = (decoded.buttons & !button::BACK) | button::SPECIAL;
             }
@@ -482,6 +621,19 @@ impl Gamepads {
                     sdl_button_bit_to_moonlight(c.chord.guide_bit)
                 };
                 decoded.buttons |= tapped;
+            }
+            c.map_input(decoded);
+        }
+    }
+
+    /// Without focus no combo runs; what one hid stays hidden until it is let go.
+    fn off_sc26_shortcuts(&mut self, drained: &crate::steam_controller_2026::Sc26Drained) {
+        for ev in &drained.events {
+            if let Sc26QueuedEvent::Input { index, decoded, .. } = ev
+                && let Some(c) = self.sc26.find_by_index_mut(*index)
+                && let Some(gate) = &mut c.chord.shortcut_gate
+            {
+                gate.off(moonlight_buttons_to_sdl_mask(decoded.buttons));
             }
         }
     }
@@ -495,17 +647,22 @@ impl Gamepads {
         let guide_hold = self.guide_hold;
         let quit = quit_mask(self.quit_combo);
         let menu_combo = super::menu_combo_mask(self.menu_combo, self.quit_combo);
+        let menu_also = super::menu_also_mask(self.menu_combo, self.quit_combo);
         let now = std::time::Instant::now();
         let mut action = None;
+        let rules = self.shortcut_rules(true);
+        // Reports a passed-on Select needs before the one it was in, by that one's place.
+        let mut leading = Vec::new();
 
-        for ev in &mut drained.events {
+        for (place, ev) in drained.events.iter_mut().enumerate() {
             let Sc26QueuedEvent::Input {
+                connect_as,
                 index,
+                slot,
                 decoded,
                 touches,
                 send_accel,
                 send_gyro,
-                ..
             } = ev
             else {
                 continue;
@@ -514,8 +671,11 @@ impl Gamepads {
                 continue;
             };
             let sdl_buttons = moonlight_buttons_to_sdl_mask(decoded.buttons);
+            super::pad::watch(&mut c.chord.shortcut_gate, rules, c.chord.prev_live_buttons);
             let changed = sdl_buttons ^ c.chord.prev_live_buttons;
             c.chord.prev_live_buttons = sdl_buttons;
+            let triggers = (decoded.left_trigger, decoded.right_trigger);
+            let old_triggers = std::mem::replace(&mut c.chord.prev_triggers, triggers);
 
             let mut tapped_bit = 0u32;
             let mut neutralize = false;
@@ -594,9 +754,9 @@ impl Gamepads {
                     if back_opens_menu && bit as i32 == SDL_GAMEPAD_BUTTON_BACK.0 {
                         let physical_raw = c.chord.raw_buttons & sdl_buttons;
                         let held = physical_raw | flag;
-                        if held != quit && (menu_combo == 0 || held != menu_combo) {
+                        if held != quit && held != menu_combo && held != menu_also {
                             c.chord.back_waiting = physical_raw != 0
-                                && ((held & !quit) == 0 || super::waits_for(held, menu_combo));
+                                && ((held & !quit) == 0 || super::waits_for(held, menu_also));
                             if !c.chord.back_waiting {
                                 action = Some(Action::Menu);
                             }
@@ -619,7 +779,7 @@ impl Gamepads {
                             0
                         })
                         & sdl_buttons;
-                    if held != 0 && (held == quit || (menu_combo != 0 && held == menu_combo)) {
+                    if held != 0 && (held == quit || held == menu_combo || held == menu_also) {
                         action = Some(if held == quit {
                             Action::Quit
                         } else {
@@ -634,6 +794,7 @@ impl Gamepads {
             }
 
             if neutralize {
+                c.chord.pause_shortcuts();
                 drained
                     .cancelled_touches
                     .extend(c.take_cancelled_contacts());
@@ -668,7 +829,47 @@ impl Gamepads {
                     };
                     decoded.buttons |= tapped;
                 }
+                if let Some(gate) = &mut c.chord.shortcut_gate {
+                    let ms = super::pad::gate_ms(now);
+                    let pulled = trigger_pulled(old_triggers.0, triggers.0)
+                        || trigger_pulled(old_triggers.1, triggers.1);
+                    let passed = (rules.here && pulled && gate.pass_on(ms))
+                        .then(|| gate.visible(sdl_buttons & !changed));
+                    let step = if rules.here {
+                        gate.step(sdl_buttons, rules.assigned, ms)
+                    } else {
+                        gate.off(sdl_buttons);
+                        Default::default()
+                    };
+                    let visible = gate.visible(sdl_buttons);
+                    if let Some(before) = passed.or(step.before) {
+                        let mut first = *decoded;
+                        (first.left_trigger, first.right_trigger) = old_triggers;
+                        first.buttons = with_sdl_buttons(first.buttons, sdl_buttons, before);
+                        c.map_input(&mut first);
+                        leading.push((
+                            place,
+                            Sc26QueuedEvent::Input {
+                                connect_as: *connect_as,
+                                index: *index,
+                                slot: *slot,
+                                decoded: first,
+                                touches: [None, None],
+                                send_accel: false,
+                                send_gyro: false,
+                            },
+                        ));
+                    }
+                    decoded.buttons = with_sdl_buttons(decoded.buttons, sdl_buttons, visible);
+                    if let Some(combo) = step.fired {
+                        action = Some(Action::Shortcut(combo));
+                    }
+                }
+                c.map_input(decoded);
             }
+        }
+        for (place, first) in leading.into_iter().rev() {
+            drained.events.insert(place, first);
         }
         action
     }
@@ -699,16 +900,35 @@ impl Gamepads {
         }
         let mask = self.active_mask();
         if let Some(pad) = self.sent_as(u16::from(index)).find(|pad| pad.announced) {
-            send_state(pad, mask, queue);
+            send_state(
+                pad,
+                self.peers(pad.id, queue.controller_identity()),
+                mask,
+                queue,
+            );
             return;
         }
-        let _ = queue.send_controller(u16::from(index), mask, 0, 0, 0, (0, 0), (0, 0));
+        let report = if self.one_player {
+            self.sc26.combined(Report::default())
+        } else {
+            Report::default()
+        };
+        let _ = queue.send_controller(
+            u16::from(index),
+            mask,
+            report.buttons,
+            report.lt,
+            report.rt,
+            report.ls,
+            report.rs,
+        );
     }
 
     /// Rumble from the host for gamepad `index`, on every controller sent as it; motor speeds 0-65535.
     pub fn rumble(&self, index: u16, low: u16, high: u16) {
         use nightjar_policy::rumble::shape;
-        if self.disable_rumble {
+        // A zero always reaches the motors, even with vibration turned off mid-rumble.
+        if self.disable_rumble && (low != 0 || high != 0) {
             return;
         }
         self.sc26.rumble(
@@ -736,7 +956,7 @@ impl Gamepads {
 
     pub fn rumble_triggers(&self, index: u16, left: u16, right: u16) {
         use nightjar_policy::rumble::shape;
-        if self.disable_rumble {
+        if self.disable_rumble && (left != 0 || right != 0) {
             return;
         }
         for pad in self.sent_as(index) {
@@ -754,13 +974,34 @@ impl Gamepads {
 
     /// Stops local rumble and trigger rumble across every open pad (e.g. when Quick Suspend pauses).
     pub fn stop_rumble(&self) {
+        self.feedback_suppressed.set(true);
         self.sc26.rumble(None, 0, 0);
         for pad in &self.pads {
+            if let Some(audio) = &pad.audio {
+                audio.stop_haptics();
+            }
+            if let Some(bt) = &pad.bt_audio {
+                bt.stop_haptics();
+            }
+            // Adaptive trigger resistance stays on the controller until it is let go.
+            send_trigger_effect(pad, 0x0C, 0x05, 0x05, &[0; 10], &[0; 10]);
             // SAFETY: open gamepads.
             unsafe {
                 SDL_RumbleGamepad(pad.handle, 0, 0, 0);
                 SDL_RumbleGamepadTriggers(pad.handle, 0, 0, 0);
             }
+        }
+    }
+
+    /// A short pulse on one controller, so the player holding it feels it arrive on a split
+    /// screen side. Nothing with rumble turned off.
+    pub fn rumble_hello(&self, id: SDL_JoystickID) {
+        if self.disable_rumble {
+            return;
+        }
+        if let Some(pad) = self.pads.iter().find(|p| p.id == id) {
+            // SAFETY: an open gamepad.
+            unsafe { SDL_RumbleGamepad(pad.handle, 0x5000, 0x5000, 150) };
         }
     }
 
@@ -816,6 +1057,7 @@ impl Gamepads {
         for pad in self.sent_as(index) {
             // SAFETY: an open gamepad.
             unsafe { SDL_SetGamepadLED(pad.handle, r, g, b) };
+            pad.game_light.set(true);
             if let Some(audio) = &pad.audio {
                 audio.send(pad.handle);
             }
@@ -831,8 +1073,78 @@ impl Gamepads {
         left: &[u8; 10],
         right: &[u8; 10],
     ) {
+        // One that arrives after the unplug is not for the next controller in that place.
+        if self.sent_as(index).next().is_none() {
+            return;
+        }
+        self.remember_trigger_effect(index, flags, type_left, type_right, left, right);
+        if self.feedback_suppressed.get() {
+            return;
+        }
         for pad in self.sent_as(index) {
             send_trigger_effect(pad, flags, type_left, type_right, left, right);
+        }
+    }
+
+    /// Keeps the last effect of each trigger separately; a message may carry only one side.
+    fn remember_trigger_effect(
+        &self,
+        index: u16,
+        flags: u8,
+        type_left: u8,
+        type_right: u8,
+        left: &[u8; 10],
+        right: &[u8; 10],
+    ) {
+        let mut memory = self.trigger_memory.borrow_mut();
+        let Some(slot) = memory.0.get_mut(usize::from(index)) else {
+            return;
+        };
+        if flags & ADAPTIVE_TRIGGER_LEFT != 0 {
+            slot.left = Some(super::TriggerSide {
+                mode: type_left,
+                params: *left,
+            });
+        }
+        if flags & ADAPTIVE_TRIGGER_RIGHT != 0 {
+            slot.right = Some(super::TriggerSide {
+                mode: type_right,
+                params: *right,
+            });
+        }
+    }
+
+    /// Sends the remembered trigger effects again when feedback is allowed once more.
+    pub(super) fn replay_trigger_effects(&self) {
+        let memory = self.trigger_memory.borrow();
+        let empty = [0u8; 10];
+        for (index, triggers) in memory.0.iter().enumerate() {
+            let flags = (if triggers.left.is_some() {
+                ADAPTIVE_TRIGGER_LEFT
+            } else {
+                0
+            }) | (if triggers.right.is_some() {
+                ADAPTIVE_TRIGGER_RIGHT
+            } else {
+                0
+            });
+            if flags == 0 {
+                continue;
+            }
+            let (type_left, left) = match &triggers.left {
+                Some(side) => (side.mode, &side.params),
+                None => (0x05, &empty),
+            };
+            let (type_right, right) = match &triggers.right {
+                Some(side) => (side.mode, &side.params),
+                None => (0x05, &empty),
+            };
+            let Ok(index) = u16::try_from(index) else {
+                continue;
+            };
+            for pad in self.sent_as(index) {
+                send_trigger_effect(pad, flags, type_left, type_right, left, right);
+            }
         }
     }
 
@@ -865,11 +1177,16 @@ impl Gamepads {
         for idx in pad_indices {
             let on = rate_hz != 0 && self.pads[idx].accepts_motion_request_for(forced_ctype);
             let wanted_rate = if on { rate_hz } else { 0 };
-            if on && self.pads[idx].deck_imu.is_none() {
-                let _ = self.attach_deck_imu_on_demand(idx);
+            if self.pads[idx].deck_imu.is_none() && self.request_deck_motion(idx, slot, wanted_rate)
+            {
+                continue;
             }
             let pad = &mut self.pads[idx];
             if let Some(deck_imu) = &mut pad.deck_imu {
+                // A grip had the Deck read while the search runs: its end must not bring back the old rate.
+                if let Some(search) = &mut self.deck_search {
+                    search.update_rate(pad.id, slot, wanted_rate);
+                }
                 if on {
                     deck_imu.set_host_requested(true);
                 }
@@ -909,8 +1226,9 @@ impl Gamepads {
         }
     }
 
-    /// Stops every motor and sensor (stream end).
+    /// Stops every motor and sensor and gives the lights back (stream end).
     pub fn reset(&mut self) {
+        self.deck_search = None;
         for pad in &self.pads {
             send_trigger_effect(pad, 0x0C, 0x05, 0x05, &[0; 10], &[0; 10]);
         }
@@ -924,7 +1242,11 @@ impl Gamepads {
                 if deck_imu.is_host_requested()
                     && !super::steam_deck_imu::wants_steam_deck_motion(pad.mapping.connect_as)
                 {
-                    pad.deck_imu = None;
+                    if super::steam_deck_imu::remapped_grips(&pad.mapping) != 0 {
+                        deck_imu.set_host_requested(false);
+                    } else {
+                        pad.deck_imu = None;
+                    }
                 }
             }
             // SAFETY: open gamepads.
@@ -933,6 +1255,11 @@ impl Gamepads {
                 SDL_RumbleGamepadTriggers(pad.handle, 0, 0, 0);
                 SDL_SetGamepadSensorEnabled(pad.handle, SDL_SENSOR_ACCEL, false);
                 SDL_SetGamepadSensorEnabled(pad.handle, SDL_SENSOR_GYRO, false);
+                if pad.game_light.take() {
+                    let player = SDL_GetGamepadPlayerIndex(pad.handle);
+                    let [r, g, b] = pad.brand().resting_light(player);
+                    SDL_SetGamepadLED(pad.handle, r, g, b);
+                }
             }
             for rate in &pad.motion_rates {
                 rate.set(0);
@@ -950,6 +1277,8 @@ impl Gamepads {
         self.limit = None;
         self.forced_ctype = CTYPE_UNKNOWN;
         self.refused_notice_shown = false;
+        self.feedback_suppressed.set(false);
+        *self.trigger_memory.borrow_mut() = super::TriggerMemory::default();
         #[cfg(windows)]
         for sp in &mut self.suspended_pads {
             sp.reset_stream_state();
@@ -990,6 +1319,10 @@ impl Gamepads {
 }
 
 // SDL's DS5EffectsState_t excludes the USB/Bluetooth report framing and CRC.
+#[cfg_attr(
+    all(any(target_os = "ios", target_os = "tvos"), not(test)),
+    allow(dead_code)
+)]
 pub(super) fn trigger_effect(
     flags: u8,
     type_left: u8,
@@ -1018,8 +1351,22 @@ fn send_trigger_effect(
     // SAFETY: an open gamepad.
     unsafe {
         if SDL_GetGamepadType(pad.handle) == SDL_GAMEPAD_TYPE_PS5 {
-            let effect = trigger_effect(flags, type_left, type_right, left, right);
-            SDL_SendGamepadEffect(pad.handle, effect.as_ptr().cast(), effect.len() as i32);
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
+            for (flag, is_left, mode, bytes) in [
+                (0x04, false, type_right, right),
+                (0x08, true, type_left, left),
+            ] {
+                if flags & flag != 0 {
+                    let trigger = super::trigger_modes::decode(mode, bytes);
+                    let set = crate::ios_bridge::set_trigger(pad.handle, is_left, trigger);
+                    super::trigger_modes::log_once(mode, set);
+                }
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+            {
+                let effect = trigger_effect(flags, type_left, type_right, left, right);
+                SDL_SendGamepadEffect(pad.handle, effect.as_ptr().cast(), effect.len() as i32);
+            }
         }
     }
 }
@@ -1032,24 +1379,66 @@ fn pad_host_buttons(buttons: u32, controller_identity: bool) -> u32 {
     host_buttons(buttons, controller_identity)
 }
 
-pub(super) fn send_state(pad: &Pad, mask: u16, queue: &mut InputQueue) {
-    let deck_extra = pad.deck_imu.as_ref().map_or(0, |imu| imu.extra_buttons());
-    send_state_with_extra(pad, deck_extra, mask, queue);
+impl Gamepads {
+    /// Keep a stable order even when two sticks point opposite ways with equal force.
+    pub(super) fn peers(&self, id: SDL_JoystickID, identity: bool) -> Option<[Report; 2]> {
+        if !self.one_player {
+            return None;
+        }
+        let i = self.pads.iter().position(|p| p.id == id)?;
+        Some([
+            sdl_report(&self.pads[..i], identity),
+            self.sc26
+                .combined(sdl_report(&self.pads[i + 1..], identity)),
+        ])
+    }
+
+    pub(super) fn sdl_reports(&self, identity: bool) -> Report {
+        if !self.one_player {
+            return Report::default();
+        }
+        sdl_report(&self.pads, identity)
+    }
 }
 
-pub(super) fn send_state_with_extra(pad: &Pad, deck_extra: u32, mask: u16, queue: &mut InputQueue) {
+fn sdl_report(pads: &[Pad], identity: bool) -> Report {
+    let mut report = pads
+        .iter()
+        .filter(|p| p.announced && !p.refused && !p.mouse.active)
+        .map(Pad::report)
+        .fold(Report::default(), Report::with);
+    report.buttons = pad_host_buttons(report.buttons, identity);
+    report
+}
+
+pub(super) fn send_state(pad: &Pad, peers: Option<[Report; 2]>, mask: u16, queue: &mut InputQueue) {
+    let deck_extra = pad.deck_imu.as_ref().map_or(0, |imu| imu.extra_buttons());
+    send_state_with_extra(pad, peers, deck_extra, mask, queue);
+}
+
+pub(super) fn send_state_with_extra(
+    pad: &Pad,
+    peers: Option<[Report; 2]>,
+    deck_extra: u32,
+    mask: u16,
+    queue: &mut InputQueue,
+) {
     if pad.refused {
         return;
     }
-    let report = if pad.mouse.active {
+    let mut report = if pad.mouse.active {
         Report::default()
     } else {
         pad.report_with_extra(deck_extra)
     };
+    report.buttons = pad_host_buttons(report.buttons, queue.controller_identity());
+    if let Some([before, after]) = peers {
+        report = before.with(report).with(after);
+    }
     let _ = queue.send_controller(
         u16::from(pad.sent_as),
         mask,
-        pad_host_buttons(report.buttons, queue.controller_identity()),
+        report.buttons,
         report.lt,
         report.rt,
         report.ls,
@@ -1059,10 +1448,22 @@ pub(super) fn send_state_with_extra(pad: &Pad, deck_extra: u32, mask: u16, queue
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn describe(pad: &Pad) -> (u8, u32, u16) {
-    describe_with(pad, CTYPE_UNKNOWN)
+    describe_with(pad, &pad.mapping, false, CTYPE_UNKNOWN)
 }
 
-pub(super) fn describe_with(pad: &Pad, forced_ctype: u8) -> (u8, u32, u16) {
+/// What `pad` arrives as with `mapping`: its type, the buttons it sends and its capabilities.
+/// `swap` is the Nintendo layout.
+pub(super) fn describe_with(
+    pad: &Pad,
+    mapping: &Mapping,
+    swap: bool,
+    forced_ctype: u8,
+) -> (u8, u32, u16) {
+    let sdl = sdl_description(pad, mapping, forced_ctype);
+    (sdl.kind, sdl.buttons(mapping, swap), sdl.caps)
+}
+
+fn sdl_description(pad: &Pad, mapping: &Mapping, forced_ctype: u8) -> SdlDescription {
     // SAFETY: an open gamepad; read-only queries.
     unsafe {
         let detected = if super::steam_deck_imu::is_steam_deck_pad(pad.usb_id, &pad.name) {
@@ -1078,16 +1479,12 @@ pub(super) fn describe_with(pad: &Pad, forced_ctype: u8) -> (u8, u32, u16) {
                 _ => CTYPE_UNKNOWN,
             }
         };
-        let effective = pad.mapping.effective_connect_as(forced_ctype);
-        let kind = pad
-            .mapping
-            .arrival_type_with_override(detected, forced_ctype);
-        let mut supported = 0u32;
-        for (i, flag) in BUTTON_MAP.iter().enumerate() {
-            if SDL_GamepadHasButton(pad.handle, SDL_GamepadButton(i as i32)) {
-                supported |= pad.mapping.buttons[i].unwrap_or(*flag);
-            }
-        }
+        let effective = mapping.effective_connect_as(forced_ctype);
+        let kind = mapping.arrival_type_with_override(detected, forced_ctype);
+        let has_button = |i: &usize| SDL_GamepadHasButton(pad.handle, SDL_GamepadButton(*i as i32));
+        let physical = (0..BUTTON_MAP.len())
+            .filter(has_button)
+            .fold(0, |all, i| all | 1 << i);
         let props = SDL_GetGamepadProperties(pad.handle);
         let has = |name: *const std::ffi::c_char| SDL_GetBooleanProperty(props, name, false);
         let mut caps = 0u16;
@@ -1110,6 +1507,7 @@ pub(super) fn describe_with(pad: &Pad, forced_ctype: u8) -> (u8, u32, u16) {
         }
         let touchpads = SDL_GetNumGamepadTouchpads(pad.handle);
         let deck_touchpads = pad.has_deck_imu() && matches!(effective, CTYPE_PS | CTYPE_STEAM);
+        let deck_grips = pad.deck_imu.as_ref().map(|imu| imu.all_grips(mapping));
         if touchpads > 0 || deck_touchpads {
             caps |= capability::TOUCHPAD;
         }
@@ -1132,22 +1530,39 @@ pub(super) fn describe_with(pad: &Pad, forced_ctype: u8) -> (u8, u32, u16) {
         {
             caps |= capability::BATTERY_STATE;
         }
-        (kind, supported, arrival_capabilities_for(caps, effective))
+        SdlDescription {
+            kind,
+            caps: arrival_capabilities_for(caps, effective),
+            physical,
+            deck_grips,
+            deck_touchpads,
+        }
     }
 }
 
 fn announce(
     pad: &mut Pad,
-    mask: u16,
+    mask: Option<u16>,
     motion: bool,
     device_motion: bool,
+    swap: bool,
     forced_ctype: u8,
     queue: &mut InputQueue,
 ) {
     if pad.refused {
         return;
     }
-    let (mut kind, supported, mut caps) = describe_with(pad, forced_ctype);
+    let (mut kind, supported, mut caps) = describe_with(pad, &pad.mapping, swap, forced_ctype);
+    // Steam Input can supply the physical ID behind an Xbox layout. Only the live arrival
+    // carries that ID: without it a Steam arrival can be mistaken for a Deck. Keep exactly
+    // the buttons and sensors SDL reported, even when the host recognizes the controller.
+    if queue.controller_identity()
+        && pad.is_steam_virtual()
+        && nightjar_policy::sc26_hid::is_sc26(pad.usb_id.0, pad.usb_id.1)
+        && pad.mapping.effective_connect_as(forced_ctype) == CTYPE_UNKNOWN
+    {
+        kind = CTYPE_STEAM;
+    }
     if !motion {
         caps &= !(capability::ACCEL | capability::GYRO);
     }
@@ -1168,7 +1583,11 @@ fn announce(
     if identity != (0, 0) {
         let _ = queue.send_controller_identity(pad.sent_as, identity.0, identity.1);
     }
-    let _ = queue.send_controller_arrival(pad.sent_as, mask, kind, supported, caps);
+    if let Some(mask) = mask {
+        let _ = queue.send_controller_arrival(pad.sent_as, mask, kind, supported, caps);
+    } else {
+        let _ = queue.send_controller_capabilities(pad.sent_as, kind, supported, caps);
+    }
     pad.announced = true;
     if caps & capability::BATTERY_STATE != 0 {
         let mut percent = -1;
@@ -1314,7 +1733,7 @@ mod tests {
             assert!(!pads.pads[0].has_deck_imu());
             let (kind, _, caps) = describe(&pads.pads[0]);
             assert_eq!(caps & motion_caps, 0);
-            let default_launch = pads.launch_controllers(&Settings::default());
+            let default_launch = pads.launch_controllers(&Settings::default(), &Default::default());
             let parsed_default_caps: u16 =
                 default_launch.split(':').nth(2).unwrap().parse().unwrap();
             assert_eq!(parsed_default_caps & motion_caps, 0);
@@ -1335,14 +1754,17 @@ mod tests {
             pads.refresh_deck_imu();
             assert_eq!(describe(&pads.pads[0]).2 & motion_caps, motion_caps);
 
-            let with_motion = pads.launch_controllers(&Settings::default());
+            let with_motion = pads.launch_controllers(&Settings::default(), &Default::default());
             let parsed_caps: u16 = with_motion.split(':').nth(2).unwrap().parse().unwrap();
             assert_eq!(parsed_caps & motion_caps, motion_caps);
 
-            let no_motion = pads.launch_controllers(&Settings {
-                controller_motion: false,
-                ..Settings::default()
-            });
+            let no_motion = pads.launch_controllers(
+                &Settings {
+                    controller_motion: false,
+                    ..Settings::default()
+                },
+                &Default::default(),
+            );
             let parsed_no_motion: u16 = no_motion.split(':').nth(2).unwrap().parse().unwrap();
             assert_eq!(parsed_no_motion & motion_caps, 0);
 
@@ -1516,7 +1938,9 @@ mod tests {
                 }
             }
             fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-                Ok(Box::new(Dev(Arc::clone(&self.0))))
+                Ok(crate::steam_controller_2026::reporting_for_test(Dev(
+                    Arc::clone(&self.0),
+                )))
             }
         }
 
@@ -1673,9 +2097,9 @@ mod tests {
 
             // Under "auto", per-controller Connect as (PlayStation) is honored.
             let auto_settings = Settings::default();
-            let listed_auto = pads.launch_controllers(&auto_settings);
+            let listed_auto = pads.launch_controllers(&auto_settings, &Default::default());
             assert_eq!(listed_auto.split(':').nth(1).unwrap(), "2", "{listed_auto}");
-            assert_eq!(pads.launch_playstation_mask(&auto_settings), 1);
+            assert_eq!(pads.launch_snapshot(&auto_settings).playstation_mask, 1);
             assert_eq!(arrival_of(&mut pads).0, CTYPE_PS);
 
             // Stream emulated_controller = "steam" overrides per-controller Connect as to Steam Controller.
@@ -1683,13 +2107,13 @@ mod tests {
                 emulated_controller: "steam".into(),
                 ..Settings::default()
             };
-            let listed_steam = pads.launch_controllers(&steam_settings);
+            let listed_steam = pads.launch_controllers(&steam_settings, &Default::default());
             assert_eq!(
                 listed_steam.split(':').nth(1).unwrap(),
                 "4",
                 "{listed_steam}"
             );
-            assert_eq!(pads.launch_playstation_mask(&steam_settings), 0);
+            assert_eq!(pads.launch_snapshot(&steam_settings).playstation_mask, 0);
             pads.configure(&steam_settings);
             let (steam_kind, steam_caps) = arrival_of(&mut pads);
             assert_eq!(steam_kind, CTYPE_STEAM);
@@ -1704,7 +2128,7 @@ mod tests {
                 emulated_controller: "vhf_xbox_one".into(),
                 ..Settings::default()
             };
-            let listed_xbox = pads.launch_controllers(&xbox_settings);
+            let listed_xbox = pads.launch_controllers(&xbox_settings, &Default::default());
             let xbox_parts: Vec<&str> = listed_xbox.split(':').collect();
             assert_eq!(xbox_parts[1], "1", "{listed_xbox}");
             let xbox_launch_caps: u16 = xbox_parts[2].parse().unwrap();
@@ -1826,7 +2250,9 @@ mod tests {
                 }]
             }
             fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-                Ok(Box::new(Dev(Arc::clone(&self.0))))
+                Ok(crate::steam_controller_2026::reporting_for_test(Dev(
+                    Arc::clone(&self.0),
+                )))
             }
         }
         let make_report = |seq: u8, buttons: u32| {
@@ -1940,6 +2366,36 @@ mod tests {
             );
         }
 
+        // With nothing chosen to leave, all four in one report open the Control Center.
+        for back_opens_menu in [false, true] {
+            let st = Arc::new(Mutex::new(St::default()));
+            let mut pads = Gamepads {
+                sc26: Sc26Manager::with_backend(Arc::new(Backend(Arc::clone(&st)))),
+                ..Default::default()
+            };
+            pads.configure(&Settings {
+                controllers: true,
+                back_opens_menu,
+                ..Settings::default()
+            });
+            let mut queue = InputQueue::new(&HostCapabilities {
+                app_version: [7, 1, 431, -1],
+                feature_flags: 0x03,
+                ..Default::default()
+            });
+            pads.prepare_sc26_announce();
+            pads.announce_all(&mut queue);
+            st.lock()
+                .unwrap()
+                .reports
+                .push_back(make_report(1, all_four));
+            assert_eq!(
+                pads.poll_sc26(Some(&mut queue), true),
+                Some(Action::Menu),
+                "back_opens_menu={back_opens_menu}"
+            );
+        }
+
         // 5. With back_as_guide=true, back_opens_menu=false, and Guide hold enabled:
         // releasing Back produces a synthetic Guide::Tapped bit for tap delivery, which must
         // NOT complete a phantom Quit (Back -> LB+RB+Start) or Menu (Back -> Start) chord,
@@ -2039,5 +2495,84 @@ mod tests {
             Some(Action::Quit),
             "genuine LB+RB+Back+Start hold with back_as_guide=true must still trigger Quit"
         );
+    }
+
+    #[test]
+    fn zero_rumble_reaches_sc26_with_vibration_off() {
+        use crate::steam_controller_2026::{HidBackend, HidDevice, HidDeviceInfo, Sc26Manager};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct St {
+            outputs: Vec<Vec<u8>>,
+        }
+        struct Dev(Arc<Mutex<St>>);
+        impl HidDevice for Dev {
+            fn read_timeout(&mut self, _: &mut [u8], _: i32) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn write_output(&mut self, report: &[u8]) -> Result<usize, String> {
+                self.0.lock().unwrap().outputs.push(report.to_vec());
+                Ok(report.len())
+            }
+            fn send_feature_report(&mut self, report: &[u8]) -> Result<usize, String> {
+                Ok(report.len())
+            }
+            fn get_feature_report(&mut self, _: &mut [u8]) -> Result<usize, String> {
+                Ok(0)
+            }
+        }
+        struct Backend(Arc<Mutex<St>>);
+        impl HidBackend for Backend {
+            fn enumerate_sc26(&self) -> Vec<HidDeviceInfo> {
+                vec![HidDeviceInfo {
+                    path: "sc26-stop-0".into(),
+                    vid: 0x28DE,
+                    pid: 0x1302,
+                    usage_page: 0xFF00,
+                    interface_number: 2,
+                    busid: None,
+                }]
+            }
+            fn open(&self, _: &str) -> Result<Box<dyn HidDevice>, String> {
+                Ok(crate::steam_controller_2026::reporting_for_test(Dev(
+                    Arc::clone(&self.0),
+                )))
+            }
+        }
+
+        let state = Arc::new(Mutex::new(St::default()));
+        let mut pads = Gamepads {
+            sc26: Sc26Manager::with_worker_backend(Arc::new(Backend(Arc::clone(&state)))),
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pads.sc26.count() == 0 {
+            assert!(Instant::now() < deadline, "the SC26 worker did not link");
+            let _ = pads.poll_sc26(None, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = pads.poll_sc26(None, false);
+
+        let on = [0x80, 0, 0xFF, 0xFF, 0x34, 0x12, 0, 0xCD, 0xAB, 0];
+        let off = [0x80, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0];
+        pads.rumble(0, 0x1234, 0xABCD);
+        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for("rumble on", &mut || {
+            state.lock().unwrap().outputs.iter().any(|o| o == &on)
+        });
+        pads.disable_rumble = true;
+        pads.rumble(0, 0, 0);
+        wait_for("rumble off despite vibration off", &mut || {
+            state.lock().unwrap().outputs.iter().any(|o| o == &off)
+        });
+        pads.sc26.shutdown();
     }
 }

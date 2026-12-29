@@ -8,7 +8,8 @@ use nightjar_core::http::native_api::workstation::{
     WorkRole as WireRole, WorkstationCapabilities,
 };
 use nightjar_core::http::{ClientIdentity, HostCapabilities, NativeCapabilities, ServerInfo};
-use nightjar_desktop_ui::ui::work::{PresentationMode, WorkIntent};
+use nightjar_core::work_picture::NoPicture;
+use nightjar_desktop_ui::ui::work::{PresentationMode, WorkHostState, WorkIntent};
 
 use crate::config::HostRecord;
 use crate::hosts::Reach;
@@ -39,6 +40,8 @@ fn work_status(phase: WorkPhase, ready: bool) -> Status {
         peripherals_attached: 0,
         telemetry: None,
         capabilities: WorkstationCapabilities::default(),
+        disconnected: None,
+        ending: false,
     }
 }
 
@@ -89,6 +92,17 @@ fn populate_online_host(
     host.info = Some(info);
     host.native.work_offered = with_work_control;
     host.native.capabilities = Some(native_caps);
+}
+
+impl Hosts {
+    /// What the interface shows of this PC's workstation; None until the PC offers one.
+    fn work(&self, id: u64) -> Option<&WorkHostState> {
+        self.get(id)?.native.work.as_ref()
+    }
+
+    fn work_mut(&mut self, id: u64) -> Option<&mut WorkHostState> {
+        self.get_mut(id)?.native.work.as_mut()
+    }
 }
 
 fn host_record(uid: &str, name: &str, identity: &ClientIdentity) -> HostRecord {
@@ -190,6 +204,73 @@ fn deliver_ticket(
     );
 }
 
+/// This device's screen in these tests.
+const SCREEN: ClientDisplay = ClientDisplay {
+    width: 1920,
+    height: 1080,
+    refresh_millihz: 60_000,
+    hdr: false,
+};
+
+/// Work on one online PC that lets this device control it, as a test drives it.
+struct Pc {
+    launcher: Launcher,
+    coord: WorkCoordinator,
+    hosts: Hosts,
+    id: u64,
+    identity: Arc<ClientIdentity>,
+}
+
+impl Pc {
+    fn new() -> Self {
+        let (hosts, id, identity) = setup_host(true);
+        Self {
+            launcher: test_launcher(),
+            coord: WorkCoordinator::new(),
+            hosts,
+            id,
+            identity,
+        }
+    }
+
+    /// The PC reports `phase`.
+    fn status(&mut self, phase: WorkPhase, ready: bool) {
+        self.event(WorkstationEvent::Status(Ok(work_status(phase, ready))));
+    }
+
+    /// The PC answers this device's session request with `ticket`.
+    fn ticket(&mut self, request_id: u64, action: SessionAction, ticket: AttachmentTicket) {
+        deliver_ticket(
+            &mut self.coord,
+            &mut self.launcher,
+            &mut self.hosts,
+            self.id,
+            request_id,
+            action,
+            ticket,
+        );
+    }
+
+    fn event(&mut self, event: WorkstationEvent) {
+        self.coord
+            .handle_event(self.id, event, &mut self.launcher, &mut self.hosts);
+    }
+
+    fn intent(&mut self, intent: WorkIntent) {
+        self.coord
+            .dispatch_intent(self.id, intent, &mut self.launcher, &mut self.hosts, SCREEN);
+    }
+
+    fn drain(&mut self) -> bool {
+        self.coord
+            .drain_intents(&mut self.launcher, &mut self.hosts, SCREEN)
+    }
+
+    fn work(&self) -> Option<&WorkHostState> {
+        self.hosts.work(self.id)
+    }
+}
+
 fn test_launcher() -> Launcher {
     Launcher::new(
         crate::config::Settings::default(),
@@ -283,7 +364,7 @@ fn offers_workstation_control_and_status_gate_preserve_truthful_placeholder() {
         WorkPhase::Ended,
         true,
     );
-    assert!(hosts_no_cap.get(id_no_cap).unwrap().native.work.is_none());
+    assert!(hosts_no_cap.work(id_no_cap).is_none());
 
     // With Feature::WorkstationControl + successful status, host.native.work is populated.
     let (mut hosts, id, _) = setup_host(true);
@@ -296,13 +377,7 @@ fn offers_workstation_control_and_status_gate_preserve_truthful_placeholder() {
         WorkPhase::Active,
         true,
     );
-    let work = hosts
-        .get(id)
-        .unwrap()
-        .native
-        .work
-        .as_ref()
-        .expect("projected");
+    let work = hosts.work(id).expect("projected");
     assert_eq!(work.generation, 7);
     assert_eq!(work.phase, WorkSessionPhase::Active);
 }
@@ -312,25 +387,18 @@ fn idle_overview_start_dispatches_once_and_shows_host_refusal() {
     use crate::app::drain_work_intents;
     use crate::ui::{Screen, View, work::overview::ACTION_START_ID};
 
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Ended, true);
     status.generation = 0;
     status.displays = 0;
     status.caller.approval_required = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
 
     // Restore Work without a runtime, then click the actual Overview button.
-    let mut view = hosts.ui_view();
+    let mut view = pc.hosts.ui_view();
     view.list[0].record.last_home_work = true;
-    launcher.go(Screen::Apps(id));
-    let display = launcher.display;
+    pc.launcher.go(Screen::Apps(pc.id));
+    let display = pc.launcher.display;
     let ctx = egui::Context::default();
     crate::theme::own_palette();
     crate::theme::apply(&ctx);
@@ -344,7 +412,7 @@ fn idle_overview_start_dispatches_once_and_shows_host_refusal() {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            launcher.ui(
+            pc.launcher.ui(
                 ui,
                 View {
                     hosts: &view,
@@ -355,7 +423,7 @@ fn idle_overview_start_dispatches_once_and_shows_host_refusal() {
             );
         });
         output.textures_delta.clear();
-        drain_work_intents(&mut coord, &mut launcher, &mut hosts, || display)
+        drain_work_intents(&mut pc.coord, &mut pc.launcher, &mut pc.hosts, || display)
     };
     assert!(!frame(vec![]));
     assert!(!frame(vec![]));
@@ -377,7 +445,7 @@ fn idle_overview_start_dispatches_once_and_shows_host_refusal() {
     );
     assert!(!frame(vec![]));
 
-    let requests = &coord.hosts[&id].pending_session_requests;
+    let requests = &pc.coord.hosts[&pc.id].pending_session_requests;
     assert_eq!(requests.len(), 1);
     let (&request_id, pending) = requests.iter().next().unwrap();
     assert_eq!(pending.action, SessionAction::Start {});
@@ -385,96 +453,60 @@ fn idle_overview_start_dispatches_once_and_shows_host_refusal() {
         (pending.expected_generation, pending.expected_revision),
         (0, 3)
     );
-    assert!(!coord.has_active_session());
+    assert!(!pc.coord.has_active_session());
 
     let message = "Approve this device on the PC first.";
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id,
+        action: SessionAction::Start {},
+        result: Ok(SessionReply::Refused {
             request_id,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Refused {
-                request_id,
-                reason: RefusalReason::ApprovalRequired,
-                message: message.into(),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+            reason: RefusalReason::ApprovalRequired,
+            message: message.into(),
+            code: None,
+        }),
+    });
+    let work = pc.hosts.work(pc.id).unwrap();
     assert_eq!(work.status_notice.as_deref(), Some(message));
-    assert!(!coord.has_active_session());
+    assert!(!pc.coord.has_active_session());
 }
 
 #[test]
 fn coordinator_handles_refusal_error_ticket_and_disconnect_truthfully() {
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
 
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Ended,
-        true,
-    );
+    pc.status(WorkPhase::Ended, true);
 
     // Structured refusal surfaces truthfully without opening a runtime.
-    coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.coord
+        .register_pending_session_request_for_test(pc.id, 1, SessionAction::Start {});
+    pc.event(WorkstationEvent::Session {
+        request_id: 1,
+        action: SessionAction::Start {},
+        result: Ok(SessionReply::Refused {
             request_id: 1,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Refused {
-                request_id: 1,
-                reason: RefusalReason::ApprovalRequired,
-                message: "Approve this device on the PC first.".into(),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(!coord.has_active_session());
+            reason: RefusalReason::ApprovalRequired,
+            message: "Approve this device on the PC first.".into(),
+            code: None,
+        }),
+    });
+    assert!(!pc.coord.has_active_session());
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .status_notice
-            .as_deref(),
+        pc.work().unwrap().status_notice.as_deref(),
         Some("Approve this device on the PC first.")
     );
 
     // HTTP error surfaces truthfully without fallback.
-    coord.register_pending_session_request_for_test(id, 10, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 10,
-            action: SessionAction::Start {},
-            result: Err("Host returned HTTP 503".into()),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(!coord.has_active_session());
+    pc.coord
+        .register_pending_session_request_for_test(pc.id, 10, SessionAction::Start {});
+    pc.event(WorkstationEvent::Session {
+        request_id: 10,
+        action: SessionAction::Start {},
+        result: Err("Host returned HTTP 503".into()),
+    });
+    assert!(!pc.coord.has_active_session());
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .status_notice
-            .as_deref(),
+        pc.work().unwrap().status_notice.as_deref(),
         Some("Host returned HTTP 503")
     );
 
@@ -485,177 +517,101 @@ fn coordinator_handles_refusal_error_ticket_and_disconnect_truthfully() {
         listener.local_addr().unwrap().port()
     };
     let unreachable_ticket = control_ticket("unreachable_work_token", 7, "1", closed_port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        2,
-        SessionAction::Start {},
-        unreachable_ticket,
-    );
-    assert!(!coord.has_active_session());
-    let notice = hosts
-        .get(id)
-        .unwrap()
-        .native
-        .work
-        .as_ref()
+    pc.ticket(2, SessionAction::Start {}, unreachable_ticket);
+    assert!(!pc.coord.has_active_session());
+    let notice = pc
+        .hosts
+        .work(pc.id)
         .unwrap()
         .status_notice
         .as_deref()
         .expect("truthful TLS dial error notice");
-    assert!(notice.contains("Work TLS 1.3 connection failed"));
+    assert!(notice.starts_with(
+        "Nightjar couldn’t connect securely to Work.\n\nWork TLS 1.3 connection failed"
+    ));
     assert!(!notice.contains("unreachable_work_token"));
 
     // Valid ticket against a live loopback TLS 1.3 Work server attaches Channels.
-    let identity = hosts.identity().unwrap().clone();
+    let identity = pc.hosts.identity().unwrap().clone();
     let mut server = PassiveLoopbackServer::spawn(&identity, "live_work_token_1", 7);
     let live_port = server.port();
 
     let ticket = control_ticket("live_work_token_1", 7, "desktop", live_port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        3,
-        SessionAction::Start {},
-        ticket.clone(),
-    );
+    pc.ticket(3, SessionAction::Start {}, ticket.clone());
     server.wait_accepted();
-    assert!(coord.has_active_session());
+    assert!(pc.coord.has_active_session());
     assert!(
-        coord
+        pc.coord
             .runtime
             .as_ref()
             .is_some_and(WorkSessionRuntime::has_live_channels)
     );
 
     // Switching presentation mode requires host capability and updates WorkHostState without ending the session.
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.capabilities.multi_app = true;
         work.capabilities.desktop_presentation = true;
     }
-    coord.dispatch_intent(
-        id,
-        WorkIntent::SwitchPresentation(PresentationMode::AppWindows),
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let switch_apps_req = coord
+    pc.intent(WorkIntent::SwitchPresentation(PresentationMode::AppWindows));
+    let switch_apps_req = pc
+        .coord
         .pending_presentation_switch
         .as_ref()
         .expect("SwitchPresentation(AppWindows) queues host session action")
         .request_id;
     let mut apps_ticket = ticket.clone();
     apps_ticket.scope = "apps".into();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: switch_apps_req,
-            action: SessionAction::SwitchPresentation {
-                target: PresentationTarget::Apps,
-                disconnect_viewers: false,
-                reauthorize_viewers: Vec::new(),
-            },
-            result: Ok(SessionReply::Ticket {
-                request_id: switch_apps_req,
-                ticket: apps_ticket,
-            }),
+    pc.event(WorkstationEvent::Session {
+        request_id: switch_apps_req,
+        action: SessionAction::SwitchPresentation {
+            target: PresentationTarget::Apps,
+            disconnect_viewers: false,
+            reauthorize_viewers: Vec::new(),
         },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(coord.has_active_session());
+        result: Ok(SessionReply::Ticket {
+            request_id: switch_apps_req,
+            ticket: apps_ticket,
+        }),
+    });
+    assert!(pc.coord.has_active_session());
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
 
     // Disconnect tears down the runtime cleanly.
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        4,
-        SessionAction::Disconnect {},
-        ticket,
-    );
-    assert!(!coord.has_active_session());
+    pc.ticket(4, SessionAction::Disconnect {}, ticket);
+    assert!(!pc.coord.has_active_session());
     server.close();
 }
 
 #[test]
 fn coordinator_handoff_tears_down_runtime_without_dialing_released_ticket() {
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
 
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    pc.status(WorkPhase::Active, true);
 
-    let mut server = PassiveLoopbackServer::spawn(&identity, "handoff_live_tok", 7);
+    let mut server = PassiveLoopbackServer::spawn(&pc.identity, "handoff_live_tok", 7);
     let live_port = server.port();
 
     let ticket = control_ticket("handoff_live_tok", 7, "1", live_port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     server.wait_accepted();
-    assert!(coord.has_active_session());
+    assert!(pc.coord.has_active_session());
 
     // Host answers Handoff with the retired visit as a 'released' ticket ack;
     // coordinator must tear down locally and NEVER attempt to dial it.
     let released_ack = control_ticket("released", 7, "1", 0);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        2,
-        SessionAction::Handoff {},
-        released_ack,
-    );
-    assert!(!coord.has_active_session());
-    assert!(coord.hosts.get(&id).is_some_and(|h| h.ticket.is_none()));
+    pc.ticket(2, SessionAction::Handoff {}, released_ack);
+    assert!(!pc.coord.has_active_session());
     assert!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .status_notice
-            .is_none(),
+        pc.coord
+            .hosts
+            .get(&pc.id)
+            .is_some_and(|h| h.ticket.is_none())
+    );
+    assert!(
+        pc.work().unwrap().status_notice.is_none(),
         "handoff teardown must not produce a dial error notice"
     );
 
@@ -664,52 +620,25 @@ fn coordinator_handoff_tears_down_runtime_without_dialing_released_ticket() {
 
 #[test]
 fn coordinator_incoming_handoff_ticket_attaches_fresh_controller() {
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
 
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    pc.status(WorkPhase::Active, true);
 
-    let mut server = PassiveLoopbackServer::spawn(&identity, "incoming_handoff_tok", 7);
+    let mut server = PassiveLoopbackServer::spawn(&pc.identity, "incoming_handoff_tok", 7);
     let live_port = server.port();
 
     let ticket = control_ticket("incoming_handoff_tok", 7, "apps", live_port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Handoff {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Handoff {}, ticket);
     server.wait_accepted();
 
-    assert!(coord.has_active_session());
-    let entry = coord.hosts.get(&id).unwrap();
+    assert!(pc.coord.has_active_session());
+    let entry = pc.coord.hosts.get(&pc.id).unwrap();
     assert_eq!(
         entry.ticket.as_ref().map(|t| t.attachment_token.as_str()),
         Some("incoming_handoff_tok")
     );
     assert_eq!(entry.extras.ticket_scope.as_deref(), Some("apps"));
-    assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .status_notice,
-        None
-    );
+    assert_eq!(pc.work().unwrap().status_notice, None);
 
     server.close();
 }
@@ -732,50 +661,27 @@ fn work_windows_take_the_key_settings_of_their_pc() {
         );
         Some(own)
     };
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    assert!(!launcher.settings.swap_macos_modifiers);
-    assert!(!work_input_settings(&launcher, &hosts, id).swap_macos_modifiers);
-    hosts.get_mut(id).unwrap().record.settings = own(true, ConfigMode::Remote);
-    assert!(work_input_settings(&launcher, &hosts, id).swap_macos_modifiers);
+    let mut pc = Pc::new();
+    assert!(!pc.launcher.settings.swap_macos_modifiers);
+    assert!(!work_input_settings(&pc.launcher, &pc.hosts, pc.id).swap_macos_modifiers);
+    pc.hosts.get_mut(pc.id).unwrap().record.settings = own(true, ConfigMode::Remote);
+    assert!(work_input_settings(&pc.launcher, &pc.hosts, pc.id).swap_macos_modifiers);
 
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
-    let mut server = PassiveLoopbackServer::spawn(&identity, "own_keys_tok", 7);
+    pc.status(WorkPhase::Active, true);
+    let mut server = PassiveLoopbackServer::spawn(&pc.identity, "own_keys_tok", 7);
     let ticket = control_ticket("own_keys_tok", 7, "apps", server.port());
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     server.wait_accepted();
-    assert!(coord.has_active_session());
-    assert_eq!(coord.shortcut_mode, MediaMode::Remote);
+    assert!(pc.coord.has_active_session());
+    assert_eq!(pc.coord.shortcut_mode, MediaMode::Remote);
 
     // The PC's own value counts over the main one, on every turn and not only at the start.
-    launcher.settings.swap_macos_modifiers = true;
-    hosts.get_mut(id).unwrap().record.settings = own(false, ConfigMode::Local);
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-    let _ = coord.poll_runtime_with_launcher(&mut launcher);
-    assert_eq!(coord.shortcut_mode, MediaMode::Local);
-    assert!(!work_input_settings(&launcher, &hosts, id).swap_macos_modifiers);
+    pc.launcher.settings.swap_macos_modifiers = true;
+    pc.hosts.get_mut(pc.id).unwrap().record.settings = own(false, ConfigMode::Local);
+    let _ = pc.drain();
+    let _ = pc.coord.poll_runtime_with_launcher(&mut pc.launcher);
+    assert_eq!(pc.coord.shortcut_mode, MediaMode::Local);
+    assert!(!work_input_settings(&pc.launcher, &pc.hosts, pc.id).swap_macos_modifiers);
 
     server.close();
 }
@@ -817,7 +723,6 @@ fn coordinator_persistent_sinks_decode_drain_audio_sync_clipboard_and_wipe_on_re
     struct SpyClipState {
         os_text: Option<String>,
         sets: u64,
-        clears: u64,
         owned: bool,
     }
     struct SpyClip(Arc<Mutex<SpyClipState>>);
@@ -839,9 +744,7 @@ fn coordinator_persistent_sinks_decode_drain_audio_sync_clipboard_and_wipe_on_re
             self.0.lock().unwrap().owned
         }
         fn clear_session_state(&mut self) {
-            let mut g = self.0.lock().unwrap();
-            g.clears += 1;
-            g.owned = false;
+            self.0.lock().unwrap().owned = false;
         }
     }
 
@@ -971,7 +874,42 @@ fn coordinator_persistent_sinks_decode_drain_audio_sync_clipboard_and_wipe_on_re
     assert_eq!(clip_state.lock().unwrap().sets, 1);
     assert!(clip_state.lock().unwrap().owned);
 
-    // ReleaseInput immediately wipes persistent video_sink, flushes audio_sink, and clears clipboard!
+    // Turning the sync off here only ends the exchange.
+    let mut read_on = |coord: &mut WorkCoordinator, on: bool| {
+        let work = hosts.get_mut(id).unwrap().native.work.as_mut().unwrap();
+        work.device_settings.clipboard_write_enabled = true;
+        work.device_settings.clipboard_read_enabled = on;
+        assert!(work.grants.can_clipboard_read() && work.grants.can_clipboard_write());
+        coord.sync_clipboard_access(id, &hosts);
+    };
+    for on in [true, false, true] {
+        read_on(&mut coord, on);
+        assert!(clip_state.lock().unwrap().owned);
+    }
+    // The PC takes the right to read back and leaves the one to write: the text goes at once.
+    let mut withdrawn = work_status(WorkPhase::Active, true);
+    withdrawn.revision += 1;
+    withdrawn.caller.clipboard_read = false;
+    let mut withdraw = |coord: &mut WorkCoordinator| {
+        withdrawn.revision += 1;
+        let status = WorkstationEvent::Status(Ok(withdrawn.clone()));
+        coord.handle_event(id, status, &mut launcher, &mut hosts);
+        assert!(coord.has_active_session());
+    };
+    withdraw(&mut coord);
+    assert!(!clip_state.lock().unwrap().owned);
+    // Only at that moment: a code copied since stays.
+    clip_state.lock().unwrap().owned = true;
+    withdraw(&mut coord);
+    assert!(clip_state.lock().unwrap().owned);
+
+    // Another app in front: sound stops, but the text can still be pasted there.
+    coord.focus_left_work();
+    assert!(coord.runtime.as_ref().unwrap().is_soft_suspended());
+    assert!(!audio_state.lock().unwrap().active);
+    assert!(clip_state.lock().unwrap().owned);
+
+    // ReleaseInput wipes the persistent video_sink and flushes audio_sink. Work goes on, so its text stays.
     let client_display = ClientDisplay {
         width: 1920,
         height: 1080,
@@ -989,7 +927,7 @@ fn coordinator_persistent_sinks_decode_drain_audio_sync_clipboard_and_wipe_on_re
     assert_eq!(coord.video_sink.active_decoder_count(), 0);
     assert!(!audio_state.lock().unwrap().active);
     assert!(audio_state.lock().unwrap().flushes >= 1);
-    assert!(clip_state.lock().unwrap().clears >= 1);
+    assert!(clip_state.lock().unwrap().owned);
 
     // Server disconnect tears down session cleanly on next poll_runtime.
     let _ = done_tx.send(());
@@ -1000,6 +938,329 @@ fn coordinator_persistent_sinks_decode_drain_audio_sync_clipboard_and_wipe_on_re
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(!coord.has_active_session());
+    // The connection was lost while another app was in front, and Work offers to resume.
+    assert!(coord.detached_sessions.contains_key(&id));
+    assert!(clip_state.lock().unwrap().owned);
+    coord.shutdown();
+    assert!(!clip_state.lock().unwrap().owned);
+}
+
+/// What came from Work stays on the clipboard until somebody has really left Work.
+#[test]
+fn a_lost_connection_keeps_the_copies_until_resuming_is_no_longer_offered() {
+    use std::sync::atomic::AtomicU32;
+    struct Clip(Arc<AtomicU32>);
+    impl WorkClipboardBackend for Clip {
+        fn get_text(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn set_text(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear_session_state(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        Ended,
+        TakenOver,
+        ReadWithdrawn,
+        Unpaired,
+        EndedFromHere,
+        Resumed,
+        NightjarCloses,
+        // Without a lost connection.
+        Disconnected,
+        ResetForAFile,
+        // Asked before the connection went, and not answered.
+        DisconnectAsked,
+        HandoffAsked,
+        EndAsked,
+        DisconnectFailed,
+        // The answer got lost, and the PC no longer names this visit.
+        DisconnectFailedAndUnnamed,
+        // The answer got lost, and the second question comes too late.
+        DisconnectRefusedAfterFailed,
+        // The PC's next status still names this visit.
+        DisconnectRefused,
+        DisconnectFailedAndWorkWentOn,
+    }
+    use Then::*;
+    for then in [
+        Ended,
+        TakenOver,
+        ReadWithdrawn,
+        Unpaired,
+        EndedFromHere,
+        Resumed,
+        NightjarCloses,
+        Disconnected,
+        ResetForAFile,
+        DisconnectAsked,
+        HandoffAsked,
+        EndAsked,
+        DisconnectFailed,
+        DisconnectFailedAndUnnamed,
+        DisconnectRefusedAfterFailed,
+        DisconnectRefused,
+        DisconnectFailedAndWorkWentOn,
+    ] {
+        let (mut hosts, id, identity) = setup_host(true);
+        let clears = Arc::new(AtomicU32::new(0));
+        let mut coord = WorkCoordinator::new();
+        coord.clipboard_backend = Box::new(Clip(Arc::clone(&clears)));
+        let mut launcher = test_launcher();
+        let mut status = work_status(WorkPhase::Active, true);
+        // Two visits of one device: the name alone doesn't tell them apart.
+        let visit = |since_unix_ms| {
+            Some(MemberSummary {
+                role: WireRole::Control,
+                device: "Laptop".into(),
+                since_unix_ms,
+            })
+        };
+        let mut say = |coord: &mut WorkCoordinator,
+                       launcher: &mut Launcher,
+                       hosts: &mut Hosts,
+                       phase,
+                       controller,
+                       clipboard_read| {
+            status.revision += 1;
+            status.phase = phase;
+            status.controller = controller;
+            status.caller.clipboard_read = clipboard_read;
+            let event = WorkstationEvent::Status(Ok(status.clone()));
+            coord.handle_event(id, event, launcher, hosts);
+            let _ = coord.poll_runtime();
+        };
+        say(
+            &mut coord,
+            &mut launcher,
+            &mut hosts,
+            WorkPhase::Active,
+            None,
+            true,
+        );
+        let mut server = PassiveLoopbackServer::spawn(&identity, "kept_1", 7);
+        let ticket = control_ticket("kept_1", 7, "desktop", server.port());
+        let start = SessionAction::Start {};
+        deliver_ticket(&mut coord, &mut launcher, &mut hosts, id, 1, start, ticket);
+        server.wait_accepted();
+        // Somebody can take over before this device hears that its connection is gone.
+        let last = if then == TakenOver { 6 } else { 5 };
+        for named in [visit(5), visit(last)] {
+            say(
+                &mut coord,
+                &mut launcher,
+                &mut hosts,
+                WorkPhase::Active,
+                named,
+                true,
+            );
+        }
+        let since = clears.load(Ordering::SeqCst);
+        let gone = || clears.load(Ordering::SeqCst) - since;
+        if matches!(then, Disconnected | ResetForAFile) {
+            if then == ResetForAFile {
+                coord.pending_file_transport_reset = Some(PendingFileTransportReset {
+                    host_id: id,
+                    generation: 7,
+                    revision: 4,
+                    stage: FileTransportResetStage::Disconnecting {
+                        disconnect_request_id: 2,
+                    },
+                    queued_ops: VecDeque::new(),
+                });
+            }
+            let released = control_ticket("released", 7, "desktop", 0);
+            let action = SessionAction::Disconnect {};
+            deliver_ticket(
+                &mut coord,
+                &mut launcher,
+                &mut hosts,
+                id,
+                2,
+                action,
+                released,
+            );
+            let _ = coord.poll_runtime();
+            assert!(coord.detached_sessions.contains_key(&id), "{then:?}");
+            assert_eq!(gone(), u32::from(then == Disconnected), "{then:?}");
+            server.close();
+            coord.shutdown();
+            continue;
+        }
+        let asked = match then {
+            HandoffAsked => Some(WorkIntent::Handoff),
+            EndAsked => Some(WorkIntent::EndConfirmed {
+                expected_generation: 7,
+                expected_revision: 3,
+            }),
+            DisconnectAsked
+            | DisconnectFailed
+            | DisconnectFailedAndUnnamed
+            | DisconnectRefusedAfterFailed
+            | DisconnectRefused
+            | DisconnectFailedAndWorkWentOn => Some(WorkIntent::Disconnect),
+            _ => None,
+        };
+        if let Some(intent) = asked {
+            let display = ClientDisplay {
+                width: 1920,
+                height: 1080,
+                refresh_millihz: 60_000,
+                hdr: false,
+            };
+            // The PC's answers, one for each time it is asked: true for a refusal.
+            let answers: &[bool] = match then {
+                DisconnectFailed | DisconnectFailedAndUnnamed | DisconnectFailedAndWorkWentOn => {
+                    &[false]
+                }
+                DisconnectRefused => &[true],
+                DisconnectRefusedAfterFailed => &[false, true],
+                _ => &[],
+            };
+            if answers.is_empty() {
+                coord.dispatch_intent(id, intent.clone(), &mut launcher, &mut hosts, display);
+            }
+            for refused in answers {
+                coord.dispatch_intent(id, intent.clone(), &mut launcher, &mut hosts, display);
+                let request_id = coord.leaving.as_ref().expect("asked to leave").request_id;
+                let result = if *refused {
+                    Ok(SessionReply::Refused {
+                        request_id,
+                        reason: RefusalReason::RevisionConflict,
+                        message: "Look again.".into(),
+                        code: None,
+                    })
+                } else {
+                    Err("timed out".into())
+                };
+                let action = SessionAction::Disconnect {};
+                coord.register_pending_session_request_for_test(id, request_id, action.clone());
+                let event = WorkstationEvent::Session {
+                    request_id,
+                    action,
+                    result,
+                };
+                coord.handle_event(id, event, &mut launcher, &mut hosts);
+            }
+            let status = match then {
+                DisconnectRefused | DisconnectFailedAndWorkWentOn => {
+                    Some((WorkPhase::Active, visit(5)))
+                }
+                DisconnectFailedAndUnnamed => Some((WorkPhase::Detached, None)),
+                _ => None,
+            };
+            if let Some((phase, named)) = status {
+                say(&mut coord, &mut launcher, &mut hosts, phase, named, true);
+            }
+            assert!(coord.has_active_session());
+            assert_eq!(gone(), 0, "{then:?}: Work goes on until the PC answers");
+        }
+        server.close();
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < deadline && coord.has_active_session() {
+            let _ = coord.poll_runtime();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!coord.has_active_session());
+        if matches!(
+            then,
+            DisconnectAsked
+                | HandoffAsked
+                | EndAsked
+                | DisconnectFailed
+                | DisconnectFailedAndUnnamed
+                | DisconnectRefusedAfterFailed
+        ) {
+            assert_ne!(gone(), 0, "{then:?}: they have left");
+            let resumable = coord.detached_sessions.contains_key(&id);
+            assert_eq!(resumable, then != HandoffAsked, "{then:?}");
+            coord.shutdown();
+            continue;
+        }
+        // The PC notices the loss a moment later, and names this device until then.
+        let unnoticed = [
+            (WorkPhase::Active, visit(5)),
+            (WorkPhase::Active, visit(5)),
+            (WorkPhase::Detached, None),
+        ];
+        for (phase, named) in unnoticed.into_iter().filter(|_| then != TakenOver) {
+            say(&mut coord, &mut launcher, &mut hosts, phase, named, true);
+            assert!(coord.detached_sessions.contains_key(&id), "{then:?}");
+            assert_eq!(gone(), 0, "{then:?}: Work still offers to resume");
+        }
+        match then {
+            Ended => say(
+                &mut coord,
+                &mut launcher,
+                &mut hosts,
+                WorkPhase::Ended,
+                None,
+                true,
+            ),
+            TakenOver => say(
+                &mut coord,
+                &mut launcher,
+                &mut hosts,
+                WorkPhase::Active,
+                visit(6),
+                true,
+            ),
+            ReadWithdrawn => say(
+                &mut coord,
+                &mut launcher,
+                &mut hosts,
+                WorkPhase::Detached,
+                None,
+                false,
+            ),
+            Unpaired => {
+                coord.teardown_host_session(id, Some(LossReason::Revoked));
+                let _ = coord.poll_runtime();
+            }
+            EndedFromHere => {
+                let released = control_ticket("released", 7, "desktop", 0);
+                let action = SessionAction::End { confirm_end: true };
+                deliver_ticket(
+                    &mut coord,
+                    &mut launcher,
+                    &mut hosts,
+                    id,
+                    3,
+                    action,
+                    released,
+                );
+            }
+            Resumed => {
+                let mut server = PassiveLoopbackServer::spawn(&identity, "kept_2", 7);
+                let ticket = control_ticket("kept_2", 7, "desktop", server.port());
+                let resume = SessionAction::Resume {};
+                deliver_ticket(&mut coord, &mut launcher, &mut hosts, id, 3, resume, ticket);
+                server.wait_accepted();
+                let _ = coord.poll_runtime();
+                assert!(coord.has_active_session());
+                assert_eq!(gone(), 0, "the same Work goes on");
+                coord.shutdown();
+                server.close();
+            }
+            NightjarCloses | DisconnectRefused | DisconnectFailedAndWorkWentOn => coord.shutdown(),
+            Disconnected
+            | ResetForAFile
+            | DisconnectAsked
+            | HandoffAsked
+            | EndAsked
+            | DisconnectFailed
+            | DisconnectFailedAndUnnamed
+            | DisconnectRefusedAfterFailed => {
+                unreachable!()
+            }
+        }
+        assert_ne!(gone(), 0, "{then:?}");
+        coord.shutdown();
+    }
 }
 
 #[test]
@@ -1032,21 +1293,14 @@ fn coordinator_webauthn_banner_sync_and_actions_end_to_end() {
     );
     let ctap2_resp = encode_ctap2_get_assertion_response(&[4, 5, 6], &[0xCC; 37], &[0xDD; 64], &[]);
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
 
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.peripherals.push(WirePeripheral::SecurityKey);
     status.capabilities.security_key = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
 
-    let server = bind_loopback(&identity);
+    let server = bind_loopback(&pc.identity);
     let live_port = server.port();
     let cid = [0xC1; 16];
     let ctap2_req_srv = ctap2_req.clone();
@@ -1097,20 +1351,12 @@ fn coordinator_webauthn_banner_sync_and_actions_end_to_end() {
     });
 
     let ticket = control_ticket("coord_webauthn_tok", 7, "1", live_port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
-    assert!(coord.has_active_session());
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    assert!(pc.coord.has_active_session());
 
     // Inject mock backend and present one frame so owner consent is live.
     {
-        let rt = coord.runtime.as_mut().unwrap();
+        let rt = pc.coord.runtime.as_mut().unwrap();
         rt.set_webauthn_backend(Arc::new(InstantSignBackend(ctap2_resp)));
         let surf = nightjar_policy::workstation::windows::Surface {
             key: nightjar_policy::workstation::windows::SurfaceKey::new(
@@ -1148,20 +1394,13 @@ fn coordinator_webauthn_banner_sync_and_actions_end_to_end() {
         .unwrap();
     }
 
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
-
     // Poll until Request arrives and drain_intents syncs the RP ID banner into launcher.work_ui.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
         if matches!(
-            launcher.work_ui.webauthn_state(),
+            pc.launcher.work_ui.webauthn_state(),
             CeremonyState::AwaitingApproval(_)
         ) {
             break;
@@ -1169,24 +1408,25 @@ fn coordinator_webauthn_banner_sync_and_actions_end_to_end() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(
-        launcher.work_ui.webauthn_state(),
+        pc.launcher.work_ui.webauthn_state(),
         CeremonyState::AwaitingApproval(p)
             if p.ceremony_id == cid
                 && p.message() == "WorkPC is asking for a security key for github.com"
     ));
 
     // User explicitly clicks "Use security key" -> banner transitions and signed CTAP2 response is sent.
-    assert!(coord.handle_webauthn_banner_action(
+    assert!(pc.coord.handle_webauthn_banner_action(
         WebAuthnBannerAction::Approve { ceremony_id: cid },
-        &mut launcher,
+        &mut pc.launcher,
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && launcher.work_ui.webauthn_state() != &CeremonyState::Idle {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    while Instant::now() < deadline && pc.launcher.work_ui.webauthn_state() != &CeremonyState::Idle
+    {
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(launcher.work_ui.webauthn_state(), &CeremonyState::Idle);
+    assert_eq!(pc.launcher.work_ui.webauthn_state(), &CeremonyState::Idle);
     server_thread.join().unwrap();
 }
 
@@ -1286,7 +1526,7 @@ fn b2_b3_session_replacement_isolates_delayed_disconnect_stale_drops_and_empty_s
     assert!(coord.pending_toolbar_intents.is_empty());
     assert!(coord.pending_dropped_uploads.is_empty());
     // B3: Empty runtime snapshots overwrote stale offers & transfers on Host B!
-    let work_b = hosts.get(id_b).unwrap().native.work.as_ref().unwrap();
+    let work_b = hosts.work(id_b).unwrap();
     assert!(work_b.file_offers.is_empty());
     assert!(work_b.transfers.is_empty());
 
@@ -1318,60 +1558,32 @@ fn b2_b3_session_replacement_isolates_delayed_disconnect_stale_drops_and_empty_s
 fn b5_desktop_switch_requires_host_confirmed_viewer_removal_and_refuses_drift() {
     use nightjar_desktop_ui::ui::work::WorkMember;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.capabilities.desktop_presentation = true;
     status.capabilities.multi_app = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
 
-    let mut server = PassiveLoopbackServer::spawn(&identity, "b5_tok", 7);
+    let mut server = PassiveLoopbackServer::spawn(&pc.identity, "b5_tok", 7);
     let port = server.port();
     // B5: Attach with a real `"apps"` ticket — NO manual `work.presentation = AppWindows` override!
     let ticket = control_ticket("b5_tok", 7, "apps", port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     server.wait_accepted();
     // Verify BOTH `work.presentation` AND `runtime.windows().presentation_mode()` initialized
     // automatically to `PresentationMode::AppWindows` from `ticket.scope == "apps"`!
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
     assert_eq!(
-        coord.runtime.as_ref().unwrap().windows().presentation(),
+        pc.coord.runtime.as_ref().unwrap().windows().presentation(),
         PresentationMode::AppWindows
     );
 
     // Seed one active viewer (visit_id = 42) while keeping AppWindows from the `"apps"` ticket.
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
-    let initial_epoch = coord.active_identity.as_ref().unwrap().attachment_epoch;
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    let initial_epoch = pc.coord.active_identity.as_ref().unwrap().attachment_epoch;
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.viewers = vec![WorkMember {
             visit_id: 42,
             device: "Retroid".into(),
@@ -1383,89 +1595,45 @@ fn b5_desktop_switch_requires_host_confirmed_viewer_removal_and_refuses_drift() 
     }
 
     // 1. Unconfirmed Desktop switch OR SelectActiveDisplay while viewers exist MUST stay AppWindows!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::SwitchPresentation(PresentationMode::Desktop),
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    assert!(coord.pending_presentation_switch.is_none());
+    pc.intent(WorkIntent::SwitchPresentation(PresentationMode::Desktop));
+    assert!(pc.coord.pending_presentation_switch.is_none());
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::SelectActiveDisplay { display_id: 1 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    assert!(coord.pending_presentation_switch.is_none());
+    pc.intent(WorkIntent::SelectActiveDisplay { display_id: 1 });
+    assert!(pc.coord.pending_presentation_switch.is_none());
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
 
     // 2. Stale revision refuses cleanly without sending or mutating presentation!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 999,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    assert!(coord.pending_presentation_switch.is_none());
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 999,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
+    assert!(pc.coord.pending_presentation_switch.is_none());
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
 
     // 3. Confirmed Desktop switch with `disconnect_viewers: true`:
     //    - Keeps AppWindows before host answers.
     //    - Host refusal (`RevisionConflict`) keeps AppWindows AND preserves live runtime/ticket!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 3,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let pending_disconnect = coord
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 3,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
+    let pending_disconnect = pc
+        .coord
         .pending_presentation_switch
         .as_ref()
         .expect("atomic SwitchPresentation queued")
@@ -1479,154 +1647,98 @@ fn b5_desktop_switch_requires_host_confirmed_viewer_removal_and_refuses_drift() 
         }
     );
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: pending_disconnect.request_id,
+        action: pending_disconnect.action.clone(),
+        result: Ok(SessionReply::Refused {
             request_id: pending_disconnect.request_id,
-            action: pending_disconnect.action.clone(),
-            result: Ok(SessionReply::Refused {
-                request_id: pending_disconnect.request_id,
-                reason: RefusalReason::RevisionConflict,
-                message: "Audience changed".into(),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(coord.pending_presentation_switch.is_none());
-    assert!(coord.has_active_session());
+            reason: RefusalReason::RevisionConflict,
+            message: "Audience changed".into(),
+            code: None,
+        }),
+    });
+    assert!(pc.coord.pending_presentation_switch.is_none());
+    assert!(pc.coord.has_active_session());
     assert_eq!(
-        coord.active_identity.as_ref().unwrap().attachment_epoch,
+        pc.coord.active_identity.as_ref().unwrap().attachment_epoch,
         initial_epoch
     );
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
 
     // 4. Retry `disconnect_viewers: true` -> wrong ticket scope ("apps") is refused, then
     //    authoritative `ticket.scope == "desktop"` commits Desktop WITHOUT tearing down runtime!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 3,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let wrong_scope_pending = coord.pending_presentation_switch.clone().unwrap();
-    let mut wrong_scope_ticket = coord.hosts.get(&id).unwrap().ticket.clone().unwrap();
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 3,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
+    let wrong_scope_pending = pc.coord.pending_presentation_switch.clone().unwrap();
+    let mut wrong_scope_ticket = pc.coord.hosts.get(&pc.id).unwrap().ticket.clone().unwrap();
     wrong_scope_ticket.scope = "apps".into();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: wrong_scope_pending.request_id,
+        action: wrong_scope_pending.action.clone(),
+        result: Ok(SessionReply::Ticket {
             request_id: wrong_scope_pending.request_id,
-            action: wrong_scope_pending.action.clone(),
-            result: Ok(SessionReply::Ticket {
-                request_id: wrong_scope_pending.request_id,
-                ticket: wrong_scope_ticket,
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+            ticket: wrong_scope_ticket,
+        }),
+    });
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
-    assert!(coord.has_active_session());
+    assert!(pc.coord.has_active_session());
 
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 3,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let ok_disconnect = coord.pending_presentation_switch.clone().unwrap();
-    let mut desktop_ticket = coord.hosts.get(&id).unwrap().ticket.clone().unwrap();
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 3,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
+    let ok_disconnect = pc.coord.pending_presentation_switch.clone().unwrap();
+    let mut desktop_ticket = pc.coord.hosts.get(&pc.id).unwrap().ticket.clone().unwrap();
     desktop_ticket.scope = "desktop".into();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: ok_disconnect.request_id,
+        action: ok_disconnect.action.clone(),
+        result: Ok(SessionReply::Ticket {
             request_id: ok_disconnect.request_id,
-            action: ok_disconnect.action.clone(),
-            result: Ok(SessionReply::Ticket {
-                request_id: ok_disconnect.request_id,
-                ticket: desktop_ticket,
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(coord.has_active_session());
+            ticket: desktop_ticket,
+        }),
+    });
+    assert!(pc.coord.has_active_session());
     assert_eq!(
-        coord.active_identity.as_ref().unwrap().attachment_epoch,
+        pc.coord.active_identity.as_ref().unwrap().attachment_epoch,
         initial_epoch,
         "SwitchPresentation reply must preserve live runtime and attachment epoch"
     );
     assert_eq!(
-        coord.hosts.get(&id).unwrap().ticket.as_ref().unwrap().scope,
-        "desktop"
-    );
-    assert_eq!(
-        hosts
-            .get(id)
+        pc.coord
+            .hosts
+            .get(&pc.id)
             .unwrap()
-            .native
-            .work
+            .ticket
             .as_ref()
             .unwrap()
-            .presentation,
-        PresentationMode::Desktop
+            .scope,
+        "desktop"
     );
+    assert_eq!(pc.work().unwrap().presentation, PresentationMode::Desktop);
 
     // 5. Switch back to AppWindows via `SessionAction::SwitchPresentation { target: Apps }`:
     //    stays Desktop until host confirms `ticket.scope == "apps"`, then commits AppWindows
     //    and preserves live runtime + attachment!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::SwitchPresentation(PresentationMode::AppWindows),
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let pending_apps = coord.pending_presentation_switch.clone().unwrap();
+    pc.intent(WorkIntent::SwitchPresentation(PresentationMode::AppWindows));
+    let pending_apps = pc.coord.pending_presentation_switch.clone().unwrap();
     assert_eq!(
         pending_apps.action,
         SessionAction::SwitchPresentation {
@@ -1635,57 +1747,42 @@ fn b5_desktop_switch_requires_host_confirmed_viewer_removal_and_refuses_drift() 
             reauthorize_viewers: Vec::new(),
         }
     );
-    assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
-        PresentationMode::Desktop
-    );
-    let mut apps_ticket = coord.hosts.get(&id).unwrap().ticket.clone().unwrap();
+    assert_eq!(pc.work().unwrap().presentation, PresentationMode::Desktop);
+    let mut apps_ticket = pc.coord.hosts.get(&pc.id).unwrap().ticket.clone().unwrap();
     apps_ticket.scope = "apps".into();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: pending_apps.request_id,
+        action: pending_apps.action.clone(),
+        result: Ok(SessionReply::Ticket {
             request_id: pending_apps.request_id,
-            action: pending_apps.action.clone(),
-            result: Ok(SessionReply::Ticket {
-                request_id: pending_apps.request_id,
-                ticket: apps_ticket,
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(coord.has_active_session());
+            ticket: apps_ticket,
+        }),
+    });
+    assert!(pc.coord.has_active_session());
     assert_eq!(
-        coord.active_identity.as_ref().unwrap().attachment_epoch,
+        pc.coord.active_identity.as_ref().unwrap().attachment_epoch,
         initial_epoch
     );
     assert_eq!(
-        coord.hosts.get(&id).unwrap().ticket.as_ref().unwrap().scope,
+        pc.coord
+            .hosts
+            .get(&pc.id)
+            .unwrap()
+            .ticket
+            .as_ref()
+            .unwrap()
+            .scope,
         "apps"
     );
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
 
     // 6. Explicit `reauthorize_viewers` path with 2 active viewers ([42, 99]):
     //    sends `disconnect_viewers: false, reauthorize_viewers: [42, 99]` and commits Desktop
     //    only on authoritative `ticket.scope == "desktop"`!
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.revision = 4;
         work.viewers = vec![
             WorkMember {
@@ -1704,20 +1801,14 @@ fn b5_desktop_switch_requires_host_confirmed_viewer_removal_and_refuses_drift() 
             },
         ];
     }
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 4,
-            viewer_visit_ids: vec![99, 42],
-            reauthorize_viewers: true,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let pending_reauth = coord.pending_presentation_switch.clone().unwrap();
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 4,
+        viewer_visit_ids: vec![99, 42],
+        reauthorize_viewers: true,
+    });
+    let pending_reauth = pc.coord.pending_presentation_switch.clone().unwrap();
     assert_eq!(
         pending_reauth.action,
         SessionAction::SwitchPresentation {
@@ -1727,153 +1818,82 @@ fn b5_desktop_switch_requires_host_confirmed_viewer_removal_and_refuses_drift() 
         }
     );
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
-    let mut reauth_ticket = coord.hosts.get(&id).unwrap().ticket.clone().unwrap();
+    let mut reauth_ticket = pc.coord.hosts.get(&pc.id).unwrap().ticket.clone().unwrap();
     reauth_ticket.scope = "desktop".into();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: pending_reauth.request_id,
+        action: pending_reauth.action.clone(),
+        result: Ok(SessionReply::Ticket {
             request_id: pending_reauth.request_id,
-            action: pending_reauth.action.clone(),
-            result: Ok(SessionReply::Ticket {
-                request_id: pending_reauth.request_id,
-                ticket: reauth_ticket,
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    assert!(coord.has_active_session());
+            ticket: reauth_ticket,
+        }),
+    });
+    assert!(pc.coord.has_active_session());
     assert_eq!(
-        coord.active_identity.as_ref().unwrap().attachment_epoch,
+        pc.coord.active_identity.as_ref().unwrap().attachment_epoch,
         initial_epoch
     );
     assert_eq!(
-        coord.hosts.get(&id).unwrap().ticket.as_ref().unwrap().scope,
-        "desktop"
-    );
-    assert_eq!(
-        hosts
-            .get(id)
+        pc.coord
+            .hosts
+            .get(&pc.id)
             .unwrap()
-            .native
-            .work
+            .ticket
             .as_ref()
             .unwrap()
-            .presentation,
-        PresentationMode::Desktop
+            .scope,
+        "desktop"
     );
+    assert_eq!(pc.work().unwrap().presentation, PresentationMode::Desktop);
 
-    coord.shutdown();
+    pc.coord.shutdown();
     server.close();
 }
 
 #[test]
 fn clipboard_file_upload_refuses_without_both_grants_or_attachment() {
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
+    let mut pc = Pc::new();
 
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.clipboard_write = false;
     status.caller.files_write = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::UploadClipboardFile,
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    pc.intent(WorkIntent::UploadClipboardFile);
     assert!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        pc.work()
             .unwrap()
             .status_notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("Clipboard write"))
+            .is_some_and(|notice| notice.contains("Write clipboard"))
     );
 
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.clipboard_write = true;
     status.caller.files_write = false;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::UploadClipboardFile,
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    pc.intent(WorkIntent::UploadClipboardFile);
     assert!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        pc.work()
             .unwrap()
             .status_notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("Files write"))
+            .is_some_and(|notice| notice.contains("Write files"))
     );
 
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.clipboard_write = true;
     status.caller.files_write = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::UploadClipboardFile,
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    pc.intent(WorkIntent::UploadClipboardFile);
     assert!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        pc.work()
             .unwrap()
             .status_notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("Attach to the workstation"))
+            .is_some_and(|notice| notice.contains("Connect to Work"))
     );
 }
 
@@ -1881,19 +1901,12 @@ fn clipboard_file_upload_refuses_without_both_grants_or_attachment() {
 fn h7_read_only_active_share_refuses_drop_without_redirecting() {
     use nightjar_desktop_ui::ui::work::WorkSharedFolder;
 
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.files_read = true;
     status.caller.files_write = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.shared_folders = vec![
             WorkSharedFolder {
                 id: "1".into(),
@@ -1915,15 +1928,15 @@ fn h7_read_only_active_share_refuses_drop_without_redirecting() {
         work.file_browser.active_share_read_only = true;
     }
     let dummy_ticket = control_ticket("h7_tok", 7, "1", 47991);
-    let identity = AttachmentIdentity::from_ticket(id, 1, &dummy_ticket);
-    coord.enqueue_dropped_upload(
+    let identity = AttachmentIdentity::from_ticket(pc.id, 1, &dummy_ticket);
+    pc.coord.enqueue_dropped_upload(
         identity,
         PathBuf::from("/tmp/should-not-redirect.txt"),
-        &mut launcher,
-        &hosts,
+        &mut pc.launcher,
+        &pc.hosts,
     );
     assert!(
-        coord.pending_file_queue.is_empty(),
+        pc.coord.pending_file_queue.is_empty(),
         "dropping onto a read-only active share must refuse rather than silently redirecting to share #2"
     );
 }
@@ -2119,79 +2132,44 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
     use nightjar_core::http::native_api::workstation::{ViewerEntry, Viewers};
     use nightjar_desktop_ui::ui::work::WorkMember;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.capabilities.desktop_presentation = true;
     status.capabilities.multi_app = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status.clone())),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status.clone())));
 
-    let mut server = PassiveLoopbackServer::spawn(&identity, "b5_sync_tok", 7);
+    let mut server = PassiveLoopbackServer::spawn(&pc.identity, "b5_sync_tok", 7);
 
     // Initial `"apps"` attachment initializes BOTH WorkHostState and Runtime windows to AppWindows!
     let ticket = control_ticket("b5_sync_tok", 7, "apps", server.port());
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     server.wait_accepted();
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .presentation,
+        pc.work().unwrap().presentation,
         PresentationMode::AppWindows
     );
     assert_eq!(
-        coord.runtime.as_ref().unwrap().windows().presentation(),
+        pc.coord.runtime.as_ref().unwrap().windows().presentation(),
         PresentationMode::AppWindows
     );
-    assert_eq!(coord.runtime.as_ref().unwrap().ticket().scope, "apps");
-
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
+    assert_eq!(pc.coord.runtime.as_ref().unwrap().ticket().scope, "apps");
 
     // 1. Audience drift when current live audience became EMPTY after dialog captured [42]:
     //    MUST refuse instead of skipping comparison!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 3,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 3,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
     assert!(
-        coord.pending_presentation_switch.is_none(),
+        pc.coord.pending_presentation_switch.is_none(),
         "B5: empty current viewer list must refuse confirmation capturing [42] as audience drift"
     );
 
     // 2. Audience drift when live viewer has unresolved visit_id == 0: MUST refuse!
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.viewers = vec![WorkMember {
             visit_id: 0,
             device: "UnresolvedViewer".into(),
@@ -2201,71 +2179,49 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
         }];
         work.sharing_active = true;
     }
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 3,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 3,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
     assert!(
-        coord.pending_presentation_switch.is_none(),
+        pc.coord.pending_presentation_switch.is_none(),
         "B5: unresolved visit_id == 0 must refuse confirmation as audience drift"
     );
 
     // 3. Seed detailed viewers (`extras.viewers` + `work.viewers = [42]`) and initiate switch #1.
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(Viewers {
-            invitees: None,
-            request_id: 99,
-            revision: 3,
-            generation: 7,
-            viewers: vec![ViewerEntry {
-                visit: 42,
-                device: "Retroid".into(),
-                role: WireRole::Viewer,
-                since_unix_ms: 1_700_000_000_000,
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::ConfirmDesktopSwitch {
-            target: PresentationMode::Desktop,
-            expected_generation: 7,
-            expected_revision: 3,
-            viewer_visit_ids: vec![42],
-            reauthorize_viewers: false,
-        },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let first_switch = coord
+    pc.event(WorkstationEvent::Viewers(Ok(Viewers {
+        invitees: None,
+        request_id: 99,
+        revision: 3,
+        generation: 7,
+        viewers: vec![ViewerEntry {
+            visit: 42,
+            device: "Retroid".into(),
+            role: WireRole::Viewer,
+            since_unix_ms: 1_700_000_000_000,
+        }],
+    })));
+    pc.intent(WorkIntent::ConfirmDesktopSwitch {
+        target: PresentationMode::Desktop,
+        expected_generation: 7,
+        expected_revision: 3,
+        viewer_visit_ids: vec![42],
+        reauthorize_viewers: false,
+    });
+    let first_switch = pc
+        .coord
         .pending_presentation_switch
         .clone()
         .expect("first presentation switch pending");
 
     // 4. B5: Overlapping second switch while first is in flight MUST be refused without
     //    overwriting `pending_presentation_switch`!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::SwitchPresentation(PresentationMode::AppWindows),
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::SwitchPresentation(PresentationMode::AppWindows));
     assert_eq!(
-        coord
+        pc.coord
             .pending_presentation_switch
             .as_ref()
             .map(|p| p.request_id),
@@ -2275,35 +2231,30 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
 
     // 5. Commit switch #1 with authoritative `ticket.scope == "desktop"` -> verify BOTH
     //    runtime cached ticket AND viewer list (`work.viewers` & `extras.viewers`) sync!
-    let mut desktop_ticket = coord.hosts.get(&id).unwrap().ticket.clone().unwrap();
+    let mut desktop_ticket = pc.coord.hosts.get(&pc.id).unwrap().ticket.clone().unwrap();
     desktop_ticket.scope = "desktop".into();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: first_switch.request_id,
+        action: first_switch.action.clone(),
+        result: Ok(SessionReply::Ticket {
             request_id: first_switch.request_id,
-            action: first_switch.action.clone(),
-            result: Ok(SessionReply::Ticket {
-                request_id: first_switch.request_id,
-                ticket: desktop_ticket,
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+            ticket: desktop_ticket,
+        }),
+    });
     assert_eq!(
-        coord.runtime.as_ref().unwrap().ticket().scope,
+        pc.coord.runtime.as_ref().unwrap().ticket().scope,
         "desktop",
         "B5: runtime cached ticket scope must update on confirmed SwitchPresentation"
     );
     assert_eq!(
-        coord.runtime.as_ref().unwrap().endpoint().scope_label,
+        pc.coord.runtime.as_ref().unwrap().endpoint().scope_label,
         "desktop"
     );
     assert!(
-        coord.hosts.get(&id).unwrap().extras.viewers.is_none(),
+        pc.coord.hosts.get(&pc.id).unwrap().extras.viewers.is_none(),
         "B5: cached detailed viewers must clear immediately when disconnect_viewers succeeds"
     );
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    let work = pc.hosts.work(pc.id).unwrap();
     assert!(work.viewers.is_empty());
     assert!(!work.sharing_active);
 
@@ -2311,17 +2262,12 @@ fn b5_overlapping_switches_empty_or_unresolved_drift_and_authoritative_runtime_v
     let mut next_status = status;
     next_status.revision = 4;
     next_status.viewers.clear();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(next_status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    let work_after = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    pc.event(WorkstationEvent::Status(Ok(next_status)));
+    let work_after = pc.hosts.work(pc.id).unwrap();
     assert!(work_after.viewers.is_empty());
     assert_eq!(work_after.presentation, PresentationMode::Desktop);
 
-    coord.shutdown();
+    pc.coord.shutdown();
     server.close();
 }
 
@@ -2333,19 +2279,10 @@ fn b1_display_geometry_change_renegotiates_video_and_rejected_video_preserves_de
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
 
-    let server = bind_loopback(&identity);
+    let server = bind_loopback(&pc.identity);
     let port = server.port();
     let video_attempts = Arc::new(AtomicUsize::new(0));
     let attempts_srv = Arc::clone(&video_attempts);
@@ -2409,98 +2346,105 @@ fn b1_display_geometry_change_renegotiates_video_and_rejected_video_preserves_de
         transport.close();
     });
 
+    // Work follows this device's screen, so connecting asks for its size once.
+    let mut follows = work_status(WorkPhase::Active, true);
+    follows.capabilities.match_screen = true;
+    pc.event(WorkstationEvent::Status(Ok(follows)));
     let ticket = control_ticket("b1_geom_tok", 7, "desktop", port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    assert!(
+        pc.coord
+            .screen_wanted
+            .as_ref()
+            .is_some_and(|visit| visit.host_id == pc.id)
+    );
+    pc.drain();
+    assert!(pc.coord.screen_wanted.is_none());
+    // A PC that keeps its size is no fault to report. A button's refusal is.
+    let notice = pc.work().unwrap().status_notice.clone();
+    pc.event(WorkstationEvent::ScreenMatched(Err(())));
+    assert_eq!(pc.work().unwrap().status_notice, notice);
+    pc.event(WorkstationEvent::Displays(Err("too small".into())));
+    assert_eq!(
+        pc.work().unwrap().status_notice.as_deref(),
+        Some("too small")
     );
 
     // Wait for initial video tracks (attempt #1) to become live.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline
-        && !coord
+        && !pc
+            .coord
             .runtime
             .as_ref()
             .is_some_and(WorkSessionRuntime::has_host_video_tracks)
     {
-        let _ = coord.poll_runtime();
+        let _ = pc.coord.poll_runtime();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(coord.runtime.as_ref().unwrap().has_host_video_tracks());
+    assert!(pc.coord.runtime.as_ref().unwrap().has_host_video_tracks());
 
     // Deliver a Displays update changing dimensions, scale_pct, and orientation while video tracks exist!
-    coord.handle_event(
-        id,
-        WorkstationEvent::Displays(Ok(Displays {
-            request_id: 100,
-            generation: 7,
-            revision: 4,
-            displays: vec![WorkDisplay {
-                id: 1,
-                x: 0,
-                y: 0,
-                width: 2560,
-                height: 1440,
-                scale_pct: 150,
-                orientation: WorkOrientation::Portrait,
-                primary: true,
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Displays(Ok(Displays {
+        request_id: 100,
+        generation: 7,
+        revision: 4,
+        displays: vec![WorkDisplay {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_pct: 150,
+            orientation: WorkOrientation::Portrait,
+            primary: true,
+        }],
+    })));
 
     // Pump until attempt #2 (Conflict -> auto-retry) and attempt #3 (Denied -> terminal) finish!
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline
-        && coord
+        && pc
+            .coord
             .runtime
             .as_ref()
             .and_then(WorkSessionRuntime::video_negotiation_error)
             .is_none()
     {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
         std::thread::sleep(Duration::from_millis(5));
     }
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    let _ = pc.drain();
 
     assert_eq!(
         video_attempts.load(Ordering::SeqCst),
         4,
         "B1: display geometry change must renegotiate video AND auto-retry refused negotiations before surfacing terminal error"
     );
-    let rt = coord.runtime.as_ref().unwrap();
+    let rt = pc.coord.runtime.as_ref().unwrap();
     assert!(
         rt.desired_video(),
         "B1: rejected video negotiation must preserve desired_video instead of silently dropping it"
     );
     assert_eq!(rt.video_negotiation_error(), Some(VideoError::Denied));
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .status_notice
-            .as_deref(),
-        Some("Workstation video negotiation was rejected by the host.")
+        pc.work().unwrap().status_notice.as_deref(),
+        Some(picture_note::words(NoPicture::Refused))
+    );
+    assert_eq!(
+        pc.coord.toolbar_state.picture_note,
+        Some(picture_note::words(NoPicture::Refused)),
+        "nothing shows"
+    );
+    pc.coord.runtime.as_mut().unwrap().note_shown_picture();
+    let _ = pc.drain();
+    assert_eq!(
+        pc.coord.toolbar_state.picture_note, None,
+        "the picture from before goes on, so nothing may cover it"
     );
 
-    coord.shutdown();
+    pc.coord.shutdown();
     server_thread.join().unwrap();
 }
 
@@ -2616,26 +2560,15 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         }
     }
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.clipboard_read = true;
     status.caller.files_read = true;
     status.caller.files_write = true;
     status.capabilities.files_download = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    hosts
-        .get_mut(id)
-        .unwrap()
-        .native
-        .work
-        .as_mut()
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    pc.hosts
+        .work_mut(pc.id)
         .unwrap()
         .device_settings
         .clipboard_read_enabled = true;
@@ -2646,9 +2579,9 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     //     keeps slot reserved until reply, then advances queue immediately without reset!
     //  #3 (offer 103): Accept (Ok) -> client cancels bound transfer while offer 104 is queued ->
     //     triggers automatic Disconnect -> Resume onto Server #2!
-    let srv1 = bind_loopback(&identity);
+    let srv1 = bind_loopback(&pc.identity);
     let port1 = srv1.port();
-    let srv2 = bind_loopback(&identity);
+    let srv2 = bind_loopback(&pc.identity);
     let port2 = srv2.port();
 
     let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
@@ -2790,15 +2723,7 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         work_alpn: WORK_ALPN.into(),
         work_port: port1,
     };
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket1,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket1);
 
     let present_test_frame = |rt: &mut WorkSessionRuntime<SdlWindowBackend>| {
         let surf = nightjar_policy::workstation::windows::Surface {
@@ -2838,31 +2763,27 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     };
 
     // Drain initial non-file RWBN rejections (video retries, clipboard, etc.) until transport is idle.
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
     let idle_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < idle_deadline {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-        let settled = coord
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        let settled = pc
+            .coord
             .runtime
             .as_mut()
-            .is_some_and(|rt| !rt.has_in_flight_rwbn() && rt.video_negotiation_error().is_some());
+            .is_some_and(|rt| !rt.has_in_flight_rwbn() && rt.no_picture().is_some());
         if settled {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    present_test_frame(coord.runtime.as_mut().unwrap());
+    present_test_frame(pc.coord.runtime.as_mut().unwrap());
     let post_frame_idle = Instant::now() + Duration::from_secs(3);
     while Instant::now() < post_frame_idle {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-        if coord
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        if pc
+            .coord
             .runtime
             .as_mut()
             .is_some_and(|rt| !rt.has_in_flight_rwbn())
@@ -2875,9 +2796,9 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     // A local grant alone is insufficient. Wait for all three authenticated offers.
     let deadline = Instant::now() + Duration::from_secs(3);
     let offer_ids: Vec<u64> = loop {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-        let rt = coord.runtime.as_ref().unwrap();
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        let rt = pc.coord.runtime.as_ref().unwrap();
         let offers = rt.media_clipboard().pending_file_offers();
         if !offers.is_empty() {
             assert!(rt.clipboard_file_download_ready());
@@ -2891,24 +2812,17 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     };
     assert_eq!(offer_ids.len(), 3);
     let (o1, o2, o3) = (offer_ids[0], offer_ids[1], offer_ids[2]);
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    let _ = pc.drain();
 
     // Part A (H8): Accept offer #1 -> IMMEDIATELY enters `Negotiating` (NOT `Accepted`!),
     // then server #1 rejects -> enters `Failed(...)` so Retry & Decline stay actionable!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::AcceptFileOffer { offer_id: o1 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let _ = coord.sync_runtime_ui_snapshots(&mut launcher, &mut hosts);
-    let o1_snap = hosts
-        .get(id)
-        .unwrap()
-        .native
-        .work
-        .as_ref()
+    pc.intent(WorkIntent::AcceptFileOffer { offer_id: o1 });
+    let _ = pc
+        .coord
+        .sync_runtime_ui_snapshots(&mut pc.launcher, &mut pc.hosts);
+    let o1_snap = pc
+        .hosts
+        .work(pc.id)
         .unwrap()
         .file_offers
         .iter()
@@ -2920,14 +2834,11 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-        let st = hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        let st = pc
+            .hosts
+            .work(pc.id)
             .unwrap()
             .file_offers
             .iter()
@@ -2940,12 +2851,9 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let o1_after = hosts
-        .get(id)
-        .unwrap()
-        .native
-        .work
-        .as_ref()
+    let o1_after = pc
+        .hosts
+        .work(pc.id)
         .unwrap()
         .file_offers
         .iter()
@@ -2963,21 +2871,10 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     // Cancel transfer #2 WHILE its RWBN negotiation is still held on server #1 -> slot MUST
     // stay reserved (offer #3 does NOT overlap!), and once server #1 sends Denied, offer #3
     // immediately starts and binds!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::AcceptFileOffer { offer_id: o2 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::AcceptFileOffer { offer_id: o3 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let t2_id = coord
+    pc.intent(WorkIntent::AcceptFileOffer { offer_id: o2 });
+    pc.intent(WorkIntent::AcceptFileOffer { offer_id: o3 });
+    let t2_id = pc
+        .coord
         .runtime
         .as_ref()
         .unwrap()
@@ -2986,29 +2883,26 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         .find(|t| t.name == "offer-2.bin")
         .unwrap()
         .transfer_id;
-    coord.dispatch_intent(
-        id,
-        WorkIntent::CancelTransfer { transfer_id: t2_id },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::CancelTransfer { transfer_id: t2_id });
     // Slot stays reserved while RWBN #2 is in flight; offer #3 stays queued!
-    assert!(coord.runtime.as_ref().unwrap().has_active_file_transfer());
-    assert_eq!(coord.pending_file_queue.len(), 1);
+    assert!(
+        pc.coord
+            .runtime
+            .as_ref()
+            .unwrap()
+            .has_active_file_transfer()
+    );
+    assert_eq!(pc.coord.pending_file_queue.len(), 1);
 
     // Release server #1 reply #2 (Denied) -> slot clears cleanly without reset, and offer #3 binds!
     let _ = hold_tx.send(());
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-        let o3_accepted = hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        let o3_accepted = pc
+            .hosts
+            .work(pc.id)
             .unwrap()
             .file_offers
             .iter()
@@ -3020,12 +2914,7 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        pc.work()
             .unwrap()
             .file_offers
             .iter()
@@ -3039,50 +2928,27 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     // Part C (H4 bound cancel + automatic transport reset): Queue retry of offer #1 behind
     // bound transfer #3, then cancel bound transfer #3 -> coordinator initiates Disconnect ->
     // Resume transport reset cleanly and advances queued retry onto Server #2!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::AcceptFileOffer { offer_id: o1 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::AcceptFileOffer { offer_id: o1 });
     // H4: Also verify DeclineFileOffer purges an already-queued offer from BOTH
     // `pending_file_queue` AND `work.file_offers`!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::AcceptFileOffer { offer_id: o2 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::AcceptFileOffer { offer_id: o2 });
     assert!(
-        coord.pending_file_queue.iter().any(|op| matches!(
+        pc.coord.pending_file_queue.iter().any(|op| matches!(
             op,
             QueuedFileTransferOp::ClipboardDownload { offer_id, .. } if *offer_id == o2
         )),
         "o2 should be queued behind active transfer #3 before decline"
     );
-    coord.dispatch_intent(
-        id,
-        WorkIntent::DeclineFileOffer { offer_id: o2 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::DeclineFileOffer { offer_id: o2 });
     assert!(
-        !coord.pending_file_queue.iter().any(|op| matches!(
+        !pc.coord.pending_file_queue.iter().any(|op| matches!(
             op,
             QueuedFileTransferOp::ClipboardDownload { offer_id, .. } if *offer_id == o2
         )),
         "H4: DeclineFileOffer must purge the declined offer from pending_file_queue"
     );
     assert!(
-        !hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
+        !pc.work()
             .unwrap()
             .file_offers
             .iter()
@@ -3090,7 +2956,8 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         "H4: DeclineFileOffer must purge the declined offer from work.file_offers"
     );
 
-    let t3_id = coord
+    let t3_id = pc
+        .coord
         .runtime
         .as_ref()
         .unwrap()
@@ -3099,14 +2966,9 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         .find(|t| t.name == "offer-3.bin")
         .unwrap()
         .transfer_id;
-    coord.dispatch_intent(
-        id,
-        WorkIntent::CancelTransfer { transfer_id: t3_id },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let disconnect_req_id = match coord
+    pc.intent(WorkIntent::CancelTransfer { transfer_id: t3_id });
+    let disconnect_req_id = match pc
+        .coord
         .pending_file_transport_reset
         .as_ref()
         .map(|r| &r.stage)
@@ -3120,22 +2982,17 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     // Host confirms Disconnect -> coordinator MUST enter RefreshingStatus first (NOT send
     // Resume with the stale pre-disconnect revision, because the production host increments
     // revision on visit pruning)!
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: disconnect_req_id,
+        action: SessionAction::Disconnect {},
+        result: Ok(SessionReply::Ticket {
             request_id: disconnect_req_id,
-            action: SessionAction::Disconnect {},
-            result: Ok(SessionReply::Ticket {
-                request_id: disconnect_req_id,
-                ticket: control_ticket("released", 7, "desktop", 0),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+            ticket: control_ticket("released", 7, "desktop", 0),
+        }),
+    });
     assert!(
         matches!(
-            coord
+            pc.coord
                 .pending_file_transport_reset
                 .as_ref()
                 .map(|r| &r.stage),
@@ -3152,13 +3009,9 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     post_disconnect_status.caller.files_read = true;
     post_disconnect_status.caller.files_write = true;
     post_disconnect_status.capabilities.files_download = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(post_disconnect_status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    let resume_req_id = match coord
+    pc.event(WorkstationEvent::Status(Ok(post_disconnect_status)));
+    let resume_req_id = match pc
+        .coord
         .pending_file_transport_reset
         .as_ref()
         .map(|r| &r.stage)
@@ -3166,9 +3019,10 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         Some(FileTransportResetStage::Resuming { resume_request_id }) => *resume_request_id,
         other => panic!("expected automatic Resume after Status refresh, got {other:?}"),
     };
-    let pending_resume = coord
+    let pending_resume = pc
+        .coord
         .hosts
-        .get(&id)
+        .get(&pc.id)
         .unwrap()
         .pending_session_requests
         .get(&resume_req_id)
@@ -3190,26 +3044,21 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         work_alpn: WORK_ALPN.into(),
         work_port: port2,
     };
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: resume_req_id,
+        action: SessionAction::Resume {},
+        result: Ok(SessionReply::Ticket {
             request_id: resume_req_id,
-            action: SessionAction::Resume {},
-            result: Ok(SessionReply::Ticket {
-                request_id: resume_req_id,
-                ticket: ticket2,
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+            ticket: ticket2,
+        }),
+    });
     assert_eq!(
-        coord.pending_file_queue.len(),
+        pc.coord.pending_file_queue.len(),
         1,
         "H4: queued clipboard download must survive automatic Disconnect -> Status -> Resume"
     );
     assert!(
-        coord
+        pc.coord
             .runtime
             .as_ref()
             .unwrap()
@@ -3222,12 +3071,12 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     // Establish presentation receipt AND wait for clipboard channel to bind on Server #2.
     // Even with frame presented, coordinator MUST wait for a fresh matching host clipboard
     // offer before sending RWBN kind 7!
-    present_test_frame(coord.runtime.as_mut().unwrap());
+    present_test_frame(pc.coord.runtime.as_mut().unwrap());
     let bind_deadline = Instant::now() + Duration::from_secs(3);
     let mut clip_bound = false;
     while Instant::now() < bind_deadline {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
         if !clip_bound && srv2_clip_bound_rx.try_recv().is_ok() {
             clip_bound = true;
             break;
@@ -3239,8 +3088,8 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         "H4: clipboard route must bind on reattached Server #2"
     );
     for _ in 0..10 {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
@@ -3248,7 +3097,7 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         "H4: coordinator must NEVER send RWBN kind 7 before a fresh matching host clipboard offer arrives"
     );
     assert_eq!(
-        coord.pending_file_queue.len(),
+        pc.coord.pending_file_queue.len(),
         1,
         "H4: queued clipboard consent stays armed waiting for the fresh matching host offer"
     );
@@ -3258,9 +3107,9 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
     let _ = srv2_send_offer_tx.send(());
     let negotiate_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < negotiate_deadline {
-        let _ = coord.poll_runtime();
-        let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-        let accepted = coord.runtime.as_ref().is_some_and(|rt| {
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        let accepted = pc.coord.runtime.as_ref().is_some_and(|rt| {
             rt.media_clipboard()
                 .pending_file_offers()
                 .iter()
@@ -3283,7 +3132,7 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         "H4: zero premature RWBN kind 7 requests before fresh offer"
     );
     assert!(
-        coord
+        pc.coord
             .runtime
             .as_ref()
             .unwrap()
@@ -3294,12 +3143,16 @@ fn h4_h8_pending_cancel_bound_cancel_auto_reset_queue_advance_and_offer_rejectio
         "H4: offer-1.bin must reach Accepted after Server #2 confirms RWBN kind 7"
     );
     assert!(
-        coord.runtime.as_ref().unwrap().has_active_file_transfer(),
+        pc.coord
+            .runtime
+            .as_ref()
+            .unwrap()
+            .has_active_file_transfer(),
         "H4: reattached active RWFT file transfer must be live on Server #2"
     );
     let _ = srv2_done_tx.send(());
 
-    coord.shutdown();
+    pc.coord.shutdown();
     th1.join().unwrap();
     th2.join().unwrap();
 }
@@ -3309,34 +3162,19 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
     use nightjar_core::http::native_api::workstation::{FileEntrySummary, FilesReply};
     use nightjar_desktop_ui::ui::work::WorkSharedFolder;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.caller.files_read = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
 
-    let mut srv = PassiveLoopbackServer::spawn(&identity, "h7_page_tok", 7);
+    let mut srv = PassiveLoopbackServer::spawn(&pc.identity, "h7_page_tok", 7);
     let port = srv.port();
     let ticket = control_ticket("h7_page_tok", 7, "desktop", port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     srv.wait_accepted();
-    let active_id = coord.active_identity().cloned().unwrap();
+    let active_id = pc.coord.active_identity().cloned().unwrap();
 
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.shared_folders = vec![
             WorkSharedFolder {
                 id: "1".into(),
@@ -3359,7 +3197,7 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
     // switches to Share B (op_b = 11, policy_revision = 5) and loads Share B page 1!
     let op_a = 10u64;
     let op_b = 11u64;
-    coord.pending_file_ops.insert(
+    pc.coord.pending_file_ops.insert(
         op_a,
         ExpectedFileOp::ListDirectory {
             identity: active_id.clone(),
@@ -3369,7 +3207,7 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
             expected_policy_revision: Some(5),
         },
     );
-    coord.pending_file_ops.insert(
+    pc.coord.pending_file_ops.insert(
         op_b,
         ExpectedFileOp::ListDirectory {
             identity: active_id.clone(),
@@ -3379,11 +3217,11 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
             expected_policy_revision: Some(5),
         },
     );
-    coord.active_browse_op_id = Some(op_b);
-    coord.active_browse_target = Some((2, None, None));
+    pc.coord.active_browse_op_id = Some(op_b);
+    pc.coord.active_browse_target = Some((2, None, None));
 
     // Share B reply arrives first with policy_revision = 5.
-    coord
+    pc.coord
         .files_worker
         .inject_event_for_test(WorkFilesWorkerEvent::DirectoryListed {
             identity: active_id.clone(),
@@ -3414,7 +3252,7 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
         });
 
     // Delayed Share A page-2 reply arrives OUT OF ORDER with IDENTICAL policy_revision = 5!
-    coord
+    pc.coord
         .files_worker
         .inject_event_for_test(WorkFilesWorkerEvent::DirectoryListed {
             identity: active_id,
@@ -3444,15 +3282,10 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
             }),
         });
 
-    let _ = coord.drain_files_worker_events(&mut launcher, &mut hosts);
-    let browser = &hosts
-        .get(id)
-        .unwrap()
-        .native
-        .work
-        .as_ref()
-        .unwrap()
-        .file_browser;
+    let _ = pc
+        .coord
+        .drain_files_worker_events(&mut pc.launcher, &mut pc.hosts);
+    let browser = &pc.hosts.work(pc.id).unwrap().file_browser;
     assert_eq!(browser.active_share_id, Some(2));
     let names: Vec<&str> = browser.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
@@ -3461,7 +3294,7 @@ fn h7_out_of_order_share_a_pagination_discarded_after_switching_to_share_b_same_
         "H7: delayed Share A pagination reply must NEVER append onto Share B even when policy_revision matches"
     );
 
-    coord.shutdown();
+    pc.coord.shutdown();
     srv.close();
 }
 
@@ -3470,31 +3303,14 @@ fn m3_publish_queue_saturation_cleans_up_staging_file_and_budget_zero_orphans() 
     use nightjar_desktop_ui::ui::work::TransferStatus;
     use std::io::Write;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    coord.files_worker = WorkFilesWorker::disconnected_for_test();
-    let mut launcher = test_launcher();
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.coord.files_worker = WorkFilesWorker::disconnected_for_test();
+    pc.status(WorkPhase::Active, true);
 
-    let mut srv = PassiveLoopbackServer::spawn(&identity, "m3_sat_tok", 7);
+    let mut srv = PassiveLoopbackServer::spawn(&pc.identity, "m3_sat_tok", 7);
     let port = srv.port();
     let ticket = control_ticket("m3_sat_tok", 7, "desktop", port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     srv.wait_accepted();
 
     // Create a real verified staging file & reservation, then stage it on the runtime.
@@ -3508,7 +3324,7 @@ fn m3_publish_queue_saturation_cleans_up_staging_file_and_budget_zero_orphans() 
     handle.sync_all().unwrap();
     assert!(staging_path.exists());
 
-    coord
+    pc.coord
         .runtime
         .as_mut()
         .unwrap()
@@ -3526,12 +3342,13 @@ fn m3_publish_queue_saturation_cleans_up_staging_file_and_budget_zero_orphans() 
         });
 
     // Dispatch into saturated/disconnected publish queue -> MUST clean up staging file immediately!
-    assert!(coord.dispatch_pending_download_publishes());
+    assert!(pc.coord.dispatch_pending_download_publishes());
     assert!(
         !staging_path.exists(),
         "M3: failed publish queue send must immediately unlink staging file with zero orphans"
     );
-    let snap = coord
+    let snap = pc
+        .coord
         .runtime
         .as_ref()
         .unwrap()
@@ -3541,7 +3358,7 @@ fn m3_publish_queue_saturation_cleans_up_staging_file_and_budget_zero_orphans() 
         .expect("transfer snapshot exists");
     assert_eq!(snap.status, TransferStatus::FailedIntegrity);
 
-    coord.shutdown();
+    pc.coord.shutdown();
     srv.close();
 }
 
@@ -3915,179 +3732,465 @@ fn b1_displays_single_renegotiation_preserves_retries_and_no_app_only_perpetual_
     th_b.join().unwrap();
 }
 
+/// A PC that answers a video request only when the test lets it, with a yes or a refusal. Ends
+/// with the numbers of the video requests it got.
+fn slow_pc(
+    identity: &ClientIdentity,
+    token: &'static str,
+) -> (
+    u16,
+    std::sync::mpsc::Sender<bool>,
+    std::thread::JoinHandle<Vec<u64>>,
+) {
+    use nightjar_core::work_connection::Error as WireError;
+    use std::time::Duration;
+
+    let server = bind_loopback(identity);
+    let port = server.port();
+    let (answer, answers) = std::sync::mpsc::channel::<bool>();
+    let host = std::thread::spawn(move || {
+        let mut transport = server
+            .accept_transport(token, 7, Duration::from_secs(5))
+            .expect("accept");
+        let mut requests = Vec::new();
+        while let Ok(raw) = transport.receive() {
+            if !raw.starts_with(b"RWBN") {
+                continue;
+            }
+            let video = matches!(raw.get(5), Some(5 | 6));
+            if video {
+                requests.push(u64::from_le_bytes(raw[56..64].try_into().unwrap()));
+            }
+            let yes = video && answers.recv().unwrap_or(false);
+            let _ = transport.respond(|srv, request, send| -> Result<(), WireError> {
+                let verified = srv.receive(token, 7, request)?;
+                if !yes {
+                    return Err(WireError::Denied);
+                }
+                let track = nightjar_core::work_video::Track {
+                    window: 0xA11,
+                    incarnation: 0xB22,
+                    base: 1,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_pct: 100,
+                    video_width: 1280,
+                    video_height: 720,
+                    format: 0x0001,
+                    colorspace: 1,
+                    hdr: false,
+                    packing: 0,
+                    full_range: false,
+                };
+                let (_, reply) = verified.video([0xE1; 16], &[track], &[], None)?;
+                if send(&reply) {
+                    Ok(())
+                } else {
+                    Err(WireError::Unavailable)
+                }
+            });
+        }
+        requests
+    });
+    (port, answer, host)
+}
+
+/// The PC lists its screen and a running program, as it does right after connecting.
+fn list_screen_and_program(pc: &mut Pc, revision: u64) {
+    use nightjar_core::http::native_api::workstation::{AppState, Apps, WorkApp, WorkDisplay};
+
+    pc.event(WorkstationEvent::Displays(Ok(Displays {
+        revision,
+        generation: 7,
+        request_id: revision,
+        displays: vec![WorkDisplay {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_pct: 100,
+            orientation: WorkOrientation::Landscape,
+            primary: true,
+        }],
+    })));
+    pc.event(WorkstationEvent::Apps(Ok(Apps {
+        revision: revision + 1,
+        generation: 7,
+        request_id: revision + 1,
+        apps: vec![WorkApp {
+            app_id: 100,
+            state: AppState::Running,
+            presentation: Some(1),
+        }],
+    })));
+}
+
+/// Lets Work go on until `done`, at most five seconds.
+fn work_until(pc: &mut Pc, done: impl Fn(&Pc) -> bool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !done(pc) && Instant::now() < deadline {
+        let _ = pc.coord.poll_runtime();
+        let _ = pc.drain();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn shows_the_pcs_window(pc: &Pc) -> bool {
+    pc.coord
+        .runtime
+        .as_ref()
+        .is_some_and(WorkSessionRuntime::has_host_video_tracks)
+}
+
+/// nightjar #443: the lists made placeholder windows, which cancelled the waiting video request.
+/// The PC's yes then counted as a refusal and Work stayed black. A PC opens its screen in half a
+/// second and answers the lists meanwhile.
+#[test]
+fn lists_that_arrive_before_the_pcs_video_answer_do_not_cancel_the_request() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "slow_tok");
+    let ticket = control_ticket("slow_tok", 7, "desktop", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+
+    list_screen_and_program(&mut pc, 4);
+    let runtime = pc.coord.runtime.as_ref().unwrap();
+    assert!(runtime.pending_video_negotiation());
+    let placeholders = runtime.controller().snapshot().cloned();
+
+    answer.send(true).unwrap();
+    work_until(&mut pc, |pc| {
+        shows_the_pcs_window(pc) || pc.work().unwrap().status_notice.is_some()
+    });
+    let runtime = pc.coord.runtime.as_ref().unwrap();
+    assert_eq!(
+        (
+            pc.work().unwrap().status_notice.as_deref(),
+            runtime.video_negotiation_error()
+        ),
+        (None, None)
+    );
+    assert!(shows_the_pcs_window(&pc));
+    let windows = &runtime.controller().snapshot().unwrap().surfaces;
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].key.window.raw(), 0xA11);
+    assert_eq!(placeholders, None, "only the PC's answer makes windows");
+    assert_eq!(runtime.windows().title(), "Nightjar Work · WorkPC");
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1], "one request is enough");
+}
+
+/// A PC always has a desktop, so its no is never "No window open in Work".
+#[test]
+fn a_pc_that_refuses_its_desktop_is_named_until_it_agrees() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "refusing_tok");
+    let ticket = control_ticket("refusing_tok", 7, "desktop", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+
+    for _ in 0..3 {
+        answer.send(false).unwrap();
+    }
+    work_until(&mut pc, |pc| pc.work().unwrap().status_notice.is_some());
+    let refused = Some(picture_note::words(NoPicture::Refused));
+    assert_eq!(pc.work().unwrap().status_notice.as_deref(), refused);
+    assert_eq!(pc.coord.toolbar_state.picture_note, refused);
+
+    // Nightjar asks again by itself.
+    answer.send(true).unwrap();
+    work_until(&mut pc, |pc| {
+        shows_the_pcs_window(pc) && pc.work().unwrap().status_notice.is_none()
+    });
+    assert!(shows_the_pcs_window(&pc));
+    assert_eq!(pc.work().unwrap().status_notice, None);
+    assert_eq!(pc.coord.toolbar_state.picture_note, None);
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1, 2, 3, 4]);
+}
+
+/// It used to stay on the page until Work ended.
+#[test]
+fn the_note_about_a_failing_window_goes_once_every_window_goes_on() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "failing_tok");
+    let ticket = control_ticket("failing_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+    assert!(shows_the_pcs_window(&pc));
+
+    let id = pc.id;
+    for (notice, stays) in [
+        (picture_note::WINDOW_KEEPS_FAILING, false),
+        ("Something else", true),
+    ] {
+        let work = pc.hosts.get_mut(id).unwrap().native.work.as_mut();
+        work.unwrap().status_notice = Some(notice.to_owned());
+        let _ = pc.drain();
+        assert_eq!(pc.work().unwrap().status_notice.is_some(), stays);
+    }
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1]);
+}
+
+/// A letter waits for the window's input, and then the person takes the keyboard back.
+#[test]
+fn the_work_window_says_that_a_letter_did_not_reach_the_pc() {
+    use nightjar_policy::workstation::windows::LostInput;
+    use sdl3_sys::everything::{SDL_KMOD_NONE, SDL_SCANCODE_A};
+
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "letter_tok");
+    let ticket = control_ticket("letter_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+
+    let mut sink = nightjar_desktop_media::workstation::video::NoopVideoSink::default();
+    let rt = pc.coord.runtime.as_mut().unwrap();
+    let window = rt.controller().focused().unwrap();
+    let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+    let _ = rt.handle_release_input(&mut sink);
+    let _ = pc.drain();
+    assert_eq!(pc.coord.toolbar_state.typing_note, None, "nobody types");
+    pc.coord
+        .runtime
+        .as_mut()
+        .unwrap()
+        .handle_window_focus(window);
+    let _ = pc.drain();
+    let lost = picture_note::lost_input(LostInput::Some);
+    assert_eq!(pc.coord.toolbar_state.typing_note, Some(lost));
+
+    pc.coord.shutdown();
+    let _ = pc.drain();
+    assert_eq!(pc.coord.toolbar_state.typing_note, None);
+    drop(answer);
+    host.join().unwrap();
+}
+
+/// Ctrl+W closes a window while the Ctrl is still down. SDL lets it go then and names that window,
+/// which is gone here. A letter in the next window must not become a shortcut.
+#[test]
+fn a_ctrl_comes_up_although_its_window_is_gone() {
+    use sdl3_sys::everything::{
+        SDL_EVENT_KEY_UP, SDL_KMOD_LCTRL, SDL_KMOD_NONE, SDL_SCANCODE_A, SDL_SCANCODE_LCTRL,
+        SDL_WindowID,
+    };
+
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "ctrl_tok");
+    let ticket = control_ticket("ctrl_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+
+    let mut sink = nightjar_desktop_media::workstation::video::NoopVideoSink::default();
+    let held = |pc: &Pc| {
+        let keys = pc.coord.runtime.as_ref().unwrap().media_input();
+        keys.held_remote_keys().iter().copied().collect::<Vec<_>>()
+    };
+    let rt = pc.coord.runtime.as_mut().unwrap();
+    let _ = rt.handle_sdl_key(SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, true, false, &mut sink);
+    let pending = (SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL);
+    pc.coord.pending_panic_modifiers.push(pending);
+    assert_eq!(held(&pc), [0xE0]);
+
+    let mut release = SDL_Event::default();
+    release.key.r#type = SDL_EVENT_KEY_UP;
+    release.key.windowID = SDL_WindowID(4711);
+    release.key.scancode = SDL_SCANCODE_LCTRL;
+    assert!(!pc.coord.handle_sdl_event(&release), "it isn't Work's own");
+    assert!(pc.coord.pending_panic_modifiers.is_empty());
+    let rt = pc.coord.runtime.as_mut().unwrap();
+    let _ = rt.handle_sdl_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true, false, &mut sink);
+    assert_eq!(held(&pc), [0x04]);
+
+    pc.coord.shutdown();
+    drop(answer);
+    host.join().unwrap();
+}
+
+/// Work without a window asks for the next one every second. The lists must not end that.
+#[test]
+fn lists_that_arrive_while_work_has_no_window_do_not_hide_the_next_one() {
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
+    let (port, answer, host) = slow_pc(&pc.identity, "empty_tok");
+    let ticket = control_ticket("empty_tok", 7, "apps", port);
+    pc.ticket(1, SessionAction::Start {}, ticket);
+
+    for _ in 0..3 {
+        answer.send(false).unwrap();
+    }
+    work_until(&mut pc, |pc| {
+        pc.coord
+            .runtime
+            .as_ref()
+            .is_some_and(WorkSessionRuntime::no_window_open)
+    });
+    assert!(pc.coord.runtime.as_ref().unwrap().no_window_open());
+
+    list_screen_and_program(&mut pc, 4);
+    answer.send(true).unwrap();
+    work_until(&mut pc, shows_the_pcs_window);
+    assert!(shows_the_pcs_window(&pc), "the next window shows by itself");
+
+    pc.coord.shutdown();
+    drop(answer);
+    assert_eq!(host.join().unwrap(), [1, 2, 3, 4]);
+}
+
 #[test]
 fn b2_transport_loss_closes_launcher_confirmation_dialog_and_blocks_stale_attachment_intents() {
     use nightjar_desktop_ui::ui::work::WorkDialog;
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
 
     // Attachment #1: open EndConfirm dialog on launcher, then kill transport ->
     // `poll_runtime_with_launcher` MUST close the launcher dialog immediately!
-    let mut srv1 = PassiveLoopbackServer::spawn(&identity, "b2_tok_1", 7);
+    let mut srv1 = PassiveLoopbackServer::spawn(&pc.identity, "b2_tok_1", 7);
     let port1 = srv1.port();
-    coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 1,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 1,
-                ticket: control_ticket("b2_tok_1", 7, "desktop", port1),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        1,
+        SessionAction::Start {},
+        control_ticket("b2_tok_1", 7, "desktop", port1),
     );
     srv1.wait_accepted();
-    let tag1 = coord.current_attachment_tag().expect("attachment tag #1");
-    assert_eq!(launcher.work_ui.active_attachment(), Some(tag1));
+    let tag1 = pc
+        .coord
+        .current_attachment_tag()
+        .expect("attachment tag #1");
+    assert_eq!(pc.launcher.work_ui.active_attachment(), Some(tag1));
 
-    launcher.work_ui.open_dialog(WorkDialog::EndWorkstation {
+    pc.launcher.work_ui.open_dialog(WorkDialog::EndWorkstation {
         expected_generation: 7,
         expected_revision: 1,
         running_apps: Vec::new(),
     });
-    assert!(launcher.work_ui.dialog.is_open());
-    assert_eq!(launcher.work_ui.dialog_attachment(), Some(tag1));
+    assert!(pc.launcher.work_ui.dialog.is_open());
+    assert_eq!(pc.launcher.work_ui.dialog_attachment(), Some(tag1));
 
     srv1.close();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && coord.has_active_session() {
-        let _ = coord.poll_runtime_with_launcher(&mut launcher);
+    while Instant::now() < deadline && pc.coord.has_active_session() {
+        let _ = pc.coord.poll_runtime_with_launcher(&mut pc.launcher);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(!coord.has_active_session());
+    assert!(!pc.coord.has_active_session());
     assert!(
-        !launcher.work_ui.dialog.is_open(),
+        !pc.launcher.work_ui.dialog.is_open(),
         "B2: transport loss via poll_runtime_with_launcher must close open launcher confirmation dialog"
     );
 
     // Attachment #2: SAME (host_id, generation=7), new attachment_epoch ->
     // kill transport via `poll_runtime()` (without launcher) and prove `drain_intents`
     // closes the dialog BEFORE any queued stale confirmation intent can fire!
-    let mut srv2 = PassiveLoopbackServer::spawn(&identity, "b2_tok_2", 7);
+    let mut srv2 = PassiveLoopbackServer::spawn(&pc.identity, "b2_tok_2", 7);
     let port2 = srv2.port();
-    coord.register_pending_session_request_for_test(id, 2, SessionAction::Resume {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 2,
-            action: SessionAction::Resume {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 2,
-                ticket: control_ticket("b2_tok_2", 7, "desktop", port2),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        2,
+        SessionAction::Resume {},
+        control_ticket("b2_tok_2", 7, "desktop", port2),
     );
     srv2.wait_accepted();
-    let tag2 = coord.current_attachment_tag().expect("attachment tag #2");
+    let tag2 = pc
+        .coord
+        .current_attachment_tag()
+        .expect("attachment tag #2");
     assert_ne!(tag1.attachment_epoch, tag2.attachment_epoch);
-    launcher
+    pc.launcher
         .work_ui
         .open_dialog(WorkDialog::RestartWorkstation {
             expected_generation: 7,
             expected_revision: 1,
             affected_apps: Vec::new(),
         });
-    assert!(launcher.work_ui.dialog.is_open());
+    assert!(pc.launcher.work_ui.dialog.is_open());
 
     srv2.close();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && coord.has_active_session() {
-        let _ = coord.poll_runtime();
+    while Instant::now() < deadline && pc.coord.has_active_session() {
+        let _ = pc.coord.poll_runtime();
         std::thread::sleep(Duration::from_millis(5));
     }
     // Queue stale confirmation intents bound to tag2 and None (untagged) right before drain!
-    launcher.push_work_intent(HostWorkIntent {
-        host: id,
+    pc.launcher.push_work_intent(HostWorkIntent {
+        host: pc.id,
         intent: WorkIntent::RestartConfirmed {
             expected_generation: 7,
             expected_revision: 1,
         },
         attachment: Some(tag2),
     });
-    launcher.push_work_intent(HostWorkIntent {
-        host: id,
+    pc.launcher.push_work_intent(HostWorkIntent {
+        host: pc.id,
         intent: WorkIntent::EndConfirmed {
             expected_generation: 7,
             expected_revision: 1,
         },
         attachment: None,
     });
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    let _ = pc.drain();
     assert!(
-        !launcher.work_ui.dialog.is_open(),
+        !pc.launcher.work_ui.dialog.is_open(),
         "B2: drain_intents must close launcher confirmation dialog after transport loss"
     );
     assert!(
-        coord
+        pc.coord
             .hosts
-            .get(&id)
+            .get(&pc.id)
             .is_none_or(|e| e.pending_session_requests.is_empty()),
         "B2: stale confirmation intents after transport loss must NEVER dispatch"
     );
 
     // Attachment #3: live session with SAME (host_id, generation=7), newer epoch ->
     // stale confirmation intent carrying old tag1 MUST be rejected while live session stays intact!
-    let mut srv3 = PassiveLoopbackServer::spawn(&identity, "b2_tok_3", 7);
+    let mut srv3 = PassiveLoopbackServer::spawn(&pc.identity, "b2_tok_3", 7);
     let port3 = srv3.port();
-    coord.register_pending_session_request_for_test(id, 3, SessionAction::Resume {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 3,
-            action: SessionAction::Resume {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 3,
-                ticket: control_ticket("b2_tok_3", 7, "desktop", port3),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        3,
+        SessionAction::Resume {},
+        control_ticket("b2_tok_3", 7, "desktop", port3),
     );
     srv3.wait_accepted();
-    launcher.push_work_intent(HostWorkIntent {
-        host: id,
+    pc.launcher.push_work_intent(HostWorkIntent {
+        host: pc.id,
         intent: WorkIntent::EndConfirmed {
             expected_generation: 7,
             expected_revision: 1,
         },
         attachment: Some(tag1),
     });
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    let _ = pc.drain();
     assert!(
-        coord.has_active_session(),
+        pc.coord.has_active_session(),
         "B2: stale tag1 EndConfirmed must NOT disturb newer live attachment"
     );
     assert!(
-        coord
+        pc.coord
             .hosts
-            .get(&id)
+            .get(&pc.id)
             .is_none_or(|e| e.pending_session_requests.is_empty()),
         "B2: stale tag1 confirmation intent must NEVER dispatch on replacement attachment"
     );
 
-    coord.shutdown();
+    pc.coord.shutdown();
     srv3.close();
 }
 
@@ -4095,19 +4198,10 @@ fn b2_transport_loss_closes_launcher_confirmation_dialog_and_blocks_stale_attach
 fn b3_invalidation_clears_pending_attach_and_superseded_refusals_cannot_block_live_session() {
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
 
-    let srv1 = bind_loopback(&identity);
+    let srv1 = bind_loopback(&pc.identity);
     let port1 = srv1.port();
     let (drop1_tx, drop1_rx) = std::sync::mpsc::channel::<()>();
     let th1 = std::thread::spawn(move || {
@@ -4121,85 +4215,60 @@ fn b3_invalidation_clears_pending_attach_and_superseded_refusals_cannot_block_li
     // 1. Open active session, queue an in-flight attach request, then lose transport ->
     //    `invalidate_active_attachment()` MUST clear pending & latest attach records so a
     //    delayed ticket can NEVER silently reattach!
-    coord.register_pending_session_request_for_test(id, 10, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 10,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 10,
-                ticket: control_ticket("b3_tok_1", 7, "desktop", port1),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        10,
+        SessionAction::Start {},
+        control_ticket("b3_tok_1", 7, "desktop", port1),
     );
-    assert!(coord.has_active_session());
+    assert!(pc.coord.has_active_session());
 
-    coord.register_pending_session_request_for_test(id, 11, SessionAction::Resume {});
-    assert_eq!(coord.latest_attach_request, Some((id, 11)));
+    pc.coord
+        .register_pending_session_request_for_test(pc.id, 11, SessionAction::Resume {});
+    assert_eq!(pc.coord.latest_attach_request, Some((pc.id, 11)));
 
     // 3. Delayed `Err` and `SessionReply::Unknown` carrying invalidated request IDs (11, 12)
     //    must NEVER consume a newer same-action pending request (#30) registered after attach!
-    coord.register_pending_session_request_for_test(id, 30, SessionAction::Disconnect {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 11,
-            action: SessionAction::Disconnect {},
-            result: Err("stale network timeout".into()),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 12,
-            action: SessionAction::Disconnect {},
-            result: Ok(SessionReply::Unknown),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.coord
+        .register_pending_session_request_for_test(pc.id, 30, SessionAction::Disconnect {});
+    pc.event(WorkstationEvent::Session {
+        request_id: 11,
+        action: SessionAction::Disconnect {},
+        result: Err("stale network timeout".into()),
+    });
+    pc.event(WorkstationEvent::Session {
+        request_id: 12,
+        action: SessionAction::Disconnect {},
+        result: Ok(SessionReply::Unknown),
+    });
     assert!(
-        coord
+        pc.coord
             .hosts
-            .get(&id)
+            .get(&pc.id)
             .unwrap()
             .pending_session_requests
             .contains_key(&30),
         "B3: delayed Err/Unknown for old request IDs must NEVER consume a fresh same-action request"
     );
     assert_ne!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .status_notice
-            .as_deref(),
+        pc.work().unwrap().status_notice.as_deref(),
         Some("stale network timeout")
     );
 
     let _ = drop1_tx.send(());
     th1.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && coord.has_active_session() {
-        let _ = coord.poll_runtime_with_launcher(&mut launcher);
+    while Instant::now() < deadline && pc.coord.has_active_session() {
+        let _ = pc.coord.poll_runtime_with_launcher(&mut pc.launcher);
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        coord.latest_attach_request.is_none(),
+        pc.coord.latest_attach_request.is_none(),
         "B3: invalidate_active_attachment must clear latest_attach_request"
     );
     assert!(
-        coord
+        pc.coord
             .hosts
-            .get(&id)
+            .get(&pc.id)
             .unwrap()
             .pending_session_requests
             .is_empty(),
@@ -4207,87 +4276,63 @@ fn b3_invalidation_clears_pending_attach_and_superseded_refusals_cannot_block_li
     );
 
     // Delayed ticket for invalidated request #11 MUST be ignored cleanly!
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: 11,
+        action: SessionAction::Resume {},
+        result: Ok(SessionReply::Ticket {
             request_id: 11,
-            action: SessionAction::Resume {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 11,
-                ticket: control_ticket("b3_stale_tok", 7, "desktop", port1),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+            ticket: control_ticket("b3_stale_tok", 7, "desktop", port1),
+        }),
+    });
     assert!(
-        !coord.has_active_session(),
+        !pc.coord.has_active_session(),
         "B3: delayed ticket after invalidation must NOT reattach"
     );
 
     // 2. Register request #20, supersede it with request #21, attach #21 live, then deliver
     //    delayed `SessionReply::Refused` for superseded #20 AND invalidated #11 ->
     //    NEITHER refusal may disturb or transition the live Active session to Blocked!
-    let mut srv2 = PassiveLoopbackServer::spawn(&identity, "b3_tok_2", 7);
+    let mut srv2 = PassiveLoopbackServer::spawn(&pc.identity, "b3_tok_2", 7);
     let port2 = srv2.port();
 
-    coord.register_pending_session_request_for_test(id, 20, SessionAction::Start {});
-    coord.register_pending_session_request_for_test(id, 21, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 21,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 21,
-                ticket: control_ticket("b3_tok_2", 7, "desktop", port2),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.coord
+        .register_pending_session_request_for_test(pc.id, 20, SessionAction::Start {});
+    pc.ticket(
+        21,
+        SessionAction::Start {},
+        control_ticket("b3_tok_2", 7, "desktop", port2),
     );
     srv2.wait_accepted();
-    assert!(coord.has_active_session());
-    assert_eq!(
-        hosts.get(id).unwrap().native.work.as_ref().unwrap().phase,
-        WorkSessionPhase::Active
-    );
+    assert!(pc.coord.has_active_session());
+    assert_eq!(pc.work().unwrap().phase, WorkSessionPhase::Active);
 
     // Deliver superseded refusal #20 (RefusalReason::NotActive — exact projection.rs:466 Blocked trigger!) + stale #11!
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+    pc.event(WorkstationEvent::Session {
+        request_id: 20,
+        action: SessionAction::Start {},
+        result: Ok(SessionReply::Refused {
             request_id: 20,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Refused {
-                request_id: 20,
-                reason: RefusalReason::NotActive,
-                message: "superseded refusal".into(),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
+            reason: RefusalReason::NotActive,
+            message: "superseded refusal".into(),
+            code: None,
+        }),
+    });
+    pc.event(WorkstationEvent::Session {
+        request_id: 11,
+        action: SessionAction::Resume {},
+        result: Ok(SessionReply::Refused {
             request_id: 11,
-            action: SessionAction::Resume {},
-            result: Ok(SessionReply::Refused {
-                request_id: 11,
-                reason: RefusalReason::StaleAttachment,
-                message: "post-invalidation refusal".into(),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
-    );
+            reason: RefusalReason::StaleAttachment,
+            message: "post-invalidation refusal".into(),
+            code: None,
+        }),
+    });
 
     assert!(
-        coord.has_active_session(),
+        pc.coord.has_active_session(),
         "B3: superseded/stale refusals must NEVER tear down the live attachment"
     );
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    let work = pc.hosts.work(pc.id).unwrap();
     assert_eq!(
         work.phase,
         WorkSessionPhase::Active,
@@ -4299,7 +4344,7 @@ fn b3_invalidation_clears_pending_attach_and_superseded_refusals_cannot_block_li
         Some("post-invalidation refusal")
     );
 
-    coord.shutdown();
+    pc.coord.shutdown();
     srv2.close();
 }
 
@@ -4309,39 +4354,15 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
     use std::io::Write;
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
 
-    let mut srv = PassiveLoopbackServer::spawn(&identity, "b4_cancel_tok", 7);
+    let mut srv = PassiveLoopbackServer::spawn(&pc.identity, "b4_cancel_tok", 7);
     let port = srv.port();
-    coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 1,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 1,
-                ticket: control_ticket("b4_cancel_tok", 7, "desktop", port),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        1,
+        SessionAction::Start {},
+        control_ticket("b4_cancel_tok", 7, "desktop", port),
     );
     srv.wait_accepted();
 
@@ -4369,7 +4390,7 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
     let dest_for_hook = dest_dir.clone();
     let mut paused_once = false;
 
-    coord
+    pc.coord
         .runtime
         .as_mut()
         .unwrap()
@@ -4396,10 +4417,10 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
             })),
         });
 
-    assert!(coord.dispatch_pending_download_publishes());
-    let active_id = coord.active_identity.clone().unwrap();
+    assert!(pc.coord.dispatch_pending_download_publishes());
+    let active_id = pc.coord.active_identity.clone().unwrap();
     assert!(
-        coord
+        pc.coord
             .active_publish_cancels
             .iter()
             .any(|((ident, _), (tid, _))| *ident == active_id && *tid == 888)
@@ -4407,15 +4428,15 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
 
     // B4: A CancelTransfer for another host with the SAME transfer_id (888) must NEVER
     // cancel or remove the active host's publication token!
-    coord.dispatch_intent(
-        id + 99,
+    pc.coord.dispatch_intent(
+        pc.id + 99,
         WorkIntent::CancelTransfer { transfer_id: 888 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
+        &mut pc.launcher,
+        &mut pc.hosts,
+        SCREEN,
     );
     assert!(
-        coord
+        pc.coord
             .active_publish_cancels
             .iter()
             .any(|((ident, _), (tid, flag))| *ident == active_id
@@ -4434,19 +4455,16 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
     );
 
     // Cancel through the ACTUAL coordinator while worker is actively copying!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::CancelTransfer { transfer_id: 888 },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::CancelTransfer { transfer_id: 888 });
     let _ = resume_tx.send(());
 
     // Drain worker completion event cleanly.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if coord.drain_files_worker_events(&mut launcher, &mut hosts) {
+        if pc
+            .coord
+            .drain_files_worker_events(&mut pc.launcher, &mut pc.hosts)
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -4466,12 +4484,13 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
         "B4: staging file must be unlinked after cancelled worker publish"
     );
     assert!(
-        !coord
+        !pc.coord
             .active_publish_cancels
             .iter()
             .any(|(_, (tid, _))| *tid == 888)
     );
-    let snap = coord
+    let snap = pc
+        .coord
         .runtime
         .as_ref()
         .unwrap()
@@ -4482,7 +4501,7 @@ fn b4_coordinator_cancel_aborts_mid_copy_worker_publish_leaving_zero_files() {
     assert_eq!(snap.status, TransferStatus::Cancelled);
 
     let _ = std::fs::remove_dir_all(&dest_dir);
-    coord.shutdown();
+    pc.coord.shutdown();
     srv.close();
 }
 
@@ -4492,9 +4511,7 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
         AppState, Apps, MemberSummary, ViewerEntry, Viewers, WorkApp,
     };
 
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
 
     // 1. Active status at rev 3 with 1 viewer + matching detailed Viewers reply at rev 3.
     let mut status_rev3 = work_status(WorkPhase::Active, true);
@@ -4505,12 +4522,7 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
         device: "Tablet".into(),
         since_unix_ms: 1_700_000_000_000,
     }];
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status_rev3)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status_rev3)));
     let viewers_rev3 = Viewers {
         invitees: None,
         revision: 3,
@@ -4523,14 +4535,9 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
             since_unix_ms: 1_700_000_000_000,
         }],
     };
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(viewers_rev3.clone())),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Viewers(Ok(viewers_rev3.clone())));
     {
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert_eq!(work.viewers.len(), 1);
         assert_eq!(work.viewers[0].visit_id, 42);
         assert!(work.sharing_active);
@@ -4541,36 +4548,26 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
     status_rev4.generation = 7;
     status_rev4.revision = 4;
     status_rev4.viewers = Vec::new();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status_rev4)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status_rev4)));
     {
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert!(work.viewers.is_empty());
         assert!(!work.sharing_active);
     }
 
     // 3. Unrelated Apps reply triggers `reproject_from_extras` -> viewers MUST stay empty!
-    coord.handle_event(
-        id,
-        WorkstationEvent::Apps(Ok(Apps {
-            revision: 4,
-            generation: 7,
-            request_id: 2,
-            apps: vec![WorkApp {
-                app_id: 100,
-                state: AppState::Running,
-                presentation: Some(1),
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Apps(Ok(Apps {
+        revision: 4,
+        generation: 7,
+        request_id: 2,
+        apps: vec![WorkApp {
+            app_id: 100,
+            state: AppState::Running,
+            presentation: Some(1),
+        }],
+    })));
     {
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert!(
             work.viewers.is_empty(),
             "B5: unrelated Apps reply must NEVER resurrect cleared detailed viewers"
@@ -4580,30 +4577,20 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
 
     // 4. Older delayed detailed Viewers reply (rev 3 < status rev 4) and wrong-generation
     //    Viewers reply -> BOTH must be discarded; viewers stay empty!
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(viewers_rev3)),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(Viewers {
-            invitees: None,
-            revision: 99,
-            generation: 6,
-            request_id: 3,
-            viewers: vec![ViewerEntry {
-                visit: 77,
-                role: WireRole::Viewer,
-                device: "OldGen".into(),
-                since_unix_ms: 1_700_000_000_000,
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    pc.event(WorkstationEvent::Viewers(Ok(viewers_rev3)));
+    pc.event(WorkstationEvent::Viewers(Ok(Viewers {
+        invitees: None,
+        revision: 99,
+        generation: 6,
+        request_id: 3,
+        viewers: vec![ViewerEntry {
+            visit: 77,
+            role: WireRole::Viewer,
+            device: "OldGen".into(),
+            since_unix_ms: 1_700_000_000_000,
+        }],
+    })));
+    let work = pc.hosts.work(pc.id).unwrap();
     assert!(
         work.viewers.is_empty(),
         "B5: older delayed or stale-generation Viewers reply must NEVER overwrite empty audience status"
@@ -4617,47 +4604,32 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
     status_ended.generation = 0;
     status_ended.revision = 5;
     status_ended.viewers = Vec::new();
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status_ended)),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(Viewers {
-            invitees: None,
-            revision: 99,
-            generation: 7,
-            request_id: 4,
-            viewers: vec![ViewerEntry {
-                visit: 88,
-                role: WireRole::Viewer,
-                device: "GhostViewer".into(),
-                since_unix_ms: 1_700_000_000_000,
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(Viewers {
-            invitees: None,
-            revision: 4,
-            generation: 0,
-            request_id: 5,
-            viewers: vec![ViewerEntry {
-                visit: 89,
-                role: WireRole::Viewer,
-                device: "OlderZeroGen".into(),
-                since_unix_ms: 1_700_000_000_000,
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    pc.event(WorkstationEvent::Status(Ok(status_ended)));
+    pc.event(WorkstationEvent::Viewers(Ok(Viewers {
+        invitees: None,
+        revision: 99,
+        generation: 7,
+        request_id: 4,
+        viewers: vec![ViewerEntry {
+            visit: 88,
+            role: WireRole::Viewer,
+            device: "GhostViewer".into(),
+            since_unix_ms: 1_700_000_000_000,
+        }],
+    })));
+    pc.event(WorkstationEvent::Viewers(Ok(Viewers {
+        invitees: None,
+        revision: 4,
+        generation: 0,
+        request_id: 5,
+        viewers: vec![ViewerEntry {
+            visit: 89,
+            role: WireRole::Viewer,
+            device: "OlderZeroGen".into(),
+            since_unix_ms: 1_700_000_000_000,
+        }],
+    })));
+    let work = pc.hosts.work(pc.id).unwrap();
     assert!(
         work.viewers.is_empty(),
         "B5: zero-generation authoritative ended status must reject delayed detailed viewers"
@@ -4669,47 +4641,29 @@ fn b5_empty_status_clears_cached_viewers_and_rejects_older_viewer_reply() {
 fn h1_fallback_drop_releases_toolbar_gui_before_destroying_runtime_windows() {
     use std::sync::Mutex;
 
-    let (mut hosts, id, identity) = setup_host(true);
+    let mut pc = Pc::new();
     let trace = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-    let mut coord = WorkCoordinator::new();
-    coord.drop_trace = Some(Arc::clone(&trace));
-    let mut launcher = test_launcher();
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    pc.coord.drop_trace = Some(Arc::clone(&trace));
+    pc.status(WorkPhase::Active, true);
 
-    let mut srv = PassiveLoopbackServer::spawn(&identity, "h1_drop_tok", 7);
+    let mut srv = PassiveLoopbackServer::spawn(&pc.identity, "h1_drop_tok", 7);
     let port = srv.port();
 
-    coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 1,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 1,
-                ticket: control_ticket("h1_drop_tok", 7, "desktop", port),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        1,
+        SessionAction::Start {},
+        control_ticket("h1_drop_tok", 7, "desktop", port),
     );
     srv.wait_accepted();
-    coord.toolbar_gui = Some(crate::gui::Gui::new());
-    coord
+    pc.coord.toolbar_gui = Some(crate::gui::Gui::new());
+    pc.coord
         .runtime
         .as_mut()
         .unwrap()
         .set_drop_trace_for_test(Arc::clone(&trace));
 
     // Exercise fallback Drop directly WITHOUT calling `coord.shutdown()`!
-    drop(coord);
+    drop(pc.coord);
 
     let order = trace.lock().unwrap().clone();
     assert_eq!(
@@ -4737,19 +4691,10 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
 
-    let srv = bind_loopback(&identity);
+    let srv = bind_loopback(&pc.identity);
     let port = srv.port();
     let remote_pen_packets = Arc::new(AtomicUsize::new(0));
     let remote_pen_srv = Arc::clone(&remote_pen_packets);
@@ -4816,25 +4761,17 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         tr.close();
     });
 
-    coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 1,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 1,
-                ticket: control_ticket("h3_pen_tok", 7, "desktop", port),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        1,
+        SessionAction::Start {},
+        control_ticket("h3_pen_tok", 7, "desktop", port),
     );
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        if coord
+        let _ = pc.coord.poll_runtime();
+        if pc
+            .coord
             .runtime
             .as_ref()
             .is_some_and(|rt| rt.has_host_video_tracks() && !rt.pending_video_negotiation())
@@ -4858,7 +4795,7 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         scale_pct: 100,
     };
     let handle = {
-        let rt = coord.runtime.as_mut().unwrap();
+        let rt = pc.coord.runtime.as_mut().unwrap();
         let mut noop_sink = nightjar_desktop_media::workstation::video::NoopVideoSink::default();
         let _ = rt.reconcile_snapshot(
             SurfaceSnapshot {
@@ -4890,8 +4827,9 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        if coord
+        let _ = pc.coord.poll_runtime();
+        if pc
+            .coord
             .runtime
             .as_ref()
             .is_some_and(|rt| rt.has_input_route())
@@ -4900,13 +4838,13 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(coord.runtime.as_ref().unwrap().has_input_route());
+    assert!(pc.coord.runtime.as_ref().unwrap().has_input_route());
 
     // Render one real headless egui frame of the EXPANDED toolbar (ZERO prior hover/pointer!)
     // for a 1280x720 SDL window at HiDPI `pixels_per_point = 2.0` (`640x360` egui logical pts),
     // so `last_area_rect()` holds the authentic expanded button bar rect well below 14pt!
     let gui = crate::gui::Gui::new();
-    coord.toolbar.toggle_pin();
+    pc.coord.toolbar.toggle_pin();
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -4915,14 +4853,15 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         ..Default::default()
     };
     let mut out = gui.ctx().run_ui(raw_input, |ui| {
-        let _ = coord.toolbar.show(ui.ctx(), &coord.toolbar_state);
+        let _ = pc.coord.toolbar.show(ui.ctx(), &pc.coord.toolbar_state);
     });
     out.textures_delta.clear();
     assert!(
         !gui.ctx().egui_wants_pointer_input(),
         "H3: fresh pen contact test must start with zero previous-frame egui pointer state"
     );
-    let toolbar_rect = coord
+    let toolbar_rect = pc
+        .coord
         .toolbar
         .last_area_rect()
         .expect("expanded toolbar area rect");
@@ -4949,8 +4888,8 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         "H3: expanded toolbar rect ({toolbar_rect:?}) must leave remote surface room below it"
     );
 
-    coord.toolbar_gui = Some(gui);
-    coord.toolbar_window = Some(handle);
+    pc.coord.toolbar_gui = Some(gui);
+    pc.coord.toolbar_window = Some(handle);
 
     let make_pen_touch = |kind: SDL_EventType, x: f32, y: f32, down: bool| -> SDL_Event {
         // SAFETY: `SDL_Event` is a C union; zero-initializing and setting `ptouch` fields is sound.
@@ -4986,21 +4925,30 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
     let drag_off = make_pen_motion(sdl_btn_x, 600.0);
     let up_off = make_pen_touch(SDL_EVENT_PEN_UP, sdl_btn_x, 600.0, false);
 
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &down_ui));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &down_ui)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::LocalUi { window: handle })
     );
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &drag_off));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &drag_off)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::LocalUi { window: handle }),
         "H3: LocalUi pen contact must stay locked even when dragged outside toolbar"
     );
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &up_off));
-    assert!(coord.pen_contact.is_none());
     assert!(
-        coord.toolbar_gui.as_ref().unwrap().pending_events_len() >= 3,
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &up_off)
+    );
+    assert!(pc.coord.pen_contact.is_none());
+    assert!(
+        pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len() >= 3,
         "H3: LocalUi pen contact must deliver pointer events to local egui"
     );
     std::thread::sleep(Duration::from_millis(40));
@@ -5012,26 +4960,35 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
 
     // Contact 2: PEN_DOWN on remote surface -> drag directly over expanded toolbar -> PEN_UP.
     // Ownership MUST stay locked to RemoteSurface for the entire contact (never flipping mid-contact!).
-    let gui_events_before = coord.toolbar_gui.as_ref().unwrap().pending_events_len();
+    let gui_events_before = pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len();
     let down_remote = make_pen_touch(SDL_EVENT_PEN_DOWN, 400.0, sdl_remote_y, true);
     let drag_over_tb = make_pen_motion(sdl_btn_x, sdl_btn_y);
     let up_over_tb = make_pen_touch(SDL_EVENT_PEN_UP, sdl_btn_x, sdl_btn_y, false);
 
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &down_remote));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &down_remote)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::RemoteSurface { window: handle })
     );
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &drag_over_tb));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &drag_over_tb)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::RemoteSurface { window: handle }),
         "H3: RemoteSurface pen contact must NOT flip to LocalUi mid-contact when crossing toolbar"
     );
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &up_over_tb));
-    assert!(coord.pen_contact.is_none());
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &up_over_tb)
+    );
+    assert!(pc.coord.pen_contact.is_none());
     assert_eq!(
-        coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
+        pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
         gui_events_before,
         "H3: RemoteSurface pen contact crossing toolbar must NOT inject events into local egui"
     );
@@ -5047,14 +5004,17 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
 
     // Contact 3: Opening a modal mid-remote-stroke MUST immediately release the remote pen and
     // suppress the remainder of the stroke until lift (NEVER transferring ownership into LocalUi!).
-    let gui_events_before_modal = coord.toolbar_gui.as_ref().unwrap().pending_events_len();
+    let gui_events_before_modal = pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len();
     let packets_before_c3 = remote_pen_packets.load(Ordering::SeqCst);
     let down_remote_2 = make_pen_touch(SDL_EVENT_PEN_DOWN, 400.0, sdl_remote_y, true);
     let motion_mid_modal = make_pen_motion(sdl_btn_x, sdl_btn_y);
     let up_mid_modal = make_pen_touch(SDL_EVENT_PEN_UP, sdl_btn_x, sdl_btn_y, false);
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &down_remote_2));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &down_remote_2)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::RemoteSurface { window: handle })
     );
     let wait_down = Instant::now() + Duration::from_secs(3);
@@ -5068,7 +5028,7 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         packets_before_c3 + 1,
         "H3: remote PEN_DOWN must reach host before modal opens"
     );
-    coord.open_toolbar_dialog_for_active(
+    pc.coord.open_toolbar_dialog_for_active(
         nightjar_desktop_ui::ui::work::WorkDialog::EndWorkstation {
             expected_generation: 7,
             expected_revision: 1,
@@ -5076,7 +5036,7 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         },
     );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::Suppressed { window: handle }),
         "H3: opening a modal mid-remote-stroke must IMMEDIATELY latch Suppressed without waiting for motion"
     );
@@ -5092,43 +5052,52 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         "H3: modal opening must immediately deliver the remote pen release packet"
     );
     let packets_after_modal_release = remote_pen_packets.load(Ordering::SeqCst);
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &motion_mid_modal));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &motion_mid_modal)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::Suppressed { window: handle }),
         "H3: opening a modal mid-remote-stroke must suppress the stroke, never switch it to LocalUi"
     );
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &up_mid_modal));
-    assert!(coord.pen_contact.is_none());
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &up_mid_modal)
+    );
+    assert!(pc.coord.pen_contact.is_none());
     assert_eq!(
-        coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
+        pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
         gui_events_before_modal,
         "H3: suppressed remote stroke after modal opens must inject ZERO events into local egui"
     );
 
     // Contact 3b: Early windowless proximity-out while Suppressed must consume without leaking!
-    coord.pen_contact = Some(PenContactTarget::Suppressed { window: handle });
+    pc.coord.pen_contact = Some(PenContactTarget::Suppressed { window: handle });
     // SAFETY: `SDL_Event` is a C union; zero-initializing and setting `pproximity` fields is sound.
     let mut prox_out: SDL_Event = unsafe { std::mem::zeroed() };
     prox_out.pproximity.r#type = SDL_EVENT_PEN_PROXIMITY_OUT;
     prox_out.pproximity.windowID = SDL_WindowID(0);
     prox_out.pproximity.which = SDL_PenID(7);
-    assert!(coord.handle_sdl_event(&prox_out));
-    assert!(coord.pen_contact.is_none());
+    assert!(pc.coord.handle_sdl_event(&prox_out));
+    assert!(pc.coord.pen_contact.is_none());
     assert_eq!(
-        coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
+        pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
         gui_events_before_modal,
         "H3: suppressed proximity-out must not leak into local egui"
     );
 
     // Contact 3c: Even if toolbar dialog opened directly without going through open_toolbar_dialog_for_active,
     // an immediate PEN_UP while RemoteSurface is latched releases remote pen and suppresses raw PEN_UP & LocalUi!
-    coord.pen_contact = Some(PenContactTarget::RemoteSurface { window: handle });
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &up_mid_modal));
-    assert!(coord.pen_contact.is_none());
+    pc.coord.pen_contact = Some(PenContactTarget::RemoteSurface { window: handle });
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &up_mid_modal)
+    );
+    assert!(pc.coord.pen_contact.is_none());
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(
-        coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
+        pc.coord.toolbar_gui.as_ref().unwrap().pending_events_len(),
         gui_events_before_modal
     );
     assert_eq!(
@@ -5139,13 +5108,19 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
 
     // Fresh contact AFTER lift interacts with the open modal cleanly as LocalUi with ZERO remote packets!
     let fresh_modal_down = make_pen_touch(SDL_EVENT_PEN_DOWN, sdl_btn_x, sdl_btn_y, true);
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &fresh_modal_down));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &fresh_modal_down)
+    );
     assert_eq!(
-        coord.pen_contact,
+        pc.coord.pen_contact,
         Some(PenContactTarget::LocalUi { window: handle })
     );
     let fresh_modal_up = make_pen_touch(SDL_EVENT_PEN_UP, sdl_btn_x, sdl_btn_y, false);
-    assert!(coord.route_sdl_pen_event_with_scale(handle, Some(scale), &fresh_modal_up));
+    assert!(
+        pc.coord
+            .route_sdl_pen_event_with_scale(handle, Some(scale), &fresh_modal_up)
+    );
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(
         remote_pen_packets.load(Ordering::SeqCst),
@@ -5153,7 +5128,7 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
         "H3: post-lift LocalUi modal contact must emit ZERO remote packets"
     );
 
-    coord.shutdown();
+    pc.coord.shutdown();
     th.join().unwrap();
 }
 
@@ -5161,24 +5136,17 @@ fn h3_native_pen_contact_locked_to_scaled_expanded_toolbar_and_remote_surface() 
 fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tuple() {
     use nightjar_core::work_clipboard::{Access as ClipboardAccess, FileEntry, Item};
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.generation = 7;
     status.revision = 10;
     status.caller.clipboard_read = true;
     status.caller.files_read = true;
     status.capabilities.files_download = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(status)));
 
     let old_identity = AttachmentIdentity {
-        host_id: id,
+        host_id: pc.id,
         attachment_epoch: 1,
         generation: 7,
         role: WorkRole::Control,
@@ -5203,23 +5171,30 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
         requires_fresh_host_offer: false,
     });
     // A reset revision, a generation gap, or withdrawn control each retire
-    // saved state even when the pending operation still has a file grant.
-    for (generation, revision, control) in [(8, 1, true), (9, 11, true), (8, 11, false)] {
-        coord.hosts.get_mut(&id).unwrap().latest_status = Some((7, 10));
+    // saved state even when the pending operation still has a file grant. A lock of the PC
+    // keeps it for the person who opens Work again, but nothing comes back by itself.
+    let locked = Some(nightjar_core::http::native_api::workstation::Disconnected::PcLocked);
+    for (generation, revision, control, disconnected) in [
+        (8, 1, true, None),
+        (9, 11, true, None),
+        (8, 11, false, None),
+        (8, 11, true, locked),
+    ] {
+        pc.coord.hosts.get_mut(&pc.id).unwrap().latest_status = Some((7, 10));
         let mut rt = WorkSessionRuntime::open_from_ticket(
-            id,
+            pc.id,
             control_ticket("before_reset", 7, "desktop", 47991),
-            &hosts.get(id).unwrap().connect_record(),
-            &identity,
+            &pc.hosts.get(pc.id).unwrap().connect_record(),
+            &pc.identity,
             SdlWindowBackend::new(),
         )
         .unwrap();
-        rt.handle_disconnect(&mut coord.video_sink);
-        coord
+        rt.handle_disconnect(&mut pc.coord.video_sink);
+        pc.coord
             .detached_sessions
-            .insert(id, rt.into_detached_session().unwrap());
-        coord.pending_file_transport_reset = Some(PendingFileTransportReset {
-            host_id: id,
+            .insert(pc.id, rt.into_detached_session().unwrap());
+        pc.coord.pending_file_transport_reset = Some(PendingFileTransportReset {
+            host_id: pc.id,
             generation: 7,
             revision: 10,
             stage: FileTransportResetStage::RefreshingStatus,
@@ -5230,15 +5205,14 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
         status.revision = revision;
         status.caller.control = control;
         status.caller.files_read = true;
-        coord.handle_event(
-            id,
-            WorkstationEvent::Status(Ok(status)),
-            &mut launcher,
-            &mut hosts,
+        status.disconnected = disconnected;
+        pc.event(WorkstationEvent::Status(Ok(status)));
+        assert!(pc.coord.pending_file_transport_reset.is_none());
+        assert_eq!(
+            pc.coord.detached_sessions.remove(&pc.id).is_some(),
+            disconnected.is_some()
         );
-        assert!(coord.pending_file_transport_reset.is_none());
-        assert!(!coord.detached_sessions.contains_key(&id));
-        assert!(coord.hosts[&id].pending_session_requests.is_empty());
+        assert!(pc.coord.hosts[&pc.id].pending_session_requests.is_empty());
     }
 
     // 2. Reused numeric offer_id == 1 on a reattached adapter must NEVER collide with a
@@ -5246,28 +5220,15 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
     let mut status = work_status(WorkPhase::Detached, false);
     status.caller.files_read = true;
     status.capabilities.files_download = true;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    let mut srv = PassiveLoopbackServer::spawn(&identity, "h4_reuse_tok", 7);
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    let mut srv = PassiveLoopbackServer::spawn(&pc.identity, "h4_reuse_tok", 7);
     let port = srv.port();
     let ticket = control_ticket("h4_reuse_tok", 7, "desktop", port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        90,
-        SessionAction::Resume {},
-        ticket,
-    );
+    pc.ticket(90, SessionAction::Resume {}, ticket);
     srv.wait_accepted();
-    let new_identity = coord.active_identity.clone().unwrap();
+    let new_identity = pc.coord.active_identity.clone().unwrap();
     // Queue rebound old offer (`offer_id: 1`, `source: 101`, `requires_fresh_host_offer: true`).
-    coord.pending_file_queue.push_back(
+    pc.coord.pending_file_queue.push_back(
         QueuedFileTransferOp::ClipboardDownload {
             identity: old_identity,
             offer_id: 1,
@@ -5278,7 +5239,7 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
     );
     // Fresh clipboard adapter assigns reused `offer_id == 1` to an UNRELATED file (`source: 999`)!
     let fresh_id = {
-        let rt = coord.runtime.as_mut().unwrap();
+        let rt = pc.coord.runtime.as_mut().unwrap();
         rt.media_clipboard_mut().set_access(ClipboardAccess {
             read: true,
             write: false,
@@ -5301,41 +5262,23 @@ fn h4_reset_aborts_on_generation_mismatch_and_fresh_offer_ids_match_by_wire_tupl
     };
     assert_eq!(fresh_id, 1);
 
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
     // Accepting fresh offer `id == 1` (`source: 999`) must NOT be blocked by rebound `source: 101`!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::AcceptFileOffer { offer_id: fresh_id },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
+    pc.intent(WorkIntent::AcceptFileOffer { offer_id: fresh_id });
     assert_eq!(
-        coord.pending_file_queue.len(),
+        pc.coord.pending_file_queue.len(),
         2,
         "H4: unrelated fresh offer with reused numeric offer_id 1 must NOT be deduplicated against pre-reconnect offer 1"
     );
     // Declining fresh offer `id == 1` (`source: 999`) must purge ONLY `source: 999`, preserving `source: 101`!
-    coord.dispatch_intent(
-        id,
-        WorkIntent::DeclineFileOffer { offer_id: fresh_id },
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    assert_eq!(coord.pending_file_queue.len(), 1);
+    pc.intent(WorkIntent::DeclineFileOffer { offer_id: fresh_id });
+    assert_eq!(pc.coord.pending_file_queue.len(), 1);
     assert!(matches!(
-        coord.pending_file_queue.front(),
+        pc.coord.pending_file_queue.front(),
         Some(QueuedFileTransferOp::ClipboardDownload { offer, requires_fresh_host_offer: true, .. })
             if offer.source == 101
     ));
 
-    coord.shutdown();
+    pc.coord.shutdown();
     srv.close();
 }
 
@@ -5345,15 +5288,7 @@ fn non_session_reply_revisions_advance_monotonically_and_authorize_next_session_
         Apps, Displays, Manage, MemberSummary, ViewerEntry, Viewers, WorkDisplay,
     };
 
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.generation = 7;
     status.revision = 3;
@@ -5362,24 +5297,9 @@ fn non_session_reply_revisions_advance_monotonically_and_authorize_next_session_
         device: "Tablet".into(),
         since_unix_ms: 1_700_000_000_000,
     }];
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .revision,
-        3
-    );
-    assert_eq!(coord.hosts[&id].latest_status, Some((7, 3)));
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    assert_eq!(pc.work().unwrap().revision, 3);
+    assert_eq!(pc.coord.hosts[&pc.id].latest_status, Some((7, 3)));
 
     // Invite/Remove answer with the host's updated Book revision.
     let viewers_rev5 = Viewers {
@@ -5394,171 +5314,105 @@ fn non_session_reply_revisions_advance_monotonically_and_authorize_next_session_
         }],
         invitees: None,
     };
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(viewers_rev5.clone())),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Viewers(Ok(viewers_rev5.clone())));
     {
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert_eq!(work.revision, 5);
         assert_eq!(work.viewers.len(), 1);
         assert_eq!(work.viewers[0].visit_id, 42);
     }
-    assert_eq!(coord.hosts[&id].latest_status, Some((7, 5)));
+    assert_eq!(pc.coord.hosts[&pc.id].latest_status, Some((7, 5)));
 
-    coord.handle_event(
-        id,
-        WorkstationEvent::Displays(Ok(Displays {
-            revision: 6,
-            generation: 7,
-            request_id: 2,
-            displays: vec![WorkDisplay {
-                id: 1,
-                x: 0,
-                y: 0,
-                width: 2560,
-                height: 1440,
-                scale_pct: 100,
-                orientation: WorkOrientation::Landscape,
-                primary: true,
-            }],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Displays(Ok(Displays {
+        revision: 6,
+        generation: 7,
+        request_id: 2,
+        displays: vec![WorkDisplay {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_pct: 100,
+            orientation: WorkOrientation::Landscape,
+            primary: true,
+        }],
+    })));
     {
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert_eq!(work.revision, 6);
         assert_eq!(work.displays.len(), 1);
         assert_eq!(work.displays[0].width, 2560);
     }
-    coord.handle_event(
-        id,
-        WorkstationEvent::Apps(Ok(Apps {
-            revision: 7,
-            generation: 7,
-            request_id: 3,
-            apps: vec![],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .revision,
-        7
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Manage(Ok(Manage {
-            revision: 8,
-            generation: 7,
-            request_id: 4,
-            processes: vec![],
-            peripherals: vec![],
-            terminal: None,
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    assert_eq!(
-        hosts
-            .get(id)
-            .unwrap()
-            .native
-            .work
-            .as_ref()
-            .unwrap()
-            .revision,
-        8
-    );
-    assert_eq!(coord.hosts[&id].latest_status, Some((7, 8)));
+    pc.event(WorkstationEvent::Apps(Ok(Apps {
+        revision: 7,
+        generation: 7,
+        request_id: 3,
+        apps: vec![],
+    })));
+    assert_eq!(pc.work().unwrap().revision, 7);
+    pc.event(WorkstationEvent::Manage(Ok(Manage {
+        revision: 8,
+        generation: 7,
+        request_id: 4,
+        processes: vec![],
+        peripherals: vec![],
+        terminal: None,
+    })));
+    assert_eq!(pc.work().unwrap().revision, 8);
+    assert_eq!(pc.coord.hosts[&pc.id].latest_status, Some((7, 8)));
 
     // Delayed stale same-generation route replies/status and wrong-generation replies are
     // ignored without lowering the monotonic revision or overwriting newer snapshots.
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(Viewers {
-            revision: 4,
-            generation: 7,
-            request_id: 5,
-            viewers: vec![ViewerEntry {
-                visit: 99,
-                role: WireRole::Viewer,
-                device: "StaleViewer".into(),
-                since_unix_ms: 1_700_000_000_000,
-            }],
-            invitees: None,
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Displays(Ok(Displays {
-            revision: 7,
-            generation: 7,
-            request_id: 6,
-            displays: vec![],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    coord.handle_event(
-        id,
-        WorkstationEvent::Apps(Ok(Apps {
-            revision: 99,
-            generation: 8,
-            request_id: 7,
-            apps: vec![],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Viewers(Ok(Viewers {
+        revision: 4,
+        generation: 7,
+        request_id: 5,
+        viewers: vec![ViewerEntry {
+            visit: 99,
+            role: WireRole::Viewer,
+            device: "StaleViewer".into(),
+            since_unix_ms: 1_700_000_000_000,
+        }],
+        invitees: None,
+    })));
+    pc.event(WorkstationEvent::Displays(Ok(Displays {
+        revision: 7,
+        generation: 7,
+        request_id: 6,
+        displays: vec![],
+    })));
+    pc.event(WorkstationEvent::Apps(Ok(Apps {
+        revision: 99,
+        generation: 8,
+        request_id: 7,
+        apps: vec![],
+    })));
     let mut stale_status = work_status(WorkPhase::Active, true);
     stale_status.generation = 7;
     stale_status.revision = 7;
     stale_status.ready = false;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(stale_status)),
-        &mut launcher,
-        &mut hosts,
-    );
+    pc.event(WorkstationEvent::Status(Ok(stale_status)));
     {
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert_eq!(work.revision, 8);
         assert_eq!(work.viewers.len(), 1);
         assert_eq!(work.viewers[0].visit_id, 42);
         assert_eq!(work.displays.len(), 1);
         assert_eq!(work.displays[0].width, 2560);
     }
-    assert_eq!(coord.hosts[&id].latest_status, Some((7, 8)));
+    assert_eq!(pc.coord.hosts[&pc.id].latest_status, Some((7, 8)));
 
     // The very next session action uses the adopted revision with no manual status refresh.
-    coord.dispatch_intent(
-        id,
-        WorkIntent::Start,
-        &mut launcher,
-        &mut hosts,
-        client_display,
-    );
-    let pending = coord.hosts[&id]
+    pc.intent(WorkIntent::Start);
+    let pending = pc.coord.hosts[&pc.id]
         .pending_session_requests
         .values()
         .find(|pending| matches!(pending.action, SessionAction::Start {}))
         .expect("Start session request queued");
     assert_eq!(pending.expected_generation, 7);
     assert_eq!(pending.expected_revision, 8);
-    coord.shutdown();
+    pc.coord.shutdown();
 }
 
 #[test]
@@ -5568,15 +5422,7 @@ fn clipboard_files_picked_queue_until_route_ready_and_honor_revocation_and_refus
     use nightjar_core::work_video::Track;
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    let client_display = ClientDisplay {
-        width: 1920,
-        height: 1080,
-        refresh_millihz: 60_000,
-        hdr: false,
-    };
+    let mut pc = Pc::new();
     let status = |revision: u64, clipboard_write: bool, files_write: bool| {
         let mut status = work_status(WorkPhase::Active, true);
         status.generation = 7;
@@ -5587,13 +5433,8 @@ fn clipboard_files_picked_queue_until_route_ready_and_honor_revocation_and_refus
         status.caller.files_read = true;
         status
     };
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status(3, true, true))),
-        &mut launcher,
-        &mut hosts,
-    );
-    let server = bind_loopback(&identity);
+    pc.event(WorkstationEvent::Status(Ok(status(3, true, true))));
+    let server = bind_loopback(&pc.identity);
     let port = server.port();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server_thread = std::thread::spawn(move || {
@@ -5633,104 +5474,94 @@ fn clipboard_files_picked_queue_until_route_ready_and_honor_revocation_and_refus
         transport.close();
     });
     let ticket = control_ticket("clip_queue_tok", 7, "desktop", port);
-    deliver_ticket(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        1,
-        SessionAction::Start {},
-        ticket,
-    );
+    pc.ticket(1, SessionAction::Start {}, ticket);
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline
-        && !coord
+        && !pc
+            .coord
             .runtime
             .as_ref()
             .is_some_and(|rt| rt.has_host_video_tracks() && !rt.pending_video_negotiation())
     {
-        let _ = coord.poll_runtime();
+        let _ = pc.coord.poll_runtime();
         std::thread::sleep(Duration::from_millis(5));
     }
     // Keep the runtime soft-suspended so the clipboard bind stays pending without an in-flight
     // RWBN packet, letting the queue pump exercise revocation/refusal deterministically.
     {
-        let rt = coord.runtime.as_mut().unwrap();
-        rt.handle_focus_loss(&mut coord.video_sink);
+        let rt = pc.coord.runtime.as_mut().unwrap();
+        rt.handle_focus_loss(&mut pc.coord.video_sink);
     }
-    let active = coord.active_identity.clone().expect("attached");
+    let active = pc.coord.active_identity.clone().expect("attached");
 
     // Stale attachment epoch cannot queue a picker result onto the live attachment.
     let mut stale = active.clone();
     stale.attachment_epoch = stale.attachment_epoch.saturating_add(1);
-    coord
+    pc.coord
         .files_worker
         .inject_event_for_test(WorkFilesWorkerEvent::ClipboardFilesPicked {
             identity: stale,
             operation_id: 699,
             paths: vec![PathBuf::from("/tmp/stale-clipboard-upload.bin")],
         });
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-    assert!(coord.pending_file_queue.is_empty());
+    let _ = pc.drain();
+    assert!(pc.coord.pending_file_queue.is_empty());
 
     // An explicit selection queues while the upload route is still negotiating; the file is
     // never hashed or exported before `clipboard_file_upload_ready()`.
-    let op_id = coord.alloc_file_op_id();
-    coord.pending_file_ops.insert(
+    let op_id = pc.coord.alloc_file_op_id();
+    pc.coord.pending_file_ops.insert(
         op_id,
         ExpectedFileOp::ClipboardFilePicker {
             identity: active.clone(),
         },
     );
-    coord.sync_clipboard_access(id, &hosts);
-    coord
+    pc.coord.sync_clipboard_access(pc.id, &pc.hosts);
+    pc.coord
         .files_worker
         .inject_event_for_test(WorkFilesWorkerEvent::ClipboardFilesPicked {
             identity: active.clone(),
             operation_id: op_id,
             paths: vec![PathBuf::from("/definitely/not/a/real/clipboard-upload.bin")],
         });
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
+    let _ = pc.drain();
     assert!(
-        coord
+        pc.coord
             .runtime
             .as_ref()
             .unwrap()
             .clipboard_file_upload_negotiating()
     );
     assert!(
-        !coord
+        !pc.coord
             .runtime
             .as_ref()
             .unwrap()
             .clipboard_file_upload_ready()
     );
-    assert_eq!(coord.pending_file_queue.len(), 1);
+    assert_eq!(pc.coord.pending_file_queue.len(), 1);
     assert!(matches!(
-        coord.pending_file_queue.front(),
+        pc.coord.pending_file_queue.front(),
         Some(QueuedFileTransferOp::ClipboardUpload { identity, .. }) if identity == &active
     ));
-    assert!(!coord.pending_file_ops.values().any(|op| matches!(
+    assert!(!pc.coord.pending_file_ops.values().any(|op| matches!(
         op,
         ExpectedFileOp::ClipboardFilePicker { .. } | ExpectedFileOp::PrepareClipboardUpload { .. }
     )));
-    assert!(coord.in_flight_file_prep_op.is_none());
+    assert!(pc.coord.in_flight_file_prep_op.is_none());
 
     // Revoking either live grant cancels the queued selection loudly without reading it.
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status(4, false, true))),
-        &mut launcher,
-        &mut hosts,
-    );
-    let _ = coord.pump_file_transfer_queue(&mut launcher, &mut hosts);
-    assert!(coord.pending_file_queue.is_empty());
-    assert!(!coord.pending_file_ops.values().any(|op| matches!(
+    pc.event(WorkstationEvent::Status(Ok(status(4, false, true))));
+    let _ = pc
+        .coord
+        .pump_file_transfer_queue(&mut pc.launcher, &mut pc.hosts);
+    assert!(pc.coord.pending_file_queue.is_empty());
+    assert!(!pc.coord.pending_file_ops.values().any(|op| matches!(
         op,
         ExpectedFileOp::ClipboardFilePicker { .. } | ExpectedFileOp::PrepareClipboardUpload { .. }
     )));
-    assert!(coord.in_flight_file_prep_op.is_none());
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    assert!(pc.coord.in_flight_file_prep_op.is_none());
+    let work = pc.hosts.work(pc.id).unwrap();
     assert!(
         work.status_notice
             .as_deref()
@@ -5739,56 +5570,51 @@ fn clipboard_files_picked_queue_until_route_ready_and_honor_revocation_and_refus
 
     // Restore grants, queue again, then emulate a host clipboard-route refusal clearing
     // `desired.clipboard`: the queued selection is dropped loudly, never silently exported.
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status(5, true, true))),
-        &mut launcher,
-        &mut hosts,
-    );
-    let op_id = coord.alloc_file_op_id();
-    coord.pending_file_ops.insert(
+    pc.event(WorkstationEvent::Status(Ok(status(5, true, true))));
+    let op_id = pc.coord.alloc_file_op_id();
+    pc.coord.pending_file_ops.insert(
         op_id,
         ExpectedFileOp::ClipboardFilePicker {
             identity: active.clone(),
         },
     );
-    coord.sync_clipboard_access(id, &hosts);
-    coord
+    pc.coord.sync_clipboard_access(pc.id, &pc.hosts);
+    pc.coord
         .files_worker
         .inject_event_for_test(WorkFilesWorkerEvent::ClipboardFilesPicked {
             identity: active.clone(),
             operation_id: op_id,
             paths: vec![PathBuf::from("/definitely/not/a/real/refused-upload.bin")],
         });
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-    assert_eq!(coord.pending_file_queue.len(), 1);
+    let _ = pc.drain();
+    assert_eq!(pc.coord.pending_file_queue.len(), 1);
     assert!(
-        coord
+        pc.coord
             .runtime
             .as_ref()
             .unwrap()
             .clipboard_file_upload_negotiating()
     );
-    coord
+    pc.coord
         .runtime
         .as_mut()
         .unwrap()
         .sync_clipboard_grant(ClipboardAccess::default());
     assert!(
-        !coord
+        !pc.coord
             .runtime
             .as_ref()
             .unwrap()
             .clipboard_file_upload_negotiating()
     );
-    let _ = coord.drain_intents(&mut launcher, &mut hosts, client_display);
-    assert!(coord.pending_file_queue.is_empty());
-    assert!(!coord.pending_file_ops.values().any(|op| matches!(
+    let _ = pc.drain();
+    assert!(pc.coord.pending_file_queue.is_empty());
+    assert!(!pc.coord.pending_file_ops.values().any(|op| matches!(
         op,
         ExpectedFileOp::ClipboardFilePicker { .. } | ExpectedFileOp::PrepareClipboardUpload { .. }
     )));
-    assert!(coord.in_flight_file_prep_op.is_none());
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    assert!(pc.coord.in_flight_file_prep_op.is_none());
+    let work = pc.hosts.work(pc.id).unwrap();
     assert!(
         work.status_notice
             .as_deref()
@@ -5796,7 +5622,7 @@ fn clipboard_files_picked_queue_until_route_ready_and_honor_revocation_and_refus
     );
 
     let _ = done_tx.send(());
-    coord.shutdown();
+    pc.coord.shutdown();
     server_thread.join().unwrap();
 }
 
@@ -5804,59 +5630,47 @@ fn clipboard_files_picked_queue_until_route_ready_and_honor_revocation_and_refus
 fn viewer_list_updates_use_local_ticket_role_not_device_labels() {
     use nightjar_core::http::native_api::workstation::{ViewerEntry, Viewers};
 
-    let (mut hosts, id, _) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
+    let mut pc = Pc::new();
     let mut status = work_status(WorkPhase::Active, true);
     status.generation = 7;
     status.revision = 3;
-    coord.handle_event(
-        id,
-        WorkstationEvent::Status(Ok(status)),
-        &mut launcher,
-        &mut hosts,
-    );
-    if let Some(entry) = coord.hosts.get_mut(&id) {
+    pc.event(WorkstationEvent::Status(Ok(status)));
+    if let Some(entry) = pc.coord.hosts.get_mut(&pc.id) {
         entry.extras.local_role = Some(WorkRole::Viewer);
     }
-    if let Some(work) = hosts.get_mut(id).and_then(|h| h.native.work.as_mut()) {
+    if let Some(work) = pc.hosts.work_mut(pc.id) {
         work.local_role = WorkRole::Viewer;
     }
-    coord.handle_event(
-        id,
-        WorkstationEvent::Viewers(Ok(Viewers {
-            revision: 3,
-            generation: 7,
-            request_id: 1,
-            invitees: None,
-            viewers: vec![
-                ViewerEntry {
-                    visit: 41,
-                    role: WireRole::Viewer,
-                    device: "Shared label".into(),
-                    since_unix_ms: 1_700_000_000_000,
-                },
-                ViewerEntry {
-                    visit: 42,
-                    role: WireRole::Viewer,
-                    device: "Shared label".into(),
-                    since_unix_ms: 1_700_000_005_000,
-                },
-            ],
-        })),
-        &mut launcher,
-        &mut hosts,
-    );
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    pc.event(WorkstationEvent::Viewers(Ok(Viewers {
+        revision: 3,
+        generation: 7,
+        request_id: 1,
+        invitees: None,
+        viewers: vec![
+            ViewerEntry {
+                visit: 41,
+                role: WireRole::Viewer,
+                device: "Shared label".into(),
+                since_unix_ms: 1_700_000_000_000,
+            },
+            ViewerEntry {
+                visit: 42,
+                role: WireRole::Viewer,
+                device: "Shared label".into(),
+                since_unix_ms: 1_700_000_005_000,
+            },
+        ],
+    })));
+    let work = pc.hosts.work(pc.id).unwrap();
     assert_eq!(work.local_role, WorkRole::Viewer);
     assert!(work.self_is_viewer());
     assert_eq!(work.viewers.len(), 2);
     assert!(work.viewers.iter().all(|viewer| !viewer.is_self));
 
     // Clearing the ticket role removes viewer identity even before the next status reply.
-    coord.hosts.get_mut(&id).unwrap().extras.local_role = None;
-    coord.reproject_from_extras(id, &mut hosts);
-    let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+    pc.coord.hosts.get_mut(&pc.id).unwrap().extras.local_role = None;
+    pc.coord.reproject_from_extras(pc.id, &mut pc.hosts);
+    let work = pc.hosts.work(pc.id).unwrap();
     assert!(!work.self_is_viewer());
     assert!(work.viewers.iter().all(|viewer| !viewer.is_self));
 }
@@ -5994,19 +5808,10 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    let (mut hosts, id, identity) = setup_host(true);
-    let mut coord = WorkCoordinator::new();
-    let mut launcher = test_launcher();
-    push_status(
-        &mut coord,
-        &mut launcher,
-        &mut hosts,
-        id,
-        WorkPhase::Active,
-        true,
-    );
+    let mut pc = Pc::new();
+    pc.status(WorkPhase::Active, true);
 
-    let srv = bind_loopback(&identity);
+    let srv = bind_loopback(&pc.identity);
     let port = srv.port();
     let remote_input_packets = Arc::new(AtomicUsize::new(0));
     let remote_input_srv = Arc::clone(&remote_input_packets);
@@ -6073,25 +5878,17 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
         tr.close();
     });
 
-    coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-    coord.handle_event(
-        id,
-        WorkstationEvent::Session {
-            request_id: 1,
-            action: SessionAction::Start {},
-            result: Ok(SessionReply::Ticket {
-                request_id: 1,
-                ticket: control_ticket("work_panic_tok", 9, "desktop", port),
-            }),
-        },
-        &mut launcher,
-        &mut hosts,
+    pc.ticket(
+        1,
+        SessionAction::Start {},
+        control_ticket("work_panic_tok", 9, "desktop", port),
     );
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        if coord
+        let _ = pc.coord.poll_runtime();
+        if pc
+            .coord
             .runtime
             .as_ref()
             .is_some_and(|rt| rt.has_host_video_tracks() && !rt.pending_video_negotiation())
@@ -6116,7 +5913,7 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
     };
     let sdl_window_id = 42u32;
     {
-        let rt = coord.runtime.as_mut().unwrap();
+        let rt = pc.coord.runtime.as_mut().unwrap();
         let mut noop_sink = nightjar_desktop_media::workstation::video::NoopVideoSink::default();
         let _ = rt.reconcile_snapshot(
             SurfaceSnapshot {
@@ -6145,8 +5942,9 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = coord.poll_runtime();
-        if coord
+        let _ = pc.coord.poll_runtime();
+        if pc
+            .coord
             .runtime
             .as_ref()
             .is_some_and(|rt| rt.has_input_route())
@@ -6155,7 +5953,7 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(coord.runtime.as_ref().unwrap().has_input_route());
+    assert!(pc.coord.runtime.as_ref().unwrap().has_input_route());
 
     // Activate local MCP bridge agent session and sync its HUD into WorkCoordinator.
     let wake: crate::hosts::Waker = Arc::new(|| {});
@@ -6180,7 +5978,7 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
     });
     assert!(req.ok);
     assert_eq!(bridge.approve_session().unwrap(), AgentState::Active);
-    coord.sync_local_agent_hud(Some(bridge.hud_snapshot()));
+    pc.coord.sync_local_agent_hud(Some(bridge.hud_snapshot()));
 
     let make_key = |scancode: SDL_Scancode, mods: SDL_Keymod, down: bool| -> SDL_Event {
         // SAFETY: `SDL_Event` is a plain C union; zero-initializing and filling `key` is sound.
@@ -6201,8 +5999,8 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
     // Baseline 1: a normal keystroke (`A` down+up) reaches the remote workstation over TLS.
     let a_down = make_key(SDL_SCANCODE_A, SDL_KMOD_NONE, true);
     let a_up = make_key(SDL_SCANCODE_A, SDL_KMOD_NONE, false);
-    assert!(coord.handle_sdl_event(&a_down));
-    assert!(coord.handle_sdl_event(&a_up));
+    assert!(pc.coord.handle_sdl_event(&a_down));
+    assert!(pc.coord.handle_sdl_event(&a_up));
     let wait_a = Instant::now() + Duration::from_secs(3);
     while Instant::now() < wait_a && remote_input_packets.load(Ordering::SeqCst) < 2 {
         std::thread::sleep(Duration::from_millis(5));
@@ -6219,10 +6017,10 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
     let c_down = make_key(SDL_SCANCODE_C, SDL_KMOD_LCTRL, true);
     let c_up = make_key(SDL_SCANCODE_C, SDL_KMOD_LCTRL, false);
     let ctrl_up = make_key(SDL_SCANCODE_LCTRL, SDL_KMOD_NONE, false);
-    assert!(coord.handle_sdl_event(&ctrl_down));
-    assert!(coord.handle_sdl_event(&c_down));
-    assert!(coord.handle_sdl_event(&c_up));
-    assert!(coord.handle_sdl_event(&ctrl_up));
+    assert!(pc.coord.handle_sdl_event(&ctrl_down));
+    assert!(pc.coord.handle_sdl_event(&c_down));
+    assert!(pc.coord.handle_sdl_event(&c_up));
+    assert!(pc.coord.handle_sdl_event(&ctrl_up));
     let wait_c = Instant::now() + Duration::from_secs(3);
     while Instant::now() < wait_c && remote_input_packets.load(Ordering::SeqCst) < 6 {
         std::thread::sleep(Duration::from_millis(5));
@@ -6244,14 +6042,14 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
     let panic_up = make_key(SDL_SCANCODE_ESCAPE, ctrl_alt, false);
     let panic_alt_up = make_key(SDL_SCANCODE_LALT, SDL_KMOD_LCTRL, false);
     let panic_ctrl_up = make_key(SDL_SCANCODE_LCTRL, SDL_KMOD_NONE, false);
-    assert!(coord.handle_sdl_event(&panic_ctrl_down));
-    assert!(coord.handle_sdl_event(&panic_alt_down));
+    assert!(pc.coord.handle_sdl_event(&panic_ctrl_down));
+    assert!(pc.coord.handle_sdl_event(&panic_alt_down));
     assert!(
-        coord.handle_sdl_event(&panic_down),
+        pc.coord.handle_sdl_event(&panic_down),
         "Ctrl+Alt+Esc must be consumed locally in Work"
     );
     assert_eq!(
-        coord.take_agent_action(),
+        pc.coord.take_agent_action(),
         Some(WorkAgentAction {
             action: AgentBannerAction::TakeOver,
             target: WorkAgentActionTarget::All,
@@ -6259,10 +6057,10 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
         "Ctrl+Alt+Esc must emit global AgentBannerAction::TakeOver for local + remote kill switches"
     );
     let _ = bridge.trigger_panic_kill_switch();
-    coord.sync_local_agent_hud(Some(bridge.hud_snapshot()));
+    pc.coord.sync_local_agent_hud(Some(bridge.hud_snapshot()));
     assert_eq!(bridge.hud_snapshot().state, AgentState::Killed);
     assert!(
-        coord
+        pc.coord
             .runtime
             .as_ref()
             .unwrap()
@@ -6271,9 +6069,9 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
         "Ctrl+Alt+Esc must immediately release local Work input"
     );
     // Trailing Escape/Alt/Ctrl key-ups must also be suppressed locally without forwarding!
-    let _ = coord.handle_sdl_event(&panic_up);
-    let _ = coord.handle_sdl_event(&panic_alt_up);
-    let _ = coord.handle_sdl_event(&panic_ctrl_up);
+    let _ = pc.coord.handle_sdl_event(&panic_up);
+    let _ = pc.coord.handle_sdl_event(&panic_alt_up);
+    let _ = pc.coord.handle_sdl_event(&panic_ctrl_up);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
         remote_input_packets.load(Ordering::SeqCst),
@@ -6308,7 +6106,7 @@ fn work_panic_chord_ctrl_alt_esc_triggers_local_kill_switch_and_is_not_forwarded
         Some(&custom_hud)
     ));
 
-    coord.shutdown();
+    pc.coord.shutdown();
     th.join().unwrap();
 }
 
@@ -7199,77 +6997,40 @@ fn agent_approve_deny_reset_route_exclusively_to_displayed_origin_while_takeover
 fn zero_generation_idle_status_tears_down_live_runtime_and_clears_cached_displays() {
     use nightjar_core::http::native_api::workstation::WorkDisplay;
     for ready in [true, false] {
-        let (mut hosts, id, identity) = setup_host(true);
-        let mut coord = WorkCoordinator::new();
-        let mut launcher = test_launcher();
+        let mut pc = Pc::new();
 
-        coord.handle_event(
-            id,
-            WorkstationEvent::Status(Ok(work_status(WorkPhase::Active, true))),
-            &mut launcher,
-            &mut hosts,
-        );
+        pc.status(WorkPhase::Active, true);
 
-        let mut srv = PassiveLoopbackServer::spawn(&identity, "idle_teardown_tok", 7);
+        let mut srv = PassiveLoopbackServer::spawn(&pc.identity, "idle_teardown_tok", 7);
         let port = srv.port();
-        coord.register_pending_session_request_for_test(id, 1, SessionAction::Start {});
-        coord.handle_event(
-            id,
-            WorkstationEvent::Session {
-                request_id: 1,
-                action: SessionAction::Start {},
-                result: Ok(SessionReply::Ticket {
-                    request_id: 1,
-                    ticket: AttachmentTicket {
-                        resume_binding: None,
-                        attachment_token: "idle_teardown_tok".into(),
-                        generation: 7,
-                        role: WireRole::Control,
-                        scope: "desktop".into(),
-                        work_alpn: WORK_ALPN.into(),
-                        work_port: port,
-                    },
-                }),
-            },
-            &mut launcher,
-            &mut hosts,
+        pc.ticket(
+            1,
+            SessionAction::Start {},
+            control_ticket("idle_teardown_tok", 7, "desktop", port),
         );
-        assert!(coord.runtime.is_some(), "runtime must start before reset");
+        assert!(
+            pc.coord.runtime.is_some(),
+            "runtime must start before reset"
+        );
         srv.wait_accepted();
 
         // Cache a live Displays snapshot for generation 7.
-        coord.handle_event(
-            id,
-            WorkstationEvent::Displays(Ok(Displays {
-                revision: 3,
-                generation: 7,
-                request_id: 2,
-                displays: vec![WorkDisplay {
-                    id: 1,
-                    x: 0,
-                    y: 0,
-                    width: 2560,
-                    height: 1440,
-                    scale_pct: 100,
-                    orientation: WorkOrientation::Landscape,
-                    primary: true,
-                }],
-            })),
-            &mut launcher,
-            &mut hosts,
-        );
-        assert_eq!(
-            hosts
-                .get(id)
-                .unwrap()
-                .native
-                .work
-                .as_ref()
-                .unwrap()
-                .displays
-                .len(),
-            1
-        );
+        pc.event(WorkstationEvent::Displays(Ok(Displays {
+            revision: 3,
+            generation: 7,
+            request_id: 2,
+            displays: vec![WorkDisplay {
+                id: 1,
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_pct: 100,
+                orientation: WorkOrientation::Landscape,
+                primary: true,
+            }],
+        })));
+        assert_eq!(pc.work().unwrap().displays.len(), 1);
 
         // Host restarts/resets its provider and reports zero-generation Ended (-> Idle).
         let mut reset_status = work_status(WorkPhase::Ended, ready);
@@ -7279,26 +7040,564 @@ fn zero_generation_idle_status_tears_down_live_runtime_and_clears_cached_display
         reset_status.viewers.clear();
         reset_status.displays = 0;
         reset_status.telemetry = None;
-        coord.handle_event(
-            id,
-            WorkstationEvent::Status(Ok(reset_status)),
-            &mut launcher,
-            &mut hosts,
-        );
+        pc.event(WorkstationEvent::Status(Ok(reset_status)));
 
         assert!(
-            coord.runtime.is_none(),
+            pc.coord.runtime.is_none(),
             "zero-generation Idle status (ready={ready}) must tear down live runtime"
         );
-        let entry = &coord.hosts[&id];
+        let entry = &pc.coord.hosts[&pc.id];
         assert!(entry.ticket.is_none());
         assert!(entry.extras.local_role.is_none());
         assert!(entry.extras.ticket_scope.is_none());
         assert!(entry.extras.displays.is_none());
-        let work = hosts.get(id).unwrap().native.work.as_ref().unwrap();
+        let work = pc.hosts.work(pc.id).unwrap();
         assert_eq!(work.phase, WorkSessionPhase::Idle);
         assert!(work.displays.is_empty());
         assert_eq!(work.readiness.ready, ready);
-        coord.shutdown();
+        pc.coord.shutdown();
     }
+}
+
+/// The clipboard calls that a coordinator without a session still makes.
+#[test]
+fn clearing_the_clipboard_goes_on_after_work_was_left() {
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Calls {
+        retries: u32,
+        updates: u32,
+    }
+    struct Left(Arc<Mutex<Calls>>);
+    impl WorkClipboardBackend for Left {
+        fn get_text(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn set_text(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn retry_clear(&mut self, _: Instant) {
+            self.0.lock().unwrap().retries += 1;
+        }
+        fn note_external_clipboard_update(&mut self) {
+            self.0.lock().unwrap().updates += 1;
+        }
+    }
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let mut coord = WorkCoordinator::new();
+    coord.clipboard_backend = Box::new(Left(Arc::clone(&calls)));
+    let _ = coord.poll_runtime_media_step();
+    assert_eq!(
+        calls.lock().unwrap().retries,
+        0,
+        "sound and picture don't wait"
+    );
+    let _ = coord.poll_runtime();
+    assert_eq!(calls.lock().unwrap().retries, 1);
+
+    // SAFETY: `SDL_Event` is a plain C union; zero-initializing and setting `r#type` is sound.
+    let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+    event.r#type = SDL_EVENT_CLIPBOARD_UPDATE.0;
+    assert!(!coord.handle_sdl_event(&event));
+    assert_eq!(calls.lock().unwrap().updates, 1);
+}
+
+/// A form of 624x441 points in a window of its own, on a screen that needs no display.
+#[cfg(not(target_vendor = "apple"))] // There SDL starts its video on the process's main thread only.
+struct Form {
+    coord: WorkCoordinator,
+    window: SDL_WindowID,
+}
+
+#[cfg(not(target_vendor = "apple"))]
+impl Form {
+    const FIRST_FIELD: egui::Pos2 = egui::pos2(300.0, 46.0);
+
+    fn new(presentation: PresentationMode) -> Self {
+        use nightjar_policy::workstation::windows::{
+            Incarnation, Rect, Surface, SurfaceFrame, SurfaceKind, SurfaceSnapshot, WindowId,
+        };
+        let pc = HostRecord {
+            unique_id: "pc-form".into(),
+            address: "127.0.0.1".into(),
+            http_port: 47989,
+            https_port: 47984,
+            server_certificate: Some(test_host_identity().certificate_pem().to_owned()),
+            ..Default::default()
+        };
+        let mut rt = WorkSessionRuntime::open_from_ticket(
+            1,
+            control_ticket("form", 7, "desktop", 47991),
+            &pc,
+            &test_host_identity(),
+            SdlWindowBackend::new(),
+        )
+        .unwrap();
+        let form = Surface {
+            key: SurfaceKey::new(WindowId::new(10), Incarnation::new(1)),
+            kind: SurfaceKind::Application,
+            parent: None,
+            modal: false,
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                width: 624,
+                height: 441,
+            },
+            scale_pct: 100,
+        };
+        let mut coord = WorkCoordinator::new();
+        rt.reconcile_snapshot(
+            SurfaceSnapshot {
+                stamp: rt.stamp(),
+                revision: 1,
+                surfaces: vec![form],
+                focused: Some(form.key),
+            },
+            &mut coord.video_sink,
+        )
+        .unwrap();
+        rt.accept_surface_frame(SurfaceFrame {
+            stamp: rt.stamp(),
+            surface: form.key,
+            revision: 1,
+            snapshot_revision: 1,
+        })
+        .unwrap();
+        rt.handle_window_focus(form.key);
+        let handle = rt.windows().handle_for(form.key).unwrap();
+        let window = rt.windows().backend().raw_window(handle).unwrap();
+        // SAFETY: a live window of this test, on its thread.
+        let window = unsafe { SDL_GetWindowID(window) };
+        coord.active_identity = Some(AttachmentIdentity {
+            host_id: 1,
+            attachment_epoch: 1,
+            generation: 7,
+            role: WorkRole::Control,
+            token_digest: [0x11; 32],
+        });
+        coord.runtime = Some(rt);
+        coord.toolbar_state.presentation = presentation;
+        let mut form = Self { coord, window };
+        form.draw();
+        form
+    }
+
+    fn draw(&mut self) {
+        for _ in 0..3 {
+            assert_eq!(self.coord.render_surfaces(), 1);
+        }
+    }
+
+    fn mouse(&mut self, kind: SDL_EventType, at: egui::Pos2) {
+        self.mouse_again(kind, at, 1);
+    }
+
+    /// `clicks`: how many presses came at this place in quick succession, as SDL counts them.
+    fn mouse_again(&mut self, kind: SDL_EventType, at: egui::Pos2, clicks: u8) {
+        // SAFETY: `SDL_Event` is a plain C union; zeroed, with the member of `kind` filled in.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        if kind == SDL_EVENT_MOUSE_MOTION {
+            event.motion.r#type = kind;
+            event.motion.windowID = self.window;
+            (event.motion.x, event.motion.y) = (at.x, at.y);
+        } else {
+            event.button.r#type = kind;
+            event.button.windowID = self.window;
+            event.button.button = SDL_BUTTON_LEFT as u8;
+            event.button.down = kind == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            event.button.clicks = clicks;
+            (event.button.x, event.button.y) = (at.x, at.y);
+        }
+        assert!(self.coord.handle_sdl_event(&event));
+    }
+
+    /// Releases the input when the toolbar was asked to, as the next round of the app does.
+    fn released(&mut self) -> bool {
+        let asked = std::mem::take(&mut self.coord.pending_toolbar_intents);
+        let rt = self.coord.runtime.as_mut().unwrap();
+        for (_, intent) in asked {
+            assert_eq!(intent, WorkIntent::ReleaseInput);
+            let _ = rt.handle_release_input(&mut self.coord.video_sink);
+        }
+        rt.media_input().is_released_locally()
+    }
+
+    fn key(&mut self, scancode: SDL_Scancode, mods: SDL_Keymod, down: bool) {
+        // SAFETY: as in `mouse`.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        event.key.r#type = if down {
+            SDL_EVENT_KEY_DOWN
+        } else {
+            SDL_EVENT_KEY_UP
+        };
+        event.key.windowID = self.window;
+        event.key.scancode = scancode;
+        // SAFETY: only names the key in the layout of this device.
+        event.key.key = unsafe { SDL_GetKeyFromScancode(scancode, mods, false) };
+        event.key.r#mod = mods;
+        event.key.down = down;
+        assert!(self.coord.handle_sdl_event(&event));
+    }
+
+    fn focus_gained(&mut self) {
+        // SAFETY: as in `mouse`.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        event.window.r#type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        event.window.windowID = self.window;
+        assert!(self.coord.handle_sdl_event(&event));
+    }
+
+    fn pen_down(&mut self, at: egui::Pos2) {
+        // SAFETY: as in `mouse`.
+        let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+        event.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        event.ptouch.windowID = self.window;
+        event.ptouch.which = SDL_PenID(7);
+        event.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        (event.ptouch.x, event.ptouch.y) = (at.x, at.y);
+        event.ptouch.down = true;
+        assert!(self.coord.handle_sdl_event(&event));
+        event.ptouch.r#type = SDL_EVENT_PEN_UP;
+        event.ptouch.down = false;
+        assert!(self.coord.handle_sdl_event(&event));
+        self.draw();
+    }
+
+    /// Whether the program has a key or button down.
+    fn program_holds(&self) -> bool {
+        let rt = self.coord.runtime.as_ref().unwrap();
+        !rt.controller().held_inputs().is_empty()
+    }
+
+    /// Presses and lifts at `at`. Answers whether the program got both.
+    fn click(&mut self, at: egui::Pos2) -> bool {
+        self.mouse(SDL_EVENT_MOUSE_MOTION, at);
+        self.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, at);
+        let pressed = self.program_holds();
+        self.mouse(SDL_EVENT_MOUSE_BUTTON_UP, at);
+        assert!(!self.program_holds(), "the button comes up again");
+        self.draw();
+        pressed
+    }
+
+    fn type_a(&mut self) -> bool {
+        self.key(SDL_SCANCODE_A, SDL_KMOD_NONE, true);
+        let pressed = self.program_holds();
+        self.key(SDL_SCANCODE_A, SDL_KMOD_NONE, false);
+        self.draw();
+        pressed
+    }
+
+    fn place(&self, id: &str) -> egui::Pos2 {
+        let gui = self.coord.toolbar_gui.as_ref().unwrap();
+        let drawn = gui.ctx.read_response(egui::Id::unique(id));
+        drawn.unwrap_or_else(|| panic!("no {id}")).rect.center()
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn on_a_dummy_screen(test: impl FnOnce()) {
+    use nightjar_desktop_media::sdl;
+    let _guard = sdl::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: SDL's video starts and ends here, on one thread.
+    unsafe {
+        assert!(SDL_SetHintWithPriority(
+            SDL_HINT_VIDEO_DRIVER,
+            c"dummy".as_ptr(),
+            SDL_HINT_OVERRIDE
+        ));
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", sdl::error());
+        test();
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    }
+}
+
+/// The toolbar lay over the first field of a small window and its title bar, and took their clicks.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_click_at_the_first_field_of_a_small_window_goes_to_the_program() {
+    use nightjar_desktop_ui::ui::work::toolbar::{TOOLBAR_RELEASE_INPUT_ID, TOOLBAR_REVEAL_ID};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+        assert!(form.click(Form::FIRST_FIELD));
+        assert!(form.click(egui::pos2(60.0, 6.0)), "the title bar");
+        assert!(form.click(egui::pos2(612.0, 6.0)), "its close button");
+        assert!(form.coord.pending_toolbar_intents.is_empty());
+
+        // The arrow opens the toolbar. The keys stay with the program.
+        let arrow = form.place(TOOLBAR_REVEAL_ID);
+        assert!(!form.click(arrow));
+        let release = form.place(TOOLBAR_RELEASE_INPUT_ID);
+        assert!(form.type_a());
+        assert!(!form.click(release));
+        assert!(matches!(
+            form.coord.pending_toolbar_intents.as_slice(),
+            [(_, WorkIntent::ReleaseInput)]
+        ));
+
+        // A press in the program puts it away at once, also where it lay.
+        assert!(!form.click(arrow));
+        assert!(form.click(egui::pos2(300.0, 300.0)));
+        assert!(form.click(Form::FIRST_FIELD));
+        assert!(form.click(release));
+
+        // What went down in the program comes up there, also on the arrow.
+        form.mouse(SDL_EVENT_MOUSE_MOTION, Form::FIRST_FIELD);
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, Form::FIRST_FIELD);
+        form.mouse(SDL_EVENT_MOUSE_MOTION, arrow);
+        form.draw();
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, arrow);
+        assert!(!form.program_holds());
+        form.draw();
+        assert!(form.click(Form::FIRST_FIELD));
+
+        // A finger is on the arrow and then at once on the field, with no picture in between.
+        form.mouse(SDL_EVENT_MOUSE_MOTION, arrow);
+        form.draw();
+        assert!(form.click(Form::FIRST_FIELD));
+
+        // So does a pen in the program.
+        assert!(!form.click(arrow));
+        assert!(form.coord.toolbar.hit_test_point(release));
+        form.pen_down(egui::pos2(300.0, 300.0));
+        assert!(!form.coord.toolbar.hit_test_point(release));
+        form.coord.shutdown();
+    });
+}
+
+/// The arrow reaches higher than the toolbar it opens. The second press there closed it again.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_double_click_on_the_arrow_of_a_single_window_leaves_the_toolbar_open() {
+    use nightjar_desktop_ui::ui::work::toolbar::{TOOLBAR_RELEASE_INPUT_ID, TOOLBAR_REVEAL_ID};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+
+        // At the very top of the arrow, above the open toolbar.
+        let arrow = egui::pos2(form.place(TOOLBAR_REVEAL_ID).x, 2.0);
+        assert!(!form.click(arrow));
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_DOWN, arrow, 2);
+        assert!(!form.program_holds());
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_UP, arrow, 2);
+        form.draw();
+        let release = form.place(TOOLBAR_RELEASE_INPUT_ID);
+        assert!(form.coord.toolbar.hit_test_point(release), "it stays open");
+        form.coord.shutdown();
+    });
+}
+
+/// The first click closes the toolbar. The second went to the program and took the input up again.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_double_click_on_release_input_over_a_single_window_leaves_it_released() {
+    use nightjar_desktop_ui::ui::work::toolbar::{TOOLBAR_RELEASE_INPUT_ID, TOOLBAR_REVEAL_ID};
+    on_a_dummy_screen(|| {
+        let mut form = Form::new(PresentationMode::AppWindows);
+        let arrow = form.place(TOOLBAR_REVEAL_ID);
+        assert!(!form.click(arrow));
+        let release = form.place(TOOLBAR_RELEASE_INPUT_ID);
+        assert!(!form.click(release));
+        assert!(form.released());
+        form.draw();
+        assert!(!form.coord.toolbar.hit_test_point(release), "it was used");
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_DOWN, release, 2);
+        assert!(!form.program_holds());
+        // Off the toolbar's place, with no picture in between.
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_UP, Form::FIRST_FIELD, 2);
+        assert!(form.released(), "the second press doesn't take it up again");
+        form.draw();
+
+        // A click of its own does, also at the same place, and so does a double-click there.
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, release);
+        assert!(!form.released());
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, release);
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_DOWN, release, 2);
+        assert!(form.program_holds(), "the program gets its double-clicks");
+        form.mouse_again(SDL_EVENT_MOUSE_BUTTON_UP, release, 2);
+        assert!(!form.program_holds());
+
+        // What went down on the toolbar comes up there, also beside it with no picture in between.
+        assert!(!form.click(arrow));
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, release);
+        form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, egui::pos2(300.0, 300.0));
+        form.draw();
+        let gui = form.coord.toolbar_gui.as_ref().unwrap();
+        assert!(!gui.ctx.input(|i| i.pointer.any_down()));
+        form.coord.shutdown();
+    });
+}
+
+/// After the shortcut the keys are the toolbar's until the person goes on in the program.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn the_release_shortcut_gives_the_keys_to_the_toolbar_of_a_single_window() {
+    use nightjar_desktop_ui::ui::work::toolbar::TOOLBAR_RELEASE_INPUT_ID;
+    on_a_dummy_screen(|| {
+        for (presentation, opens) in [
+            (PresentationMode::AppWindows, true),
+            (PresentationMode::Desktop, false),
+        ] {
+            let mut form = Form::new(presentation);
+            assert!(form.type_a());
+            let all = SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT;
+            form.key(SDL_SCANCODE_R, all, true);
+            form.key(SDL_SCANCODE_R, all, false);
+            form.draw();
+            let focused = |form: &Form| {
+                let gui = form.coord.toolbar_gui.as_ref().unwrap();
+                gui.ctx.memory(|m| m.focused())
+            };
+            let release = egui::Id::unique(TOOLBAR_RELEASE_INPUT_ID);
+            assert_eq!(focused(&form), opens.then_some(release));
+            assert!(!form.type_a(), "the PC gets nothing");
+            form.key(SDL_SCANCODE_TAB, SDL_KMOD_NONE, true);
+            form.key(SDL_SCANCODE_TAB, SDL_KMOD_NONE, false);
+            form.draw();
+            assert_eq!(focused(&form).is_some_and(|at| at != release), opens);
+            // Another program was in front for a while, and the PC has the keys again.
+            form.focus_gained();
+            form.draw();
+            assert_eq!(focused(&form), None);
+            assert!(form.type_a());
+            form.key(SDL_SCANCODE_R, all, true);
+            form.key(SDL_SCANCODE_R, all, false);
+            form.draw();
+            assert_eq!(focused(&form), opens.then_some(release));
+            // The click that takes the input up again.
+            form.mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, egui::pos2(300.0, 300.0));
+            form.mouse(SDL_EVENT_MOUSE_BUTTON_UP, egui::pos2(300.0, 300.0));
+            form.draw();
+            assert_eq!(focused(&form), None);
+            assert!(!form.coord.toolbar.is_expanded(f64::MAX));
+            form.coord.shutdown();
+        }
+    });
+}
+
+#[test]
+fn poll_runtime_suspends_before_opening_work_playback_sink() {
+    use std::sync::Mutex;
+
+    let trace = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    struct OrderingSink {
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        open: bool,
+    }
+    impl WorkAudioSink for OrderingSink {
+        fn set_active(&mut self, active: bool) -> Result<(), String> {
+            self.open = active;
+            if active {
+                self.trace.lock().unwrap().push("work_sink_open");
+            }
+            Ok(())
+        }
+        fn write_playback_pcm(&mut self, _samples: &[i16]) -> Result<(), String> {
+            self.trace.lock().unwrap().push("work_sink_write");
+            Ok(())
+        }
+        fn flush_and_stop(&mut self) {
+            self.open = false;
+        }
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    struct NoopClip;
+    impl WorkClipboardBackend for NoopClip {
+        fn get_text(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn set_text(&mut self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn note_external_clipboard_update(&mut self) {}
+        fn owns_current_os_clipboard(&self) -> bool {
+            false
+        }
+        fn clear_session_state(&mut self) {}
+    }
+
+    let (mut hosts, id, identity) = setup_host(true);
+    let mut coord = WorkCoordinator::with_test_io(
+        Box::new(OrderingSink {
+            trace: Arc::clone(&trace),
+            open: false,
+        }),
+        Box::new(NoopClip),
+    );
+    let mut launcher = test_launcher();
+    push_status(
+        &mut coord,
+        &mut launcher,
+        &mut hosts,
+        id,
+        WorkPhase::Active,
+        true,
+    );
+
+    let server = bind_loopback(&identity);
+    let live_port = server.port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let mut transport = server
+            .accept_transport(
+                "work_suspend_order_tok",
+                7,
+                std::time::Duration::from_secs(5),
+            )
+            .expect("loopback TLS 1.3 accept");
+        let _ = done_rx.recv();
+        transport.close();
+    });
+
+    let ticket = control_ticket("work_suspend_order_tok", 7, "1", live_port);
+    deliver_ticket(
+        &mut coord,
+        &mut launcher,
+        &mut hosts,
+        id,
+        1,
+        SessionAction::Start {},
+        ticket,
+    );
+    assert!(!coord.playback_audio_active());
+
+    {
+        let rt = coord.runtime.as_mut().unwrap();
+        let now = Instant::now();
+        rt.media_audio_mut().set_playback_enabled(true);
+        rt.media_audio_mut()
+            .push_playback_block(
+                &vec![
+                    3i16;
+                    nightjar_desktop_media::workstation::audio::WORK_PLAYBACK_BLOCK_SAMPLES
+                ],
+                now,
+                now,
+            )
+            .unwrap();
+    }
+    assert!(coord.playback_audio_active());
+
+    let trace_hook = Arc::clone(&trace);
+    let _ = coord.poll_runtime_media_step_suspending(&mut || {
+        trace_hook.lock().unwrap().push("suspend_ui_feedback");
+    });
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["suspend_ui_feedback", "work_sink_open", "work_sink_write"]
+    );
+    assert!(coord.playback_audio_active());
+
+    coord.set_stream_audio_suppressed(true);
+    assert!(!coord.playback_audio_active());
+
+    coord.shutdown();
+    let _ = done_tx.send(());
+    server_thread.join().unwrap();
 }

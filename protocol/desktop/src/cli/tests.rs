@@ -9,8 +9,10 @@ fn launch(host: &str, app: Option<&str>, quit_on_exit: bool) -> Parsed {
         host: host.into(),
         app: app.map(Into::into),
         quit_on_exit,
+        keep_open: false,
         join: None,
         options: StreamOptions::default(),
+        split: None,
     })
 }
 
@@ -312,8 +314,10 @@ fn launch_of(host: &str, app: &str) -> Launch {
         host: host.into(),
         app: Some(app.into()),
         quit_on_exit: true,
+        keep_open: false,
         join: None,
         options: StreamOptions::default(),
+        split: None,
     }
 }
 
@@ -418,6 +422,59 @@ fn moonlight_qt_options_change_one_streams_settings_as_moonlight_qt_does() {
     }
     .apply(&mut settings);
     assert_eq!(settings.frame_pacing, FramePacing::Latency);
+    // Off leaves the other choice that waits for nothing, and on replaces it.
+    for (asked, then) in [(false, FramePacing::Ultra), (true, FramePacing::Smoothness)] {
+        settings.frame_pacing = FramePacing::Ultra;
+        StreamOptions {
+            frame_pacing: Some(asked),
+            ..Default::default()
+        }
+        .apply(&mut settings);
+        assert_eq!(settings.frame_pacing, then);
+    }
+}
+
+#[test]
+fn stream_options_never_set_or_clear_client_commands() {
+    let saved = Settings {
+        client_command_start: "taskkill /im steam.exe".into(),
+        client_command_end: "\"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent".into(),
+        client_command_wait: true,
+        ..Default::default()
+    };
+    let mut settings = saved.clone();
+    options_of(&[
+        "--host",
+        "pc",
+        "--resolution",
+        "1280x720",
+        "--fps",
+        "60",
+        "--bitrate",
+        "10000",
+        "--hdr",
+        "--no-vsync",
+    ])
+    .apply(&mut settings);
+    assert_eq!(
+        (
+            settings.client_command_start.as_str(),
+            settings.client_command_end.as_str(),
+            settings.client_command_wait
+        ),
+        (
+            saved.client_command_start.as_str(),
+            saved.client_command_end.as_str(),
+            true
+        )
+    );
+    for line in [
+        &["--host", "pc", "--start-command", "calc.exe"][..],
+        &["--host", "pc", "--client_command_start=calc.exe"][..],
+        &["stream", "pc", "app", "--end-command", "calc.exe"][..],
+    ] {
+        assert!(args(line).is_err(), "{line:?}");
+    }
 }
 
 fn entry<'a>(
@@ -453,6 +510,14 @@ fn hosts_match_by_uuid_then_name_or_alias() {
     assert_eq!(find_host(hosts(), "desktop-1"), Ok(1));
     assert_eq!(find_host(hosts(), "LIVING ROOM"), Ok(1));
     assert_eq!(find_host(hosts(), "office"), Ok(3));
+    let abroad = || {
+        vec![
+            entry(4, "", "ГОСТИНАЯ", None, true),
+            entry(5, "", "PC", Some("Büro Übergang"), true),
+        ]
+    };
+    assert_eq!(find_host(abroad(), "Гостиная"), Ok(4));
+    assert_eq!(find_host(abroad(), "büro übergang"), Ok(5));
     assert!(
         find_host(hosts(), "").is_err(),
         "an empty UUID matches nothing"
@@ -515,6 +580,10 @@ fn apps_match_by_uuid_then_name() {
     ];
     assert_eq!(found(&apps, "desktop"), Ok(1));
     assert_eq!(found(&apps, "5e1f-77"), Ok(2));
+    // Every alphabet has names typed in lower case.
+    let apps_abroad = [app(4, "", "Ведьмак 3"), app(5, "", "ÖSTERREICH")];
+    assert_eq!(found(&apps_abroad, "ведьмак 3"), Ok(4));
+    assert_eq!(found(&apps_abroad, "österreich"), Ok(5));
     assert!(
         found(&apps, "steam big picture")
             .unwrap_err()
@@ -544,8 +613,10 @@ fn cli(app: Option<&str>, quit_on_exit: bool) -> CliLaunch {
             host: "pc".into(),
             app: app.map(Into::into),
             quit_on_exit,
+            keep_open: false,
             join: None,
             options: StreamOptions::default(),
+            split: None,
         },
         7,
     )
@@ -789,6 +860,50 @@ fn a_wake_that_fails_or_is_cancelled_ends_the_start() {
     assert_eq!(c.next(&asleep(false)), Step::Close);
 }
 
+/// A shortcut's start (`game_shortcut`) becomes the window's own once the PC answers: another
+/// running game is the window's question there, not an error that closes it.
+#[test]
+fn a_shortcut_hands_the_game_to_the_window_also_beside_a_running_one() {
+    let mut c = cli(Some("Steam"), false);
+    c.launch.keep_open = true;
+    assert_eq!(c.next(&asleep(false)), Step::Wake(7));
+    let apps = vec![app(1, "", "Steam"), app(5, "", "Desktop")];
+    assert_eq!(
+        c.next(&running(apps, Some((5, None)), false)),
+        Step::Play(7, 1)
+    );
+    let mut c = cli(Some("Gone"), false);
+    c.launch.keep_open = true;
+    let apps = vec![app(1, "", "Steam")];
+    assert!(matches!(c.next(&running(apps, None, false)), Step::Fail(_)));
+}
+
+#[test]
+fn keep_open_takes_a_pc_and_a_game_and_nothing_else() {
+    let Ok(Parsed::Launch(start)) = args(&["--host", "pc", "--app", "Steam", "--keep-open"]) else {
+        panic!("a shortcut's command line");
+    };
+    assert!(start.keep_open);
+    // Nobody but the shortcut's box could say why Nightjar did not open.
+    assert!(shows_error_box(Some(&start)));
+    assert!(args(&["--keep-open"]).is_err());
+    assert!(args(&["--host", "pc", "--keep-open", "--quit-on-exit"]).is_err());
+    assert!(args(&["--host", "pc", "--keep-open", "--fps", "60"]).is_err());
+    assert!(args(&["--keep-open", "stream", "pc", "app"]).is_err());
+    let split = [
+        "--host",
+        "a",
+        "--app",
+        "x",
+        "--split-host",
+        "b",
+        "--split-app",
+        "y",
+    ];
+    assert!(args(&split).is_ok());
+    assert!(args(&[&split[..], &["--keep-open"]].concat()).is_err());
+}
+
 #[test]
 fn a_start_can_be_given_up_before_anything_was_asked_for() {
     let mut c = cli(Some("Steam"), true);
@@ -825,8 +940,10 @@ fn only_a_start_without_a_frontend_shows_an_error_box() {
         host: "pc".into(),
         app: None,
         quit_on_exit: true,
+        keep_open: false,
         join: None,
         options: StreamOptions::default(),
+        split: None,
     };
     assert!(!shows_error_box(Some(&launch)));
 }
@@ -1079,8 +1196,10 @@ fn second_screen_join_launches_immediately_via_host_seen_without_waiting_for_app
                 host: "uid-1".into(),
                 app: cli_app,
                 quit_on_exit: true,
+                keep_open: false,
                 join: Some(77),
                 options: StreamOptions::default(),
+                split: None,
             },
             &hosts,
         )
@@ -1128,4 +1247,134 @@ fn split_mcp_bridge_defaults_dev_off_and_parses_opt_in_flag() {
     assert!(cfg.allow_control);
     assert!(cfg.allow_dev);
     assert_eq!(cfg.socket, Some(std::path::PathBuf::from("/tmp/nj.sock")));
+}
+
+#[test]
+fn split_screen_names_a_second_pc_and_game() {
+    use nightjar_policy::split_screen::Layout;
+    let parsed = args(&[
+        "--host",
+        "pc-a",
+        "--app",
+        "Game A",
+        "--split-host",
+        "pc-b",
+        "--split-app",
+        "Game B",
+        "--split-layout",
+        "top-bottom",
+        "--split-share=60",
+        "--split-resolution",
+        "3840x2160",
+        "--split-bitrate",
+        "1500000",
+    ]);
+    let Ok(Parsed::Launch(launch)) = parsed else {
+        panic!("not a launch: {parsed:?}");
+    };
+    assert_eq!(
+        launch.split,
+        Some(SplitTarget {
+            host: "pc-b".into(),
+            app: "Game B".into(),
+            layout: Layout::TopBottom,
+            share: 60,
+            resolution: Some((3840, 2160)),
+            bitrate_kbps: 1_500_000,
+        })
+    );
+    // Without the rest: side by side, an even share, the screen's own size, Automatic.
+    let Ok(Parsed::Launch(launch)) = args(&[
+        "--host",
+        "a",
+        "--app",
+        "x",
+        "--split-host",
+        "b",
+        "--split-app",
+        "y",
+    ]) else {
+        panic!("not a launch");
+    };
+    let split = launch.split.expect("split screen");
+    assert_eq!(
+        (
+            split.layout,
+            split.share,
+            split.resolution,
+            split.bitrate_kbps
+        ),
+        (Layout::SideBySide, 50, None, 0)
+    );
+}
+
+#[test]
+fn split_screen_refuses_what_it_cannot_start() {
+    let base = ["--host", "a", "--app", "x"];
+    let with = |more: &[&str]| args(&base.iter().chain(more).copied().collect::<Vec<_>>());
+    assert!(with(&["--split-host", "b"]).is_err(), "no second game");
+    assert!(with(&["--split-app", "y"]).is_err(), "no second PC");
+    assert!(
+        with(&[
+            "--split-layout",
+            "diagonal",
+            "--split-host",
+            "b",
+            "--split-app",
+            "y"
+        ])
+        .is_err()
+    );
+    assert!(
+        with(&[
+            "--split-share",
+            "95",
+            "--split-host",
+            "b",
+            "--split-app",
+            "y"
+        ])
+        .is_err()
+    );
+    assert!(
+        with(&[
+            "--split-share",
+            "half",
+            "--split-host",
+            "b",
+            "--split-app",
+            "y"
+        ])
+        .is_err()
+    );
+    assert!(
+        with(&[
+            "--split-resolution",
+            "big",
+            "--split-host",
+            "b",
+            "--split-app",
+            "y"
+        ])
+        .is_err()
+    );
+    assert!(
+        with(&[
+            "--split-bitrate",
+            "lots",
+            "--split-host",
+            "b",
+            "--split-app",
+            "y"
+        ])
+        .is_err()
+    );
+    assert!(
+        args(&["--host", "a", "--split-host", "b", "--split-app", "y"]).is_err(),
+        "no first game"
+    );
+    assert!(
+        args(&["--split-host", "b", "--split-app", "y"]).is_err(),
+        "no first PC"
+    );
 }

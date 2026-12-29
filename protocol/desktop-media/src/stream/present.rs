@@ -27,7 +27,13 @@ use crate::media::{self, FrameInfo};
 
 mod color;
 mod direct_draw;
+#[cfg(windows)]
+mod frame_gen;
 mod geometry;
+#[cfg(target_os = "linux")]
+pub mod moved;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+mod moved_buffer;
 mod pacer;
 mod planes;
 mod upload;
@@ -146,6 +152,9 @@ pub struct VideoTexture {
     // Linux and macOS/iOS (unix): pending SDL_GPU planar draw parameters.
     #[cfg(unix)]
     planes_pending: Option<[u32; 8]>,
+    /// `planes` draws a predicted picture (`moved.rs`).
+    #[cfg(target_os = "linux")]
+    moved: bool,
     /// A PyroWave picture's stage times wait for its deferred conversion (`passes_drawn`).
     // Linux and macOS/iOS (unix): deferred SDL_GPU PyroWave stage timing flag.
     #[cfg(unix)]
@@ -181,6 +190,14 @@ pub struct VideoTexture {
     /// Measurement: CPU time per PyroWave picture in `pyrowave_gpu`, kept across `destroy`.
     pub pyrowave_stages: super::stage_times::Stages<2>,
     packed_format: Option<[u32; 12]>,
+    /// The last packed picture's HDR10+ peak in nits (`packed444::tone`).
+    packed_peak: Option<f32>,
+    /// A packed picture of this stream has had such a peak (`packed444::tone::plan`).
+    packed_own_tone: bool,
+    /// What SDL's tone map follows (`tone_map::picture_headroom`).
+    // Linux and macOS (unix): SDL draws HDR pictures there; Windows has its own draw pass.
+    #[cfg(unix)]
+    followed: super::tone_map::Followed,
     white_level: f32,
     /// The HDR headroom the texture was made with on its own (`ensure_with`), None for SDL's.
     texture_headroom: Option<f32>,
@@ -189,6 +206,8 @@ pub struct VideoTexture {
     /// The session negotiated HDR (asked for it and got a 10-bit format), for pictures before or
     /// without the host's HDR mode; a 10-bit SDR stream is not HDR.
     hdr_stream: bool,
+    #[cfg(target_vendor = "apple")]
+    software_p010: Vec<u16>,
     /// Incremented on each `destroy()`, so callers holding a picture's epoch notice texture resets.
     destroy_epoch: u64,
     /// The texture's planes are imported DMA-BUFs (`crate::dmabuf`): its NV12 shader reads the
@@ -214,6 +233,9 @@ pub struct VideoTexture {
     /// colour defaults if `Frame::info()` reports unspecified range or matrix.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     last_setup: Option<nightjar_core::session::VideoSetup>,
+    /// A picture of frame generation's shown in place of the held one.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    moved_buffer: moved_buffer::Moved,
     /// A native V4L2 picture's lease, kept while the imported texture samples its
     /// capture buffer (dropping it would requeue the buffer for the driver to reuse).
     #[cfg(target_os = "linux")]
@@ -331,6 +353,8 @@ impl Default for VideoTexture {
             // Linux and macOS/iOS (unix): pending SDL_GPU planar draw parameters.
             #[cfg(unix)]
             planes_pending: None,
+            #[cfg(target_os = "linux")]
+            moved: false,
             // Linux and macOS/iOS (unix): deferred SDL_GPU PyroWave stage timing flag.
             #[cfg(unix)]
             pyrowave_stages_open: false,
@@ -355,11 +379,18 @@ impl Default for VideoTexture {
                 super::pyrowave_gpu::UPLOAD_AND_PASSES,
             ),
             packed_format: None,
+            packed_peak: None,
+            packed_own_tone: false,
+            // Linux and macOS (unix): SDL's tone map.
+            #[cfg(unix)]
+            followed: Default::default(),
             white_level: 1.0,
             texture_headroom: None,
             hdr_mode: None,
             hdr_metadata: None,
             hdr_stream: false,
+            #[cfg(target_vendor = "apple")]
+            software_p010: Vec::new(),
             destroy_epoch: 0,
             #[cfg(target_os = "linux")]
             imported: false,
@@ -373,6 +404,8 @@ impl Default for VideoTexture {
             held_vt: None,
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             last_setup: None,
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            moved_buffer: Default::default(),
             #[cfg(target_os = "linux")]
             held_v4l2: None,
             #[cfg(target_os = "linux")]
@@ -502,6 +535,11 @@ impl VideoTexture {
             .map(crate::vulkan_video::Planes::has_copy_planes)
     }
 
+    /// Whether the stream is HDR now, as far as the PC and the session say.
+    pub(super) fn hdr_on(&self) -> bool {
+        color::shows_hdr(self.hdr_mode, self.hdr_stream, 0)
+    }
+
     pub fn set_hdr_mode(
         &mut self,
         enabled: bool,
@@ -512,6 +550,20 @@ impl VideoTexture {
             self.hdr_mode = Some(enabled);
             self.hdr_metadata = metadata;
         }
+    }
+
+    /// The HDR10+ peak in nits the last packed 4:4:4 picture was drawn for.
+    pub fn packed_peak(&self) -> Option<f32> {
+        self.packed_peak
+    }
+
+    /// The HDR10+ peak in nits of the last picture that was not packed.
+    pub fn hdr10_plus_peak(&self) -> Option<f32> {
+        #[cfg(windows)]
+        return self.hdr10_plus.filter(|_| self.d3d11_picture);
+        // Linux and macOS (unix): SDL's tone map follows it there; Windows has its own draw pass.
+        #[cfg(unix)]
+        return self.followed.peaks.hdr10_plus;
     }
 
     /// Records why a picture cannot be shown: `short` for the caller's message, `detail` once in
@@ -584,7 +636,7 @@ impl VideoTexture {
             }
             media::Picture::GpuPlanes { .. } | media::Picture::Taken => 0,
         };
-        let is_hdr = shows_hdr(self.hdr_mode, self.hdr_stream, trc);
+        let is_hdr = picture_hdr(self.hdr_mode, self.hdr_stream, trc);
         if !is_hdr {
             return (false, StreamTransfer::Sdr);
         }
@@ -678,7 +730,7 @@ impl VideoTexture {
             .picture
             .frame()
             .map_or(0, |frame| frame.info().color_trc);
-        if !shows_hdr(self.hdr_mode, self.hdr_stream, trc) {
+        if !picture_hdr(self.hdr_mode, self.hdr_stream, trc) {
             return Ok(None);
         }
         if trc == TRC_HLG {
@@ -995,6 +1047,7 @@ impl VideoTexture {
         #[cfg(target_os = "linux")]
         {
             self.ui_pq = None;
+            self.moved = false;
         }
         self.pyrowave = None;
         self.pyrowave_format = None;
@@ -1032,6 +1085,11 @@ impl VideoTexture {
             hdr_frame: self.hdr_frame,
             hlg_frame: self.hlg_frame,
             dolby_vision_frame: self.dolby_vision_frame,
+            packed_peak: self.packed_peak,
+            packed_own_tone: self.packed_own_tone,
+            // Linux and macOS (unix): SDL's tone map; a fact of the stream too.
+            #[cfg(unix)]
+            followed: self.followed,
             #[cfg(windows)]
             pending_dovi: self.pending_dovi.take(),
             #[cfg(not(windows))]
@@ -1132,6 +1190,12 @@ impl VideoTexture {
         if self.is_hdr() {
             return None;
         }
+        let (buffer, info) = self.held_videotoolbox()?;
+        Some((self.shown_buffer(buffer), info))
+    }
+
+    /// The decoder's picture held, where it is a `CVPixelBufferRef`.
+    fn held_videotoolbox(&self) -> Option<(*mut c_void, media::FrameInfo)> {
         if let Some((buffer, meta)) = self.held_vt.as_ref() {
             let ptr = buffer.as_ptr();
             return (!ptr.is_null()).then_some((ptr, meta.to_frame_info()));

@@ -59,21 +59,31 @@ fn a_stream_menu_change_is_kept_without_the_games_own_values() {
     use crate::config::{Settings, VideoScaling};
     use nightjar_policy::touch_modes::TouchMode;
     // This game shows on-screen controls and fills the screen; the main settings do neither.
-    let main = Settings::default();
+    let main = Settings {
+        frame_pacing: config::FramePacing::Latency,
+        vsync: false,
+        ..Settings::default()
+    };
     let mut game = main.clone();
     game.show_onscreen_controls = !main.show_onscreen_controls;
     game.video_scaling = VideoScaling::Fill;
     let kept = MenuSettings::of(&game);
     game.touch_mode = main.touch_mode.next();
     game.audio_haptics = !main.audio_haptics;
+    game.external_display = !main.external_display;
+    game.frame_generation = config::FrameGeneration::Own;
+    game.pace_for_frame_generation();
     let mut stored = main.clone();
     MenuSettings::of(&game).store_changes(kept, &mut stored);
+    assert_eq!(stored.frame_generation, config::FrameGeneration::Own);
+    assert!(!stored.frame_generation_rests(false) && stored.vsync);
     assert_eq!(stored.touch_mode, game.touch_mode);
     assert_ne!(stored.touch_mode, TouchMode::default());
     assert_eq!(stored.audio_haptics, game.audio_haptics);
+    assert_eq!(stored.external_display, game.external_display);
     assert_eq!(stored.show_onscreen_controls, main.show_onscreen_controls);
     assert_eq!(stored.video_scaling, main.video_scaling);
-    // A reconnect starts from the launch's settings and takes over all four.
+    // A reconnect starts from the launch's settings and takes over all of them.
     let mut plan = main.clone();
     MenuSettings::of(&game).apply(&mut plan);
     assert_eq!(MenuSettings::of(&plan), MenuSettings::of(&game));
@@ -980,7 +990,7 @@ fn draws_overlay_meshes_covers_curtain_suspend_banner_mute_badge_and_prompt_mode
             true,
             AppRole::Stream
         ),
-        "Persistent audio mute badge must enable the overlay plane on Linux KMS"
+        "The mute or software badge must enable the overlay plane on Linux KMS"
     );
     assert!(draws_overlay_meshes(
         false,
@@ -1167,6 +1177,24 @@ fn capture_after_menu_close_stays_off_when_virtual_keyboard_is_visible() {
 }
 
 #[test]
+fn explicit_pointer_capture_waits_for_the_last_overlay_and_respects_the_curtain() {
+    for curtain in [false, true] {
+        let mut state = OverlayCaptureState::default();
+        assert_eq!(state.set_menu(true, false, curtain), Some(false));
+        state.note_explicit_capture(true);
+        assert_eq!(
+            state.set_virtual_keyboard(true, false, curtain),
+            Some(false)
+        );
+        assert_eq!(state.set_menu(false, false, curtain), Some(false));
+        assert_eq!(
+            state.set_virtual_keyboard(false, false, curtain),
+            Some(!curtain)
+        );
+    }
+}
+
+#[test]
 fn overlay_capture_state_preserves_released_input_across_nested_vk_and_menu() {
     let mut state = OverlayCaptureState::default();
 
@@ -1277,18 +1305,4 @@ fn passive_overlay_updates_ride_incoming_pictures_with_idle_fallback() {
     // Input-only / mic-only sessions have no video pictures, so updates redraw immediately.
     assert!(schedule_overlay_redraw(true, true, start, &mut pending));
     assert_eq!(pending, None);
-}
-
-/// nightjar#346: input that waited for a busy window is told by its kind and age.
-#[test]
-fn an_event_that_waited_for_the_window_is_late_input() {
-    use nightjar_core::input::queue::InputKind;
-    let ms = |ms: u64| ms * 1_000_000;
-    assert_eq!(
-        late_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, ms(100), ms(190)),
-        Some((InputKind::Controller, Duration::from_millis(90)))
-    );
-    assert_eq!(late_event(SDL_EVENT_KEY_DOWN, ms(100), ms(116)), None);
-    assert_eq!(late_event(SDL_EVENT_KEY_DOWN, 0, ms(5000)), None);
-    assert_eq!(late_event(SDL_EVENT_WINDOW_EXPOSED, ms(1), ms(900)), None);
 }

@@ -16,6 +16,82 @@ use super::{Event, LaunchSpec, host_record_from_entry};
 use crate::stream::LaunchIntent;
 
 #[test]
+fn loss_counts_all_frames_in_the_sample_even_when_the_tick_is_late() {
+    use super::events::frame_loss;
+
+    // Two seconds at 50 fps, with one frame missing each second.
+    assert_eq!(frame_loss(98, 2), Some(2.0));
+    assert_eq!(frame_loss(0, 5), Some(100.0));
+    assert_eq!(frame_loss(0, 0), None);
+}
+
+#[test]
+fn pairing_and_opening_the_library_share_the_first_read() {
+    use super::{Apps, needs_apps};
+
+    for paired_now in [true, false] {
+        assert!(!needs_apps(&Apps::Loading, paired_now));
+        assert!(needs_apps(&Apps::NotLoaded, paired_now));
+        assert!(needs_apps(&Apps::Failed("offline".into()), paired_now));
+    }
+    let previous = Apps::Loaded(std::sync::Arc::new(Vec::new()));
+    assert!(!needs_apps(&previous, false));
+    assert!(needs_apps(&previous, true));
+}
+
+/// A reconnect applies an older TV's limit again: a bitrate set in the stream with the settings on
+/// Automatic is the player's and stays, Automatic's own stays under LG's figure.
+#[test]
+fn a_reconnect_keeps_who_chose_the_bitrate() {
+    use super::command::Recovery;
+    use crate::decoder_limit::{Limit, Mode};
+    use crate::settings::{StreamOptions, tv_display};
+
+    let settings = Settings {
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        ..Settings::default()
+    };
+    let limit = Limit::from_answer(Some(Mode {
+        width: 3840,
+        height: 2160,
+        fps: 60,
+    }));
+    for (automatic, expected) in [(false, 70_000), (true, 50_000)] {
+        let display = tv_display(Some((3840, 2160)), Some(60), Some(4));
+        let mut options = StreamOptions::from_settings(&settings, display, false);
+        options.limit_to_legacy_for(&settings, limit);
+        let recovery = Recovery {
+            backoff: Default::default(),
+            bitrate_kbps: 70_000,
+            bitrate_automatic: automatic,
+        };
+        recovery.keep_bitrate(&mut options);
+        options.limit_to_legacy(limit);
+        assert_eq!(options.bitrate_kbps, expected, "automatic: {automatic}");
+    }
+}
+
+#[test]
+fn a_video_retry_uses_the_restored_setting_instead_of_the_failed_trial_rate() {
+    use super::command::Recovery;
+    use crate::settings::{StreamOptions, tv_display};
+
+    let display = tv_display(Some((1920, 1080)), Some(60), Some(4));
+    let mut options = StreamOptions::from_settings(&Settings::default(), display, false);
+    let rate = options.bitrate_kbps;
+    let retry = Recovery {
+        backoff: Default::default(),
+        bitrate_kbps: 0,
+        bitrate_automatic: false,
+    };
+    retry.keep_bitrate(&mut options);
+    assert!(options.bitrate_automatic);
+    assert_eq!(options.bitrate_kbps, rate);
+}
+
+#[test]
 fn wake_command_applies_the_active_profile_and_the_selected_pcs_override() {
     use super::command::wake_allowed;
     use super::{Display, Launcher, UiHosts};
@@ -52,6 +128,182 @@ fn wake_command_applies_the_active_profile_and_the_selected_pcs_override() {
     assert!(!wake_allowed(&launcher, &model, b));
     launcher.settings.wake_on_lan = false;
     assert!(wake_allowed(&launcher, &model, a));
+}
+
+#[test]
+fn the_launcher_hears_of_every_controller_button() {
+    use super::input::launcher_button;
+    use crate::sdl::pad;
+    let display = super::Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
+    for (button, step) in [
+        (pad::A, None),
+        (pad::Y, None),
+        (pad::LEFTSHOULDER, Some(false)),
+        (pad::RIGHTSHOULDER, Some(true)),
+    ] {
+        let mut launcher = super::Launcher::new(
+            Settings::default(),
+            Default::default(),
+            Default::default(),
+            display,
+        );
+        assert_eq!(launcher_button(&mut launcher, button), step);
+        assert!(launcher.pad_pressed, "{button}");
+    }
+}
+
+/// Pair, Cancel, Pair again: the PC ends the first request while the second PIN is on the screen.
+#[test]
+fn an_older_pairings_answer_leaves_the_new_pin_on_the_screen() {
+    use super::events::pairing_ended;
+    use super::{Display, Launcher};
+    use nightjar_desktop_ui::ui::Dialog;
+
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
+    let mut launcher = Launcher::new(
+        Settings::default(),
+        Default::default(),
+        Default::default(),
+        display,
+    );
+    let pairing = crate::pairing::Attempts::default();
+    let shown = |launcher: &Launcher| match &launcher.dialog {
+        Dialog::Pairing { host: 7, pin } => Some(pin.clone()),
+        _ => None,
+    };
+
+    let first = pairing.begin();
+    pairing.cancel();
+    let second = pairing.begin();
+    launcher.dialog = Dialog::Pairing {
+        host: 7,
+        pin: "2222".into(),
+    };
+    for late in [Err("The PC ended the pairing.".to_owned()), Ok(())] {
+        assert!(!pairing_ended(&mut launcher, &pairing, 7, first, late));
+        assert_eq!(shown(&launcher).as_deref(), Some("2222"));
+    }
+    assert!(pairing_ended(&mut launcher, &pairing, 7, second, Ok(())));
+    assert_eq!(shown(&launcher), None);
+}
+
+/// "Startup screen" Home: the TV's app starts on the PC list, and goes on to Home when a PC's
+/// library comes in before the player did anything.
+#[test]
+fn the_start_goes_on_to_home_once_a_library_is_there() {
+    use super::events::opens_home;
+    use super::{Display, Launcher, UiHosts};
+    use nightjar_desktop_config::config::HostRecord;
+    use nightjar_desktop_ui::ui::Screen;
+
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
+    let mut launcher = Launcher::new(
+        Settings::default(),
+        Default::default(),
+        Default::default(),
+        display,
+    );
+    let paired = HostRecord {
+        server_certificate: Some("pem".into()),
+        ..Default::default()
+    };
+    let mut model = UiHosts::without_discovery(vec![paired], std::sync::Arc::new(|| {}));
+    assert!(
+        !opens_home(true, &launcher, &model),
+        "no library to show yet"
+    );
+    model.list[0].native.library = Some(std::sync::Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "revision": "r1",
+            "games": [{
+                "install_id": "a", "app_id": 7, "title": "Racing Game", "game_id": null,
+                "store": null, "installed": true, "running": false,
+                "artwork": {"cover": null, "hero": null, "version": ""},
+                "last_played": null, "playtime_minutes": null, "collections": []
+            }]
+        }))
+        .unwrap(),
+    ));
+    assert!(opens_home(true, &launcher, &model));
+    assert!(
+        !opens_home(false, &launcher, &model),
+        "the player is already choosing"
+    );
+    launcher.go(Screen::Settings);
+    assert!(!opens_home(true, &launcher, &model));
+    launcher.go(Screen::Hosts);
+    launcher.settings.console_home = false;
+    assert!(
+        !opens_home(true, &launcher, &model),
+        "Show my PCs stays on the PCs"
+    );
+}
+
+/// The overlay and the hidden warnings chosen for one PC hold for its streams, not only the main
+/// settings'.
+#[test]
+fn a_stream_shows_what_its_pc_chose() {
+    use super::command::start_settings;
+    use super::overlay::StreamShows;
+    use super::{Display, Launcher};
+    use nightjar_desktop_config::config::HostRecord;
+
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
+    let launcher = Launcher::new(
+        Settings::default(),
+        Default::default(),
+        Default::default(),
+        display,
+    );
+    let plain = HostRecord::default();
+    let own = HostRecord {
+        settings: Some(
+            serde_json::from_value(serde_json::json!({
+                "overlay": true, "overlay_panel_opacity": 40, "overlay_size": 130, "hide_connection_warnings": false
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let shows = |pc: &HostRecord| StreamShows::of(&start_settings(&launcher, pc, "", 1));
+    assert_eq!(
+        shows(&plain),
+        StreamShows {
+            overlay: false,
+            overlay_opacity: 80,
+            overlay_size: 0,
+            hide_warnings: true
+        }
+    );
+    assert_eq!(
+        shows(&own),
+        StreamShows {
+            overlay: true,
+            overlay_opacity: 40,
+            overlay_size: 130,
+            hide_warnings: false
+        }
+    );
 }
 
 #[test]
@@ -231,6 +483,30 @@ fn the_way_back_into_a_stream_only_resumes_it() {
     }
 }
 
+/// Remote Monitor runs beside a game: a resume would ask the PC for a game it is not.
+#[test]
+fn the_way_back_into_a_control_tile_starts_it_again() {
+    let monitor = LaunchSpec {
+        host: 3,
+        app: 9,
+        intent: LaunchIntent {
+            control_tile: true,
+            confirm_replace: true,
+            ..Default::default()
+        },
+    };
+    let again = monitor.again();
+    assert_eq!((again.host, again.app), (3, 9));
+    assert_eq!(
+        again.intent,
+        LaunchIntent {
+            control_tile: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(again.again(), again);
+}
+
 #[test]
 fn early_stream_events_carry_session_id_for_buffering() {
     assert_eq!(
@@ -273,6 +549,7 @@ fn early_stream_events_carry_session_id_for_buffering() {
         Event::ConfirmReplace {
             session_id: 7,
             played: None,
+            pause: None,
         }
         .stream_session_id(),
         None
@@ -289,6 +566,7 @@ fn early_stream_events_carry_session_id_for_buffering() {
         Event::StreamFailed {
             session_id: 7,
             message: "nope".into(),
+            failure: crate::stream::StartFailure::Other,
         }
         .stream_session_id(),
         None
@@ -387,6 +665,12 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
         ..idle
     };
     assert_eq!(testing.wait_ms(now), 16);
+    let hidden = WaitSchedule {
+        background: true,
+        repaint_at: Some(now),
+        ..testing
+    };
+    assert_eq!(hidden.wait_ms(now), 200);
 
     // A held direction wakes the loop for its next step.
     let held = WaitSchedule {
@@ -470,6 +754,76 @@ fn host_record_from_entry_preserves_shared_and_extra_fields() {
 }
 
 #[test]
+fn private_networks_follow_the_current_path_even_when_the_pc_stays_online() {
+    use super::{HostReachState, InternetPath, UiHost, sync_reach};
+    let mut host = UiHost::new(1, Default::default());
+    for path in [InternetPath::Tailscale, InternetPath::ZeroTier] {
+        sync_reach(&mut host, HostReachState::Online, Some(path.key()));
+        assert_eq!(host.path(), Some(path));
+        sync_reach(&mut host, HostReachState::Online, None);
+        assert_eq!(host.path(), Some(InternetPath::Lan));
+    }
+}
+
+#[test]
+fn private_networks_remain_removable_after_an_sdk_free_upgrade() {
+    use super::{PRIVATE_NETWORKS, Store, open_networks};
+    use std::{env, fs, process::Command};
+
+    // Hooks and registry are process-wide. Use a fresh process for each startup.
+    const STEP: &str = "NIGHTJAR_TEST_WEBOS_RESTORE";
+    const ID: &str = "6aed174f7016ce40b380a56074c741a4"; // default Tailscale selector
+    if let Ok(step) = env::var(STEP) {
+        let store = Store::at(env::current_dir().unwrap()).unwrap();
+        open_networks(&store);
+        let hooks = PRIVATE_NETWORKS.get().unwrap();
+        if step == "remove" {
+            assert!((hooks.status)().contains(ID));
+            (hooks.remove)(ID).unwrap();
+        }
+        assert_eq!((hooks.status)(), "[]");
+        return;
+    }
+    let root = env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("webos-networks-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("networks").join(ID);
+    fs::create_dir_all(dir.join("node")).unwrap();
+    fs::write(
+        dir.join("profile.json"),
+        r#"{"provider":"tailscale","network":""}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("node/identity"), "fixture").unwrap();
+    for step in ["remove", "restart"] {
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::private_networks_remain_removable_after_an_sdk_free_upgrade",
+            ])
+            .env(STEP, step)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!dir.exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn saving_in_the_background_cannot_restart_a_membership() {
+    use super::{memberships_enabled, network_background};
+    network_background(true);
+    assert!(!memberships_enabled(true));
+    network_background(false);
+    assert!(!memberships_enabled(false));
+    assert!(memberships_enabled(true));
+}
+
+#[test]
 fn controllers_play_the_app_in_front_until_nightjar_is_back() {
     use super::command::may_start;
     use crate::sdl;
@@ -483,6 +837,7 @@ fn controllers_play_the_app_in_front_until_nightjar_is_back() {
     for leaves in [
         window(sdl::WINDOWEVENT_MINIMIZED),
         window(sdl::WINDOWEVENT_HIDDEN),
+        event(sdl::APP_WILL_ENTER_BACKGROUND, 0),
         event(sdl::APP_DID_ENTER_BACKGROUND, 0),
     ] {
         assert!(background_after(false, &leaves));
@@ -576,6 +931,50 @@ fn pc_that_moves_streams(features: &str) -> super::UiHost {
         app(9, AppControl::Resume),
     ]));
     host
+}
+
+#[test]
+fn video_failure_can_only_rejoin_the_same_solo_game() {
+    use super::command::app_to_launch;
+    let host = pc_that_moves_streams("");
+    let mut game = app_to_launch(&host, 7, false).unwrap();
+    game.uuid = "game".into();
+    let mut launch = LaunchSpec {
+        host: 1,
+        app: 7,
+        intent: LaunchIntent {
+            confirm_replace: true,
+            continue_here: true,
+            ..Default::default()
+        },
+    };
+    let failed = crate::stream::FailedPicture {
+        pc_uuid: "pc".into(),
+        game_uuid: game.uuid.clone(),
+        bitrate_kbps: 8_000,
+        bitrate_automatic: true,
+    };
+    let retry = |launch: LaunchSpec, game, pc| launch.video_rejoin(Some(pc), game, &failed);
+    assert_eq!(
+        retry(launch, &game, "pc").unwrap().intent,
+        LaunchIntent {
+            resume_only: true,
+            ..Default::default()
+        }
+    );
+    assert!(retry(launch, &game, "other pc").is_none());
+    launch.intent.join_running = true;
+    assert!(retry(launch, &game, "pc").is_none());
+    launch.intent.join_running = false;
+    launch.intent.control_tile = true;
+    assert!(retry(launch, &game, "pc").is_none());
+    launch.intent.control_tile = false;
+    let mut changed = game.clone();
+    changed.uuid = "another game".into();
+    assert!(retry(launch, &changed, "pc").is_none());
+    let mut tile = game.clone();
+    tile.control = nightjar_policy::http::AppControl::Resume;
+    assert!(retry(launch, &tile, "pc").is_none());
 }
 
 #[test]
@@ -760,10 +1159,15 @@ fn webos_stream_warnings_and_hints_are_suppressed_by_default_and_available_on_op
     );
 
     assert_eq!(
-        tv_decoder_behind_toast(defaults.hide_connection_warnings),
+        tv_decoder_behind_toast(defaults.hide_connection_warnings, None),
         None
     );
-    assert!(tv_decoder_behind_toast(false).is_some());
+    assert!(tv_decoder_behind_toast(false, None).is_some());
+    // It changes the next stream, so nothing hides it.
+    assert_eq!(
+        tv_decoder_behind_toast(true, Some(80_500)).as_deref(),
+        Some("This TV can’t keep up with 80.5 Mbps. The next stream will use at most 50 Mbps.")
+    );
 
     let notices = [
         "On older webOS TVs, Native uses up to 1080p and Automatic up to 60 fps.",
@@ -784,4 +1188,23 @@ fn back_leads_to_the_page_a_control_center_page_was_opened_from() {
     assert_eq!(MenuPage::Editor.back(), Some(MenuPage::Shortcuts));
     assert_eq!(MenuPage::Commands.back(), Some(MenuPage::Grid));
     assert_eq!(MenuPage::Grid.back(), None);
+}
+
+#[test]
+fn an_absolute_pointer_is_measured_against_the_legacy_picture() {
+    use super::input::on_picture;
+    // A 4:3 picture stands 1440 wide in the middle of the plane, a 1920x800 one 800 high.
+    let tv = (1920, 1080);
+    let narrow = Some((240, 0, 1440, 1080));
+    assert_eq!(on_picture((240, 0), tv, narrow), (0, 0, 1440, 1080));
+    assert_eq!(
+        on_picture((1679, 1079), tv, narrow),
+        (1439, 1079, 1440, 1080)
+    );
+    let wide = Some((0, 140, 1920, 800));
+    assert_eq!(on_picture((0, 140), tv, wide), (0, 0, 1920, 800));
+    assert_eq!(on_picture((1919, 939), tv, wide), (1919, 799, 1920, 800));
+    // The pointer's pixels need not be the plane's, and 16:9 fills the screen as before.
+    assert_eq!(on_picture((160, 0), (1280, 720), narrow), (0, 0, 960, 720));
+    assert_eq!(on_picture((120, 340), tv, None), (120, 340, 1920, 1080));
 }

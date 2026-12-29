@@ -60,7 +60,7 @@ public class FullRangePolicyTest {
         @Implementation public static VulkanRendererBridge create(Surface output, int streamWidth, int streamHeight,
                 int streamFps, int framePacing, int jitterBuffer, int ditherMode, int colorspace, boolean fullRange,
                 boolean tenBit, boolean hlg, float displayRefreshHz, String codec, String decoderName,
-                String traceDirectory, boolean frontBuffer, long frameWarpApi) {
+                String traceDirectory, boolean frontBuffer, long frameWarpApi, long frameGenApi) {
             return created;
         }
 
@@ -709,7 +709,7 @@ public class FullRangePolicyTest {
                 MediaCodecDecoderRenderer blocked = new MediaCodecDecoderRenderer(activity.get(), stdPrefs,
                         null, 0, false, false, "", null);
                 blocked.framePresenter.resolveStreamOverrides();
-                assertEquals(", release method standard (inactive: not lowest latency)",
+                assertEquals(", release method standard (inactive: not low latency)",
                         blocked.framePresenter.describeReleaseMethod());
             } finally {
                 org.robolectric.shadows.ShadowSystemProperties.reset();

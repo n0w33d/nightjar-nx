@@ -44,7 +44,6 @@ import java.util.function.BooleanSupplier;
  */
 public final class ModernController {
     static final String PREFS = "osc_modern";
-    static final String GLOBAL_KEY = PadLayoutKeys.ROOT;
     /** The classic controller's resends: some hosts drop a report that follows another closely. */
     private static final long RESEND_INTERVAL_MS = 25L;
     private static final int RESEND_COUNT = 3;
@@ -132,7 +131,7 @@ public final class ModernController {
         this.heldInputs = new PadHeldInputs(sink);
         this.keys = heldInputs.asWasdKeys();
         this.painter = new PadPainter(context);
-        this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed);
+        this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed, views);
         this.overlay.setLayoutSwitchListener(this::switchToPreset);
         this.landscape = landscape();
         resend = new Runnable() {
@@ -841,7 +840,7 @@ public final class ModernController {
 
     /** Whether the open layout editor has unsaved edits that Back should confirm before discarding. */
     public boolean hasUnsavedEdits() {
-        return editor != null && editor.canUndo();
+        return editor != null && editor.hasUnsavedChanges();
     }
 
     /** Leaves the layout editor on Back, prompting to confirm when unsaved edits exist. */
@@ -889,7 +888,10 @@ public final class ModernController {
         if (save) {
             setAutoHideDesktop(closing.autoHideDesktop());
             String pendingPresetId = closing.pendingGamePresetId();
-            if (pendingPresetId != null && !closing.forController()) {
+            if (transientPresetId != null && !closing.hasLayoutChanges()) {
+                // A preset switched to for this session, left as it was: Done keeps it nowhere.
+                load();
+            } else if (pendingPresetId != null && !closing.forController()) {
                 if (controllerModel != null) {
                     SharedPreferences.Editor edit = store.edit();
                     if (controllerPerGame && gameKey != null) {
@@ -907,9 +909,10 @@ public final class ModernController {
                 unbindPresetForThisGame();
                 load();
             } else {
-                save(closing.draft(), closing.perGame(), closing.forController() ? editTarget : null);
+                save(closing.draftForSave(), closing.perGame(), closing.forController() ? editTarget : null);
             }
         } else load(); // Cancel after a rotation shows the new orientation's saved layout, not the old one.
+        PadPictures.removeUnused(store);
         // Cancel also restores the glyphs and pointer mode the editor previewed.
         overlay.sync(layout, shown, false, prefs.oscOpacity / 100f);
         applyAppearance();
@@ -1046,7 +1049,20 @@ public final class ModernController {
      * it was never moved. The editor keeps it on the surface, so a place from a larger screen or a fold still shows.
      */
     int[] panelPosition() {
-        String value = store.getString(PadLayoutKeys.panelKey(landscape), null);
+        return position(PadLayoutKeys.panelKey(landscape));
+    }
+
+    /** Where the editor's Test inputs bar was left in this orientation, or null in its own place. */
+    int[] barPosition() {
+        return position(PadLayoutKeys.barKey(landscape));
+    }
+
+    void saveBarPosition(int left, int top) {
+        store.edit().putString(PadLayoutKeys.barKey(landscape), left + "," + top).apply();
+    }
+
+    private int[] position(String key) {
+        String value = store.getString(key, null);
         if (value == null) return null;
         String[] parts = value.split(",");
         if (parts.length != 2) return null;

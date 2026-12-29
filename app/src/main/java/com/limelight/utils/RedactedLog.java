@@ -56,6 +56,8 @@ public final class RedactedLog {
     }
     static final int MAX_MESSAGE_CHARS = 300;
     private static final java.util.regex.Pattern[] SENSITIVE = {
+            // Keys and certificates in PEM, whole or cut off.
+            java.util.regex.Pattern.compile("(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\\z)"),
             // URLs, e-mail addresses, IPv4/IPv6 and MAC addresses, UUIDs, keys and paths.
             java.util.regex.Pattern.compile("[a-zA-Z][a-zA-Z0-9+.-]*://\\S+"),
             // Any character past ASCII too: Android's \w is Unicode, the JVM's (and Rust's copy) not.
@@ -71,25 +73,28 @@ public final class RedactedLog {
             java.util.regex.Pattern.compile("(?:/storage|/sdcard|/data/user|/data/data|content:)\\S*"),
     };
     private static final String[] MARKS = {
-            "[url]", "[email]", "[address]", "[address]", "[address]", "[id]", "[hex]", "[data]", "[path]"};
+            "[data]", "[url]", "[email]", "[address]", "[address]", "[address]", "[id]", "[hex]", "[data]", "[path]"};
     private static final java.util.regex.Pattern PIN = java.util.regex.Pattern.compile("(?i)\\b(pin|otp|pass|password|passphrase|passcode|secret|token|key)\\b(\\W{0,3})\\S+");
     private static final java.util.regex.Pattern SHORT_NUMBER = java.util.regex.Pattern.compile("\\b\\d{4,8}\\b");
     // A user's home folder in a path, up to the name, which becomes [user]: C:\Users\ (any case,
     // either separator, doubled when escaped), Documents and Settings, /Users/ and /home/. A name
     // with spaces counts up to the separator after it; at the end of the path its first word goes.
     // The lookbehind is Rust's ASCII \b: Android's \b counts letters past ASCII as word characters.
-    private static final String PATH_NAME = "[^\\\\/ \\t\\n\\x0B\\f\\r\"'<>|:*?]+";
+    // An apostrophe belongs to the name before a letter (O'Brien), else it ends a quoted path.
+    private static final String PATH_NAME = "[^\\\\/ \\t\\n\\x0B\\f\\r\"'<>|:*?]+"
+            + "(?:'[A-Za-z\\x{80}-\\x{10FFFF}][^\\\\/ \\t\\n\\x0B\\f\\r\"'<>|:*?]*)*";
     private static final java.util.regex.Pattern USER_PATH = java.util.regex.Pattern.compile(
             "((?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]+(?i:users|documents and settings)[\\\\/]+|/(?:Users|home)/+)(?:"
                     + PATH_NAME + "(?: +" + PATH_NAME + ")*([\\\\/])|" + PATH_NAME + ")");
     // Informational lines worth keeping; the rest is too frequent and would push out a session.
     private static final String[] INFO_PREFIXES = {
-            "Stream request", "Connection terminated", "Selected ", "Decoder", "Reconfigure", "Stream now",
+            "Start: ", "Stream request", "Connection terminated", "Selected ", "Decoder", "Reconfigure", "Stream now",
             "Display luminance", "Display modes changed", "Display refresh policy:", "Refresh drop recovery:",
             "Compositor keepalive", "CompositorWatch:", "Dolby Vision decoder ", "Microphone", "PC stream profiles", "Present mode",
             "PyroWave", "Phase lock", "Low latency", "Automatic codec", "Streaming engine", "Device controls bitrate",
             "DualSense USB ", "USB controller announcement ", "USB: ", "Controller rumble:", "Audio output:", "Audio track configuration:",
-            "Video receive buffer", "Stream summary", "System keys capture", "HDR screen brightness override"};
+            "Surround route: ",
+            "Video receive buffer", "Stream summary", "System keys capture", "HDR screen brightness override", "Work: "};
 
     public RedactedLog() {
         this(null);
@@ -283,7 +288,7 @@ public final class RedactedLog {
 
     // The app's and the runtime's own fixed thread names; ANR traces show which of them held the main thread.
     private static final Set<String> FIXED_THREADS = Set.of("Crash history", "Stop stream", "Vulkan stop",
-            "Microphone", "Microphone only stop", "Microphone only busy", "Input - Poll", "ControllerHandler",
+            "Microphone", "Microphone only stop", "Microphone only busy", "ControllerHandler",
             "Stream health", "Host metrics", "Video - clock sync", "Video - Renderer (MediaCodec)", "RenderThread",
             "Signal Catcher", "HeapTaskDaemon", "Jit thread pool");
 

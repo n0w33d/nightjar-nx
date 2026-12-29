@@ -14,7 +14,10 @@ import android.view.MotionEvent;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowInputDevice;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -100,6 +103,76 @@ public class WorkInputRouterTest {
         router.clearViewport();
         assertFalse(router.hasViewport());
         assertFalse(router.mapPoint(50f, 50f, point));
+    }
+
+    private static MotionEvent twoFingers(int action, int classification, float x, float y) {
+        MotionEvent.PointerProperties[] properties = {new MotionEvent.PointerProperties()};
+        properties[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 1f;
+        return MotionEvent.obtain(100, 200, action, 1, properties, coords, 0, 0,
+                1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0, 0, classification);
+    }
+
+    /** From Android 14 on: before, Android itself made a wheel of it. */
+    @Test
+    @Config(sdk = 36)
+    public void twoFingersOnATouchpadScrollAndPressNothing() {
+        WorkInputRouter router = new WorkInputRouter(bridge, null);
+        router.setSurface(9, 1000, 500);
+        router.setContentRect(new Rect(0, 0, 1000, 500));
+        router.setNotchPixels(100f);
+        int swipe = MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE;
+        int down = MotionEvent.ACTION_DOWN;
+        int move = MotionEvent.ACTION_MOVE;
+        int up = MotionEvent.ACTION_UP;
+        // Each: action, kind, x, y, and what the wheel turned by in it, to the right and up.
+        int[][] steps = {
+                {down, swipe, 500, 400, 0, 0},
+                {move, swipe, 500, 450, 0, 60},
+                {move, swipe, 500, 350, 0, -120},
+                {move, swipe, 400, 350, 120, 0},
+                // Its place runs out of the picture, the pointer doesn't.
+                {move, swipe, 400, 750, 0, 480},
+                {up, swipe, 400, 750, 0, 0},
+                // The next one doesn't go on from there.
+                {down, swipe, 600, 100, 0, 0},
+                {move, swipe, 600, 125, 0, 30},
+                {up, swipe, 600, 125, 0, 0},
+                {down, MotionEvent.CLASSIFICATION_PINCH, 600, 100, 0, 0},
+                {move, MotionEvent.CLASSIFICATION_PINCH, 700, 200, 0, 0},
+                {up, MotionEvent.CLASSIFICATION_PINCH, 700, 200, 0, 0},
+                // Beside the picture.
+                {down, swipe, -20, 100, 0, 0},
+                {move, swipe, 20, 200, 0, 0},
+                {up, swipe, 20, 200, 0, 0},
+        };
+        for (int i = 0; i < steps.length; i++) {
+            int[] step = steps[i];
+            int before = bridge.wheels.size();
+            MotionEvent event = twoFingers(step[0], step[1], step[2], step[3]);
+            assertEquals(step[1], event.getClassification());
+            assertTrue(router.handlePointerMotion(event));
+            event.recycle();
+            boolean turned = step[4] != 0 || step[5] != 0;
+            assertEquals("step " + i, before + (turned ? 1 : 0), bridge.wheels.size());
+            if (turned) {
+                int[] sent = bridge.wheels.get(before);
+                assertEquals("step " + i, i < 6 ? 500 : 600, sent[1]);
+                assertEquals("step " + i, i < 6 ? 400 : 100, sent[2]);
+                assertEquals("step " + i, step[4], sent[3]);
+                assertEquals("step " + i, step[5], sent[4]);
+            }
+        }
+        assertTrue("no button goes down", bridge.pointers.isEmpty());
+
+        // One finger that presses and drags still does.
+        MotionEvent press = twoFingers(down, MotionEvent.CLASSIFICATION_NONE, 300, 200);
+        router.handlePointerMotion(press);
+        press.recycle();
+        assertEquals(1, bridge.pointers.size());
     }
 
     @Test
@@ -351,6 +424,42 @@ public class WorkInputRouterTest {
     }
 
     @Test
+    public void numericPadFollowsNumLockOfThisDevice() {
+        InputDevice keyboard = ShadowInputDevice.makeInputDeviceNamed("Keyboard");
+        ReflectionHelpers.setField(keyboard, "mId", 7);
+        InputDevice onScreen = ShadowInputDevice.makeInputDeviceNamed("Virtual");
+        ReflectionHelpers.setField(onScreen, "mId", -1);
+        WorkInputRouter router = new WorkInputRouter(bridge, null);
+        int seven = KeyEvent.KEYCODE_NUMPAD_7;
+
+        assertEquals(0x5F, padUsage(router, KeyEvent.ACTION_DOWN, seven, true, keyboard));
+        // Switched off while the key is down: the same key comes up.
+        assertEquals(0x5F, padUsage(router, KeyEvent.ACTION_UP, seven, false, keyboard));
+        assertEquals(0x4A, padUsage(router, KeyEvent.ACTION_DOWN, seven, false, keyboard));
+        assertEquals(0x4A, padUsage(router, KeyEvent.ACTION_UP, seven, true, keyboard));
+        assertEquals(0x4C, padUsage(router, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_NUMPAD_DOT, false, keyboard));
+        // The 5 means nothing without Num Lock. It stays here and presses no button.
+        assertEquals(-1, padUsage(router, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_NUMPAD_5, false, keyboard));
+        assertEquals(0x5D, padUsage(router, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_NUMPAD_5, true, keyboard));
+        assertEquals(0x5F, padUsage(router, KeyEvent.ACTION_DOWN, seven, false, onScreen));
+    }
+
+    /** The HID usage that the PC gets, or -1 for none. The router keeps the event either way. */
+    private int padUsage(WorkInputRouter router, int action, int keyCode, boolean numLock,
+                         InputDevice device) {
+        KeyEvent event = new KeyEvent(100, 200, action, keyCode, 0,
+                numLock ? KeyEvent.META_NUM_LOCK_ON : 0, device.getId(), 0);
+        Shadows.shadowOf(event).setDevice(device);
+        int before = bridge.keys.size();
+        assertTrue(router.handleKeyEvent(event, true));
+        if (bridge.keys.size() == before) return -1;
+        return WorkInputRouter.hidUsageOf(bridge.keys.get(before)[2]);
+    }
+
+    @Test
     public void ctrlAltShiftRReleasesAllHeldInputWithoutForwardingR() {
         WorkInputRouter router = new WorkInputRouter(bridge, null);
         AtomicInteger released = new AtomicInteger();
@@ -387,6 +496,119 @@ public class WorkInputRouterTest {
         assertTrue(hotkeyRouter.handleKeyEvent(
                 key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_C, 0), true));
         assertEquals(1, localBridge.keys.size());
+    }
+
+    /** The cover or the next picture can come while the finger is down. */
+    @Test
+    public void aTouchEndsInTheWindowWhereItBegan() {
+        WorkInputRouter router = new WorkInputRouter(bridge, null);
+        router.setLetterbox(1000, 500, 1000, 500);
+        for (int[] next : new int[][] {{0, 0, 0}, {7, 2, 1000}}) {
+            router.setSurface(7L, 1L, 1000, 500);
+            assertTrue(router.handleTouch(finger(MotionEvent.ACTION_DOWN)));
+            router.setSurface(next[0], next[1], next[2], next[2] / 2);
+            assertTrue(router.handleTouch(finger(MotionEvent.ACTION_UP)));
+            assertEquals(WorkSessionBridge.INPUT_UP, bridge.lastPointerAction);
+            assertEquals(7L, bridge.lastPointerSurfaceId);
+            assertEquals(1L, bridge.lastPointerIncarnation);
+        }
+    }
+
+    private static MotionEvent finger(int action) {
+        return event(action, MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN,
+                500f, 250f, 1f, 0f, 0f, 0);
+    }
+
+    @Test
+    public void theLeftMouseButtonGoesDownAndComesUpOnce() {
+        assertEquals("1+ 1-", click(MotionEvent.BUTTON_PRIMARY));
+    }
+
+    @Test
+    public void theRightMouseButtonGoesDownAndComesUpOnce() {
+        assertEquals("2+ 2-", click(MotionEvent.BUTTON_SECONDARY));
+    }
+
+    @Test
+    public void theMiddleMouseButtonGoesDownAndComesUpOnce() {
+        assertEquals("4+ 4-", click(MotionEvent.BUTTON_TERTIARY));
+    }
+
+    @Test
+    public void twoMouseButtonsHeldTogetherComeUpOneByOne() {
+        WorkInputRouter router = mouseRouter();
+        int left = MotionEvent.BUTTON_PRIMARY;
+        int right = MotionEvent.BUTTON_SECONDARY;
+        mouse(router, 500f, MotionEvent.ACTION_DOWN, 0, left);
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_PRESS, left, left);
+        mouse(router, 500f, MotionEvent.ACTION_MOVE, 0, left | right);
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_PRESS, right, left | right);
+        assertEquals("1+ 2+", buttons());
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_RELEASE, left, right);
+        mouse(router, 500f, MotionEvent.ACTION_MOVE, 0, right);
+        assertEquals("1-", buttons());
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_RELEASE, right, 0);
+        mouse(router, 500f, MotionEvent.ACTION_UP, 0, 0);
+        assertEquals("2-", buttons());
+    }
+
+    /** Samsung's DeX touchpad names no button for a tap. */
+    @Test
+    public void aTouchpadTapWithoutAButtonIsALeftClick() {
+        WorkInputRouter router = mouseRouter();
+        mouse(router, 500f, MotionEvent.ACTION_DOWN, 0, 0);
+        mouse(router, 500f, MotionEvent.ACTION_UP, 0, 0);
+        assertEquals("1+ 1-", buttons());
+    }
+
+    @Test
+    public void aMouseButtonPressedBesideThePictureNeverComesUpInIt() {
+        WorkInputRouter router = mouseRouter();
+        int right = MotionEvent.BUTTON_SECONDARY;
+        mouse(router, -10f, MotionEvent.ACTION_DOWN, 0, right);
+        mouse(router, -10f, MotionEvent.ACTION_BUTTON_PRESS, right, right);
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_RELEASE, right, 0);
+        mouse(router, 500f, MotionEvent.ACTION_UP, 0, 0);
+        assertEquals("", buttons());
+    }
+
+    private WorkInputRouter mouseRouter() {
+        WorkInputRouter router = new WorkInputRouter(bridge, null);
+        router.setSurface(9, 1000, 500);
+        router.setLetterbox(1000, 500, 1000, 500);
+        return router;
+    }
+
+    /** What Android sends for one click: a touch, and the button inside it. */
+    private String click(int button) {
+        WorkInputRouter router = mouseRouter();
+        mouse(router, 500f, MotionEvent.ACTION_DOWN, 0, button);
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_PRESS, button, button);
+        mouse(router, 500f, MotionEvent.ACTION_BUTTON_RELEASE, button, 0);
+        mouse(router, 500f, MotionEvent.ACTION_UP, 0, 0);
+        return buttons();
+    }
+
+    private static void mouse(WorkInputRouter router, float x, int action, int button, int held) {
+        MotionEvent event = event(action, MotionEvent.TOOL_TYPE_MOUSE, InputDevice.SOURCE_MOUSE,
+                x, 250f, held == 0 ? 0f : 1f, 0f, 0f, held);
+        ReflectionHelpers.callInstanceMethod(event, "setActionButton",
+                ReflectionHelpers.ClassParameter.from(int.class, button));
+        assertTrue(router.handlePointerMotion(event));
+        event.recycle();
+    }
+
+    /** The presses (+) and releases (-) since the last call, each with Android's bit of the button. */
+    private String buttons() {
+        StringBuilder all = new StringBuilder();
+        for (float[] pointer : bridge.pointers) {
+            int action = (int) pointer[0];
+            if (action == WorkSessionBridge.INPUT_MOVE) continue;
+            all.append(' ').append((int) pointer[4])
+                    .append(action == WorkSessionBridge.INPUT_DOWN ? '+' : '-');
+        }
+        bridge.pointers.clear();
+        return all.toString().trim();
     }
 
     @Test
@@ -636,10 +858,7 @@ public class WorkInputRouterTest {
         mouseDown.recycle();
         assertEquals(1, bridge.pointers.size());
 
-        MotionEvent mouseUpInBar = event(MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.TOOL_TYPE_MOUSE,
-                InputDevice.SOURCE_MOUSE, 10f, 250f, 0f, 0f, 0f, 0);
-        assertTrue(router.handlePointerMotion(mouseUpInBar));
-        mouseUpInBar.recycle();
+        mouse(router, 10f, MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.BUTTON_PRIMARY, 0);
         assertEquals(2, bridge.pointers.size());
         assertEquals(WorkSessionBridge.INPUT_BUTTON_RELEASE, (int) bridge.pointers.get(1)[0]);
         assertEquals(100f, bridge.pointers.get(1)[2], 0.01f);

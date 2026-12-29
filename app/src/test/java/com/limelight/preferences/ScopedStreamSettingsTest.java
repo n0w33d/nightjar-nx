@@ -114,7 +114,11 @@ public class ScopedStreamSettingsTest {
     }
 
     private String value(String key) {
-        return ((TextView) row(key).findViewById(android.R.id.summary)).getText().toString();
+        View row = row(key);
+        TextView note = row.findViewById(R.id.settings_note);
+        String value = ((TextView) row.findViewById(android.R.id.summary)).getText().toString();
+        // The value stands on the row's control, whose it is on the line under the name.
+        return note == null || note.getVisibility() != View.VISIBLE ? value : value + "\n" + note.getText();
     }
 
     private void click(String key) {
@@ -153,17 +157,17 @@ public class ScopedStreamSettingsTest {
         capture("phone", null);
         assertEquals(-1, position("sharpness"));
         assertEquals(-1, position("reset"));
-        assertEquals("60 FPS", value("refresh"));
+        assertEquals("60 fps", value("refresh"));
         String spoken = row("refresh").getContentDescription().toString();
         assertTrue(spoken, spoken.contains(screen.getString(R.string.settings_section_video)));
         assertTrue(spoken, spoken.contains(screen.getString(R.string.settings_from_main)));
         AlertDialog rates = editor("refresh");
         assertEquals(0, rates.getListView().getCheckedItemPosition());
         capture("phone-fps", rates);
-        assertEquals("30 FPS", rates.getListView().getItemAtPosition(1));
+        assertEquals("30 fps", rates.getListView().getItemAtPosition(1));
         choose(rates, 1);
         capture("phone-draft", null);
-        assertTrue(value("refresh").contains("30 FPS"));
+        assertTrue(value("refresh").contains("30 fps"));
         assertTrue(value("refresh").contains(screen.getString(R.string.settings_custom)));
         assertTrue(position("reset") >= 0);
         assertNull(HostStreamProfile.load(app, PC));
@@ -172,7 +176,7 @@ public class ScopedStreamSettingsTest {
         choose(rates, 0);
         assertEquals(View.GONE, screen.findViewById(R.id.host_profile_save).getVisibility());
         choose(editor("refresh"), 2);
-        assertTrue(value("refresh").contains("60 FPS"));
+        assertTrue(value("refresh").contains("60 fps"));
         assertTrue(value("refresh").contains(screen.getString(R.string.settings_custom)));
         assertTrue(screen.findViewById(R.id.host_profile_save).performClick());
         assertEquals(Integer.valueOf(6000), HostStreamProfile.load(app, PC).refreshRateX100);
@@ -233,7 +237,8 @@ public class ScopedStreamSettingsTest {
         assertTrue("color controls stay together", position("yuv444") >= 0);
         assertEquals(-1, position("sharpness"));
         click("more_video");
-        assertFalse(((Preference) list.getItemAtPosition(position("sharpness"))).isEnabled());
+        assertTrue(position("upscaling") >= 0);
+        assertEquals("it belongs to an upscaler that sharpens", -1, position("sharpness"));
         choose(editor("yuv444"), 2);
         click("more_video");
         bind();
@@ -268,6 +273,30 @@ public class ScopedStreamSettingsTest {
         assertNull(HostStreamProfile.load(app, PC));
     }
 
+    /** A row that does nothing with the values in effect leaves; a value chosen here keeps its row. */
+    @Test @Config(qualifiers = "en-w720dp-h812dp-port-night-mdpi")
+    public void rowsComeAndGoWithWhatTheyBelongTo() {
+        open(pc());
+        click("more_video");
+        assertEquals(-1, position("sharpness"));
+        screen.overrides = HostStreamProfile.deserialize("v2;upscaling=FSR1");
+        update();
+        assertTrue(position("sharpness") >= 0);
+        screen.overrides = HostStreamProfile.deserialize("v2;upscaling=FSR1;vulkan_render=true");
+        update();
+        assertEquals(-1, position("sharpness"));
+        assertTrue("chosen here", position("upscaling") >= 0);
+        screen.overrides = HostStreamProfile.deserialize("v2;vulkan_render=true");
+        update();
+        assertEquals(-1, position("upscaling"));
+    }
+
+    private void update() {
+        ((HostStreamSettings.SettingsFragment) screen.getFragmentManager()
+                .findFragmentById(R.id.host_profile_settings)).updateSummaries();
+        bind();
+    }
+
     @Test @Config(qualifiers = "ja-w960dp-h540dp-land-television-night-xhdpi")
     public void remoteCanUnfoldAndReturnToTheSameProfileRow() throws IOException {
         String id = StreamProfiles.create(app, "Cinema", HostStreamProfile.deserialize("v2;bitrate=20000"));
@@ -281,12 +310,12 @@ public class ScopedStreamSettingsTest {
         capture("tv-profile", null);
         TvScreensPreviewTest.key(screen, KeyEvent.KEYCODE_DPAD_CENTER);
         bind();
-        assertTrue(position("sharpness") >= 0);
+        assertTrue(position("upscaling") >= 0);
         capture("tv-expanded", null);
         assertEquals(position("more_video"), list.getSelectedItemPosition());
         TvScreensPreviewTest.key(screen, KeyEvent.KEYCODE_DPAD_CENTER);
         bind();
-        assertEquals(-1, position("sharpness"));
+        assertEquals(-1, position("upscaling"));
         assertEquals(position("more_video"), list.getSelectedItemPosition());
         list.setSelection(position("refresh"));
         bind();
@@ -314,6 +343,47 @@ public class ScopedStreamSettingsTest {
         assertTrue(screen.findViewById(R.id.host_profile_save).isShown());
         assertTrue(row("resolution").isShown());
         capture("landscape-large-video", null);
+    }
+
+    @Test
+    public void aPcsBitrateEndsWhereItsCodecEndsAndKeepsAHigherOneForPyroWave() {
+        HostStreamProfile own = new HostStreamProfile();
+        own.codec = PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
+        own.bitrate = 5_000_000;
+        own.save(app, PC);
+        open(pc());
+        assertTrue(value("bitrate"), value("bitrate").startsWith("5000 Mbps"));
+        AlertDialog bitrate = editor("bitrate");
+        assertEquals(screen.getString(R.string.host_profile_invalid_bitrate, 8000), refused(bitrate, "8000.5"));
+        bitrate.dismiss();
+
+        screen.overrides.codec = PreferenceConfiguration.FormatOption.FORCE_HEVC;
+        ((HostStreamSettings.SettingsFragment) screen.getFragmentManager().findFragmentById(R.id.host_profile_settings)).updateSummaries();
+        bind();
+        assertTrue(value("bitrate"), value("bitrate").startsWith("2000 Mbps"));
+        bitrate = editor("bitrate");
+        EditText text = bitrate.findViewById(R.id.host_profile_field_primary);
+        assertEquals("2000", text.getText().toString());
+        assertEquals(screen.getString(R.string.host_profile_invalid_bitrate, 2000), refused(bitrate, "5000"));
+        // Left at the number it showed, nothing was chosen. Any other number counts.
+        text.setText("2000");
+        bitrate.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        assertEquals(Integer.valueOf(5_000_000), screen.overrides.bitrate);
+        bitrate = editor("bitrate");
+        ((EditText) bitrate.findViewById(R.id.host_profile_field_primary)).setText("1500");
+        bitrate.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        assertEquals(Integer.valueOf(1_500_000), screen.overrides.bitrate);
+    }
+
+    /** What the editor answers to {@code mbps}, which it does not take. */
+    private static String refused(AlertDialog editor, String mbps) {
+        EditText field = editor.findViewById(R.id.host_profile_field_primary);
+        field.setText(mbps);
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        assertTrue(editor.isShowing());
+        android.view.ViewParent layout = field.getParent();
+        while (!(layout instanceof com.google.android.material.textfield.TextInputLayout)) layout = layout.getParent();
+        return String.valueOf(((com.google.android.material.textfield.TextInputLayout) layout).getError());
     }
 
     @Test @Config(qualifiers = "en-w412dp-h915dp-port-notnight-mdpi")
@@ -389,7 +459,7 @@ public class ScopedStreamSettingsTest {
         AlertDialog choices = editor("refresh");
         capture("fold-large-fps", choices);
         assertTrue(choices.getListView().getItemAtPosition(0).toString().contains(screen.getString(R.string.layers_from_pc)));
-        choose(choices, "59.94 FPS");
+        choose(choices, "59.94 fps");
         capture("fold-large-draft", null);
         assertTrue(value("refresh").contains(screen.getString(R.string.settings_custom)));
         assertTrue(screen.findViewById(R.id.host_profile_save).isShown());

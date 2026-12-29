@@ -18,13 +18,13 @@ import com.limelight.computers.GameAction;
 import com.limelight.console.HomeView;
 import com.limelight.ui.GlassForm;
 import com.limelight.console.LibraryOrder;
+import com.limelight.grid.assets.ArtMemory;
 import com.limelight.grid.assets.CachedAppAssetLoader;
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.MemoryAssetLoader;
 import com.limelight.grid.assets.NetworkAssetLoader;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
-import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -53,18 +53,16 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
             Comparator.comparing((AppView.AppObject app) -> !app.isRunning)
                     .thenComparing((lhs, rhs) -> lhs.app.compareForDisplay(rhs.app));
     /** The covers that step back while one has the selection. */
-    private final com.limelight.ui.CoverCard.Group coverGroup = new com.limelight.ui.CoverCard.Group();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private ComputerDetails computer;
     private final String uniqueId;
     private boolean showHiddenApps;
-    private boolean smallCards;
+    private LibraryView view;
     private String searchQuery = "";
     private double scalingDivisor = 1.0;
 
     private CachedAppAssetLoader loader;
-    private java.util.function.Consumer<NvApp> artListener;
     private Set<Integer> hiddenAppIds = new HashSet<>();
     private ArrayList<AppView.AppObject> allApps = new ArrayList<>();
     private boolean hostSorted = true;
@@ -76,14 +74,15 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     private java.util.Map<Integer, Long> lastPlayed = Collections.emptyMap();
     private java.util.Map<Integer, Long> playtimeMinutes = Collections.emptyMap();
 
-    public AppGridAdapter(Context context, PreferenceConfiguration prefs, ComputerDetails computer, String uniqueId, boolean showHiddenApps) {
-        super(context, getLayoutIdForPreferences(prefs));
+    public AppGridAdapter(Context context, ComputerDetails computer, String uniqueId, boolean showHiddenApps) {
+        super(context, layoutOf(LibraryView.read(context)));
 
         this.computer = computer;
         this.uniqueId = uniqueId;
         this.showHiddenApps = showHiddenApps;
 
-        updateLayoutWithPreferences(context, prefs);
+        view = LibraryView.read(context);
+        updateLayout(context);
     }
 
     public void updateHiddenApps(Set<Integer> newHiddenAppIds, boolean hideImmediately) {
@@ -137,26 +136,27 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
                 (searchQuery.isEmpty() || normalizedTitle(app.app.getAppName()).contains(searchQuery));
     }
 
-    private static int getLayoutIdForPreferences(PreferenceConfiguration prefs) {
-        if (prefs.smallIconMode) {
-            return R.layout.app_grid_item_small;
-        }
-        else {
-            return R.layout.app_grid_item;
-        }
+    private static int layoutOf(LibraryView view) {
+        return view.size == HomeView.Size.SMALL ? R.layout.app_grid_item_small : R.layout.app_grid_item;
     }
 
-    public void updateLayoutWithPreferences(Context context, PreferenceConfiguration prefs) {
-        int dpi = context.getResources().getDisplayMetrics().densityDpi;
-        int dp;
+    /** The layout and size chosen for every PC's list ({@link LibraryView}); the list shows them at once. */
+    public void setView(LibraryView next) {
+        boolean lines = showsRows();
+        boolean resized = next.size != view.size;
+        view = next;
+        if (resized) updateLayout(context);
+        // A cover's height is set as it is bound: a card kept from the other size would keep that one's.
+        if (resized || showsRows() != lines) notifyDataSetChanged();
+    }
 
-        if (prefs.smallIconMode) {
-            dp = SMALL_WIDTH_DP;
-        }
-        else {
-            dp = LARGE_WIDTH_DP;
-        }
-        smallCards = prefs.smallIconMode;
+    public LibraryView view() {
+        return view;
+    }
+
+    public void updateLayout(Context context) {
+        int dpi = context.getResources().getDisplayMetrics().densityDpi;
+        int dp = view.size == HomeView.Size.SMALL ? SMALL_WIDTH_DP : LARGE_WIDTH_DP;
 
         double scalingDivisor = ART_WIDTH_PX / (dp * (dpi / 160.0));
         if (scalingDivisor < 1.0) {
@@ -169,7 +169,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         rebuildLoader();
 
         // This will trigger the view to reload with the new layout
-        setLayoutId(getLayoutIdForPreferences(prefs));
+        setLayoutId(layoutOf(view));
     }
 
     /** Refreshes the bound PC details and recreates the asset loader when its reachability endpoint changes. */
@@ -194,30 +194,13 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
             loader.shutdown();
         }
 
+        ArtMemory.watch(context);
         this.loader = new CachedAppAssetLoader(computer, scalingDivisor,
                 new NetworkAssetLoader(context, uniqueId),
                 new MemoryAssetLoader(),
                 new DiskAssetLoader(context),
                 // Without artwork the tile shows its title on the cover's own surface.
                 Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888));
-
-        loader.setArtListener(artListener);
-    }
-
-    /** Told on the main thread when a game's cover has just been loaded, or found to be missing, so a backdrop built without it can be built again. */
-    public void setArtListener(java.util.function.Consumer<NvApp> listener) {
-        artListener = listener;
-        if (loader != null) loader.setArtListener(listener);
-    }
-
-    /** True when the game has no art to wait for: it was looked for on disk and on the host and is not there. */
-    public boolean lacksArt(AppView.AppObject app) {
-        return loader != null && loader.hasNoArt(app.app);
-    }
-
-    /** The game's decoded cover if it is in memory, else null. */
-    public Bitmap coverOf(AppView.AppObject app) {
-        return loader == null ? null : loader.peekCover(app.app);
     }
 
     public void cancelQueuedOperations() {
@@ -228,7 +211,6 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     /** Tears down worker pools owned by this adapter when its Activity is destroyed. */
     public void destroy() {
-        artListener = null;
         if (loader != null) {
             loader.shutdown();
         }
@@ -400,16 +382,13 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         hostSorted = true;
     }
 
-    /** A search must not turn a poster wall into a list under the pointer. Use the original
-     * library size, and give large text a full row regardless of the number of games. */
+    /** Whether the games stand as lines ({@link LibraryView#lines}). A search must not turn a poster wall into a list under the
+     * pointer: the whole library counts, not what was found in it. */
     public boolean showsRows() {
-        if (context.getResources().getConfiguration().fontScale > 1.3f) return true;
-        if (searchQuery.isEmpty()) return getCount() <= 6;
-        // Avoid walking a whole catalogue while binding each search result.
-        if (showHiddenApps || hiddenAppIds.isEmpty()) return allApps.size() <= 6;
-        int visible = 0;
-        for (AppView.AppObject app : allApps) if (!app.isHidden && ++visible > 6) return false;
-        return true;
+        // Asked for every card: the whole catalogue is not walked for each search result while nothing is hidden.
+        int games = searchQuery.isEmpty() ? getCount()
+                : showHiddenApps || hiddenAppIds.isEmpty() ? allApps.size() : getLibraryCount();
+        return view.lines(games, context.getResources().getConfiguration().fontScale);
     }
 
     public int rowColumns(float widthDp) {
@@ -423,30 +402,18 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         return showsRows() ? R.layout.app_grid_item_row : super.itemLayout();
     }
 
-    // GridView holds on to scrap when a poll crosses the row/poster threshold.
-    @Override public int getViewTypeCount() { return 2; }
-    @Override public int getItemViewType(int position) { return showsRows() ? 1 : 0; }
+    // GridView holds on to scrap when a poll crosses the row/poster threshold, or a choice changes the cards.
+    @Override public int getViewTypeCount() { return 3; }
+    @Override public int getItemViewType(int position) {
+        return showsRows() ? 1 : view.size == HomeView.Size.SMALL ? 2 : 0;
+    }
 
-    /** The loader supplies the full title whenever an image is unavailable. The row already
-     * names the item beside it, so the cover shows just its initial, including combining marks. */
-    private static final android.text.method.TransformationMethod INITIAL =
-            new android.text.method.SingleLineTransformationMethod() {
-        @Override public CharSequence getTransformation(CharSequence source, View view) {
-            String name = source == null ? "" : source.toString().trim();
-            if (name.isEmpty()) return "";
-            java.text.BreakIterator letters = java.text.BreakIterator.getCharacterInstance();
-            letters.setText(name);
-            return name.substring(0, letters.next());
-        }
-    };
-
-    private void bindRow(View card, TextView label, TextView title, AppView.AppObject obj, int roleLabel) {
-        if (label.getTransformationMethod() != INITIAL) label.setTransformationMethod(INITIAL);
+    private void bindRow(View card, TextView title, AppView.AppObject obj, int roleLabel) {
         title.setText(obj.app.getAppName());
         boolean tv = GlassForm.of(context) == GlassForm.TELEVISION;
         float dp = context.getResources().getDisplayMetrics().density;
         boolean largeType = context.getResources().getConfiguration().fontScale > 1.3f;
-        int art = tv ? 96 : largeType ? 56 : smallCards ? 72 : 88;
+        int art = tv ? 96 : largeType ? 56 : view.size == HomeView.Size.SMALL ? 72 : 88;
         View thumbnail = card.findViewById(R.id.library_thumbnail);
         ViewGroup.LayoutParams media = thumbnail.getLayoutParams();
         media.width = Math.round(art * dp);
@@ -487,11 +454,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         // Let the cached asset loader handle it
         loader.populateImageView(obj.app, imgView, txtView);
 
-        if (parentView instanceof com.limelight.ui.GridCover) {
-            com.limelight.ui.GridCover cover = (com.limelight.ui.GridCover) parentView;
-            cover.setGroup(coverGroup);
-            cover.reset();
-        }
+        if (parentView instanceof com.limelight.ui.GridCover) ((com.limelight.ui.GridCover) parentView).reset();
         // A hidden game, shown on request, stands back.
         float art = obj.isHidden ? HIDDEN_ALPHA : 1f;
         imgView.setAlpha(art);
@@ -499,17 +462,23 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
         TextView roleView = parentView.findViewById(R.id.grid_role);
         TextView title = parentView.findViewById(R.id.library_item_title);
+        TextView name = parentView.findViewById(R.id.grid_name);
+        if (name != null) {
+            name.setText(obj.app.getAppName());
+            name.setVisibility(GlassForm.of(context) == GlassForm.TELEVISION ? View.GONE : View.VISIBLE);
+            name.setAlpha(art);
+        }
         NvApp.Role role = obj.app.getRole();
         int roleLabel = roleLabel(obj.app);
         if (title != null) {
-            bindRow(parentView, txtView, title, obj, roleLabel);
+            bindRow(parentView, title, obj, roleLabel);
             roleView.setCompoundDrawableTintList(roleView.getTextColors());
         }
         roleView.setVisibility(roleLabel == 0 ? View.GONE : View.VISIBLE);
         if (roleLabel != 0) {
             roleView.setText(roleLabel);
             setIcon(roleView, role == NvApp.Role.REMOTE_MONITOR ? R.drawable.ic_remote_monitor : R.drawable.ic_input_only,
-                    title != null ? 16 : smallCards ? 10 : 12);
+                    title != null ? 16 : view.size == HomeView.Size.SMALL ? 10 : 12);
         }
 
         parentView.setActivated(obj.isRunning);

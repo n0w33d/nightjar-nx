@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from joemossjr16/artemis-android-pyrowave 387d3a5c.
+// Modified 2026-12-26 for RamazanKara/Rubylight to report the first picture without blocking submission.
+// Modified 2026-12-28 for RamazanKara/Rubylight to retire direct draws without waiting on the window.
 // PyroWave frame/chunk submission, decode worker, present worker and draw command recording.
 
 #include "pyrowave_renderer_internal.h"
@@ -139,6 +141,7 @@ int Renderer::reserveDecodeSlot() {
     return schedule.reserve([this](int index) {
         const VkResult status = vk.GetFenceStatus(device, slots[index].drawFence);
         if (status == VK_NOT_READY) return false;
+        if (generation && generation->reads[size_t(index)].load(std::memory_order_acquire) != 0) return false;
         if (status != VK_SUCCESS) {
             check(status, "draw fence status");
             failed = true;
@@ -216,7 +219,9 @@ bool Renderer::decodeFrame(int index, int64_t ptsUs, int64_t hostPresentationTim
     pyrowave_result result;
     {
         SubmissionDiagnostics::Stage timing(submissionDiagnostics, SubmissionDiagnostics::SDK);
-        result = pyrowave_decoder_decode_gpu_buffer(decoder, nullptr, &release, &buffers);
+        result = reuseFragmentViews ?
+            pyrowave_decoder_decode_renderer_slot(decoder, unsigned(index), &release, &buffers) :
+            pyrowave_decoder_decode_gpu_buffer(decoder, nullptr, &release, &buffers);
     }
     if (result != PYROWAVE_SUCCESS) {
         LOGE("pyrowave_decoder_decode_gpu_buffer failed: %d", result);
@@ -244,6 +249,7 @@ void Renderer::stopWorkers() {
     decodeReady.notify_all();
     slotReady.notify_all();
     stopCv.notify_all();
+    belowCv.notify_all();
     if (completer.joinable()) completer.join();
     if (presenter.joinable()) presenter.join();
     // Completed frames can still be waiting for the presenter when stop
@@ -308,20 +314,34 @@ void Renderer::presentLoop() {
         int index = -1;
         int64_t redrawVsyncNs = 0;
         bool lutPendingOnly = false;
+        bool lensRedraw = false;
+        uint32_t below = 0;
+        bool belowNew = false;
+        PyroWaveFill fill;
         {
             std::unique_lock<std::mutex> lock(slotMutex);
             const auto woken = [this] {
-                return stopPresenter || failed || schedule.ready() >= 0 || pendingLut.hasUpdate;
+                return stopPresenter || failed || schedule.ready() >= 0 || pendingLut.hasUpdate ||
+                       belowAsked != belowAnswered;
             };
-            if (schedule.held() >= 0 && warpRedraws() && warpWantsVsync()) {
+            const bool redraws = schedule.held() >= 0 && warpRedraws();
+            if (redraws && generation) fill = genNext(nowNs());
+            if (redraws && (warpWantsVsync() || fill.shownNs != 0)) {
                 // Frame Warp: until a new picture, the one on screen may be drawn again at
-                // the next vsync (redrawSlot())
-                redrawVsyncNs = waitForPictureOrVsync(lock, woken);
+                // the next vsync (redrawSlot()). Frame generation: moved on for its next refresh.
+                int64_t untilNs = warpWantsVsync() ? nextWarpVsync(nowNs()) : fill.wakeNs;
+                if (fill.shownNs != 0 && fill.wakeNs <= untilNs) untilNs = fill.wakeNs;
+                else fill = {};
+                redrawVsyncNs = waitForPictureOrVsync(lock, woken, untilNs);
+                // The next real picture's own refresh: one that is being decoded may still make it
+                if (redrawVsyncNs != 0 && fill.waitNs != 0 && schedule.inFlight() > 0) {
+                    redrawVsyncNs = waitForPictureOrVsync(lock, woken, fill.waitNs);
+                }
             } else {
                 // Display times of shown frames arrive a little after their present; keep
                 // asking for them while the stream is still (as during the latency test),
                 // once per refresh: a time exists only after the display showed the frame.
-                while (!pendingPresents.empty() && !woken()) {
+                while (timesPending() && !woken() && !lensPending()) {
                     const int64_t waitNs = presentPoll.waitNs(nowNs(), driverRefreshPeriodNs);
                     if (waitNs > 0 &&
                         slotReady.wait_for(lock, std::chrono::nanoseconds(waitNs), woken)) break;
@@ -329,23 +349,64 @@ void Renderer::presentLoop() {
                     pollRenderedFrames();
                     lock.lock();
                 }
-                slotReady.wait(lock, woken);
+                slotReady.wait(lock, [this, &woken] { return woken() || lensPending(); });
+                // The lens moved over a picture that may be standing still: it is drawn again once
+                // no new one came for a while, which would have brought the change along
+                while (!woken() && lensPending() && !lensRedraw) {
+                    const int64_t waitNs = lensRedrawInNs();
+                    if (waitNs <= 0) lensRedraw = true;
+                    else slotReady.wait_for(lock, std::chrono::nanoseconds(waitNs), woken);
+                }
             }
             if (stopPresenter || failed) return;
             if (redrawVsyncNs != 0) {
                 index = schedule.beginRedraw();
+            } else if (belowAsked != belowAnswered) {
+                // The picture on the layer once more, or while others keep coming the next one instead
+                below = belowAsked;
+                belowNew = schedule.ready() >= 0;
+                if (!belowNew) {
+                    if (schedule.held() < 0) schedule.hold(shownSlot);
+                    index = schedule.beginRedraw();
+                    if (index < 0 && schedule.inFlight() > 0) {
+                        // Its planes are being decoded into already: the picture that comes of it goes there
+                        slotReady.wait_for(lock, std::chrono::milliseconds(100),
+                                           [this] { return stopPresenter || failed || schedule.ready() >= 0; });
+                        if (stopPresenter || failed) return;
+                        belowNew = schedule.ready() >= 0;
+                    }
+                }
+                if (belowNew) index = schedule.beginPresent();
             } else if (schedule.ready() >= 0) {
                 index = schedule.beginPresent();
             } else if (pendingLut.hasUpdate) {
                 lutPendingOnly = true;
+            } else if (lensRedraw) {
+                lensTriedNs = nowNs();
+                if (schedule.held() < 0) schedule.hold(shownSlot);
+                index = schedule.beginRedraw();
             }
-            if (index < 0 && !lutPendingOnly) continue;
+            if (index < 0 && !lutPendingOnly && below == 0) continue;
+        }
+        bool ok = true;
+        if (below != 0) {
+            const bool drawn = index >= 0 && drawBelow(index, belowNew, &ok);
+            // What went into the window is not on the layer yet: it is drawn there too, unless a new
+            // picture comes first
+            if (directScreen.shown()) drawAgain = true;
+            std::lock_guard<std::mutex> lock(slotMutex);
+            belowAnswered = below;
+            belowDrawn = drawn;
+            belowCv.notify_all();
         }
         if (lutPendingOnly) {
-            applyPendingLut();
+            if (applyPendingLut()) drawAgain = true;
             continue;
         }
-        const bool ok = redrawVsyncNs != 0 ? redrawSlot(index, redrawVsyncNs) : presentSlot(index);
+        if (below == 0) {
+            ok = redrawVsyncNs != 0 ? (fill.shownNs != 0 ? genFill(index, fill) : redrawSlot(index, redrawVsyncNs))
+                    : lensRedraw ? presentAgain(index, warpApi.load(std::memory_order_acquire)) : presentSlot(index);
+        }
         {
             std::lock_guard<std::mutex> lock(slotMutex);
             schedule.finishPresent();
@@ -365,6 +426,12 @@ void Renderer::presentLoop() {
 // ImageHold owns the acquire fence. Once the shared image is on screen there is
 // no new acquire, but Android may still retire the surface between two draws.
 PyroAcquire Renderer::takeDrawImage(uint32_t *imageIndex, uint64_t timeoutNs) {
+    if (directWanted()) {
+        const int64_t now = nowNs();
+        if (directScreen.take(now)) return PyroAcquire::READY;
+        if (!directScreen.stuck(now)) return PyroAcquire::NOT_READY;  // The next picture replaces this one
+        directScreen.giveUp("the compositor returned no buffer");
+    }
     if (sharedPresented) {
         *imageIndex = 0;
         const VkResult status = vk.GetSwapchainStatusKHR(device, swapchain);
@@ -381,7 +448,8 @@ PyroAcquire Renderer::takeDrawImage(uint32_t *imageIndex, uint64_t timeoutNs) {
 // Both new pictures and Frame Warp redraws wait for the decoder and signal the
 // slot fence. Only draws with a matching present may signal a binary semaphore.
 bool Renderer::submitDraw(Slot &slot, uint32_t imageIndex, VkPresentTimeGOOGLE &presentTime,
-                          VkResult &presented, int64_t *submittedNs, int64_t *releasedNs) {
+                          VkResult &presented, int64_t targetNs, int64_t *submittedNs, int64_t *releasedNs) {
+    const bool direct = directScreen.drawing();
     const uint32_t signalCount = sharedPresented ? 0 : 1;
     VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     timelineInfo.waitSemaphoreValueCount = 1;
@@ -400,7 +468,10 @@ bool Renderer::submitDraw(Slot &slot, uint32_t imageIndex, VkPresentTimeGOOGLE &
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &slot.drawCommandBuffer;
     submitInfo.signalSemaphoreCount = signalCount;
-    submitInfo.pSignalSemaphores = &renderDone[imageIndex];
+    submitInfo.pSignalSemaphores = direct ? directScreen.drawn() : &renderDone[imageIndex];
+    // reserveDecodeSlot() or presentAgain() saw the previous draw complete before recordDraw().
+    // Its use of the layer ends here even if this same slot now draws into the window.
+    slot.directDraw = false;
     if (!check(vk.ResetFences(device, 1, &slot.drawFence), "reset draw fence")) return false;
     VkPresentInfoKHR presentInfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     presentInfo.waitSemaphoreCount = 1;
@@ -409,20 +480,110 @@ bool Renderer::submitDraw(Slot &slot, uint32_t imageIndex, VkPresentTimeGOOGLE &
     presentInfo.pSwapchains = &swapchain;
     presentInfo.pImageIndices = &imageIndex;
     VkPresentTimesInfoGOOGLE presentTimes = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
-    if (displayTimingSupported) {
+    if (displayTimingSupported && !direct) {
         if (++nextPresentId == 0) ++nextPresentId;
         presentTime.presentID = nextPresentId;
         presentTimes.swapchainCount = 1;
         presentTimes.pTimes = &presentTime;
         presentInfo.pNext = &presentTimes;
     }
-    std::lock_guard<std::mutex> lock(queueCount == 2 ? renderQueueMutex : decodeQueueMutex);
-    if (submittedNs) *submittedNs = nowNs();
-    if (!check(vk.QueueSubmit(queue, 1, &submitInfo, slot.drawFence), "vkQueueSubmit")) return false;
-    if (releasedNs) *releasedNs = nowNs();
-    presented = sharedPresented ? VK_SUCCESS : vk.QueuePresentKHR(queue, &presentInfo);
-    if (frontBuffer && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) sharedPresented = true;
+    int64_t handedNs;
+    {
+        std::lock_guard<std::mutex> lock(queueCount == 2 ? renderQueueMutex : decodeQueueMutex);
+        if (submittedNs) *submittedNs = nowNs();
+        if (!check(vk.QueueSubmit(queue, 1, &submitInfo, slot.drawFence), "vkQueueSubmit")) return false;
+        handedNs = nowNs();
+        if (releasedNs) *releasedNs = handedNs;
+        if (!direct) presented = sharedPresented ? VK_SUCCESS : vk.QueuePresentKHR(queue, &presentInfo);
+    }
+    if (direct) {
+        slot.directDraw = true;  // Submitted even if show() cannot hand it to the compositor.
+        // Only a new picture asks for the time it was handed over; a redraw has none to report
+        const DirectScreen::Picture picture = {releasedNs ? slot.ptsUs : 0, slot.completedNs, handedNs, targetNs};
+        const bool described = hdr && !hlg && hdrMetadata.maxLuminance > 0;
+        // Refused, the swapchain is made anew and shows the next picture
+        presented = directScreen.show(picture, int64_t(presentTime.desiredPresentTime),
+                                      {pyroWindowDataspace(hdr, hlg), described ? &hdrMetadata : nullptr})
+                ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
+        return true;
+    }
+    if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) {
+        if (frontBuffer) sharedPresented = true;
+        swapchainShown();
+    }
     return true;
+}
+
+// Predicted and shifted pictures stay with the swapchain, paced as with the setting off. Present thread only.
+bool Renderer::directPossible() const {
+    return directScreen.usable() && !frontBuffer && generation == nullptr &&
+           warpApi.load(std::memory_order_acquire) == nullptr;
+}
+
+// Not while the swapchain's queue is the better way.
+bool Renderer::directAllowed() const {
+    return directPossible() && (directAtOnce || presentTiming.layerBetter());
+}
+
+// The layer takes over once the swapchain has shown a few pictures.
+bool Renderer::directWanted() const {
+    return directAllowed() && directScreen.prepared() && !belowNow &&
+           swapchainPictures >= DirectScreen::PICTURES_BEFORE;
+}
+
+// Whether the picture about to be drawn is kept to its refresh (PyroWavePresentTiming::planHeld()).
+// Only on the layer, and not with Ultra low latency: the swapchain's queue is paced as with the setting off.
+bool Renderer::holdsRefreshes() const { return directScreen.drawing() && !directAtOnce; }
+
+// The swapchain has a picture on its way to the display.
+void Renderer::swapchainShown() {
+    if (belowNow) {
+        belowPresented = true;
+        return;
+    }
+    // What it shows is on the display before the layer above goes
+    if (directScreen.shown()) directScreen.leave(nowNs() + 3 * presentTiming.periodNs());
+    if (directScreen.leftImages() && pyroDirectDrawsDone(slots, [this](VkFence fence) {
+        return checkDrawFence(vk.GetFenceStatus(device, fence));
+    })) directScreen.dropImages();
+    if (!directAllowed()) return;
+    if (++swapchainPictures > DirectScreen::PICTURES_BEFORE - DirectScreen::Buffers::FIRST && !directScreen.prepared()) {
+        directScreen.prepare(device, queueFamily, window, swapchainFormat, swapchainExtent, displayExtent,
+                             rotationQuarterTurns);
+    }
+}
+
+// Any thread but the present one.
+bool Renderer::pictureInWindow() {
+    if (!directScreen.shown()) return true;
+    std::unique_lock<std::mutex> lock(slotMutex);
+    if (stopPresenter || failed) return false;
+    const uint32_t ask = ++belowAsked;
+    slotReady.notify_one();
+    const bool answered = belowCv.wait_for(lock, std::chrono::milliseconds(300), [this, ask] {
+        return stopPresenter || failed || int32_t(belowAnswered - ask) >= 0;
+    });
+    return answered && belowDrawn && int32_t(belowAnswered - ask) >= 0;
+}
+
+// The picture on the layer once more, or `fresh` the next new one, into the window below it. `ok`: presentSlot()'s answer.
+bool Renderer::drawBelow(int index, bool fresh, bool *ok) {
+    if (fresh) {
+        belowNow = directScreen.shown();
+        belowPresented = !belowNow;
+        *ok = presentSlot(index);
+        belowNow = false;
+        return *ok && belowPresented;
+    }
+    if (!directScreen.shown()) return true;
+    if (!check(vk.WaitForFences(device, 1, &slots[index].drawFence, VK_TRUE, ACQUIRE_TIMEOUT_NS), "draw below the layer")) {
+        return false;
+    }
+    belowNow = true;
+    belowPresented = false;
+    const bool again = presentAgain(index, nullptr);
+    belowNow = false;
+    return again && belowPresented;
 }
 
 // Runs on the present thread, which owns the swapchain.
@@ -439,7 +600,7 @@ bool Renderer::presentSlot(int index) {
             return true;
         }
     }
-    if (displayTimingSupported) pollRenderedFrames();
+    if (timesPending()) pollRenderedFrames();
     if (needsDisplayClock()) refreshDisplayClock();
     uint32_t imageIndex = 0;
     const uint64_t beforeAcquire = nowUs();
@@ -457,6 +618,10 @@ bool Renderer::presentSlot(int index) {
         return false;
     }
     const uint64_t afterAcquire = nowUs();
+    const bool direct = directScreen.drawing();
+    // A picture for the window below the layer keeps its turn among the layer's
+    if (!belowNow) presentTiming.holdRefreshes(holdsRefreshes());
+    presentTiming.queuePlainly(!direct && directPossible());
 
     // Immediate and Balanced modes keep the freshest output (Balanced then paces it on the vsync
     // grid with zero cushion). In-order paced modes (CapFps, Smoothness, HostTimes) retain the
@@ -480,7 +645,15 @@ bool Renderer::presentSlot(int index) {
     // Frame Warp once enableFrameWarp() published it: its pipelines, and the shift below
     const FrameWarpApi *warp = warpApi.load(std::memory_order_acquire);
     int32_t warpMask = FrameWarpCells::kEmpty;
-    if (!recordDraw(index, imageIndex, warp, &warpMask)) return false;
+    float genPhase = 0.0f;
+    bool sentAgain = false;
+    if (generation && timing.paced) {
+        genPhase = genSentAgain(timing.targetNs, &sentAgain);
+        // Its draw then reads what theirs may have to record first
+        if (sentAgain && !genFillBefore(timing.targetNs, timing.submitNs)) return false;
+    }
+    if (!recordDraw(index, imageIndex, warp, &warpMask, generation ? &genPhase : nullptr)) return false;
+    if (generation && !sentAgain && timing.paced && !genFillBefore(timing.targetNs, timing.submitNs)) return false;
     // Acquire and record before waiting so that work does not consume the learned
     // compositor lead. The wait releases slotMutex; decoding can keep progressing.
     {
@@ -502,23 +675,29 @@ bool Renderer::presentSlot(int index) {
     frameWarpStill(warpOut);
     int32_t warpCode = FRAME_WARP_INACTIVE;
     uint32_t warpSeq = 0;
-    if (warp != nullptr) warpCode = setWarpShift(index, warp, warpMask, warpOut, &warpSeq);
+    bool warpLeads = false;
+    if (warp != nullptr) warpCode = setWarpShift(index, warp, warpMask, warpOut, &warpSeq, &warpLeads);
 
     VkPresentTimeGOOGLE presentTime = {0, uint64_t(timing.desiredPresentNs)};
     VkResult presented;
     int64_t submittedNs = 0, releasedNs;
-    if (!submitDraw(slot, imageIndex, presentTime, presented,
+    if (!submitDraw(slot, imageIndex, presentTime, presented, timing.targetNs,
                     displayTimingSupported ? &submittedNs : nullptr, &releasedNs)) return false;
     const int64_t ptsUs = slot.ptsUs;
     const bool shown = presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR;
     if (warp != nullptr) {
         warpSlots[index].generation = warpSlots[index].writing;
-        if (shown) warpShown(index, warpOut, warpCode, warpSeq, timing.paced ? timing.targetNs : 0, true);
+        if (shown) warpShown(index, warpOut, warpCode, warpSeq, timing.paced ? timing.targetNs : 0, true, warpLeads);
     }
     pushRelease(ptsUs, shown ? releasedNs : 0, shown);
-    if (shown) checkHlgWindow();
+    if (shown) {
+        pictureShown.store(true, std::memory_order_relaxed);
+        shownSlot = index;
+        shownPictureNs = nowNs();
+        checkHlgWindow();
+    }
     uint64_t frameEnd = nowUs();
-    if (displayTimingSupported && shown) {
+    if (displayTimingSupported && shown && !direct) {
         if (pendingPresents.size() == 8192) pendingPresents.pop_front();
         pendingPresents.push_back({presentTime.presentID, ptsUs, frameEnd,
                                   submissionDiagnostics.isEnabled() ? slot.completedNs : 0,
@@ -527,6 +706,13 @@ bool Renderer::presentSlot(int index) {
     }
     // No poll here: this frame's own time cannot exist yet, and the next present (or the
     // idle wait) asks once for every time that has come by then.
+
+    if (generation && shown) {
+        genPicture(index, timing.paced ? timing.targetNs : 0, sentAgain);
+        generation->schedule.onDrawn(genPhase);
+        std::lock_guard<std::mutex> lock(slotMutex);
+        schedule.hold(index);
+    }
 
     presentStats.frames++;
     presentStats.acquireWaitUs += afterAcquire - beforeAcquire;
@@ -541,7 +727,7 @@ bool Renderer::presentSlot(int index) {
     if (surfaceSizeChanged(frameEnd)) {
         return recreateSwapchain();
     }
-    if (shown && preacquireImages) {
+    if (shown && preacquireImages && !direct) {
         // Only an image free now: the next frame's own acquire waits if none is.
         imageHold.preacquire([this](uint32_t *image) { return acquireImage(image, 0); });
     }
@@ -552,13 +738,18 @@ bool Renderer::presentSlot(int index) {
 // redrawSlot(); the slot's draw fence has signalled. With Frame Warp (`warp`), its pipelines,
 // which also read the slot's HUD mask and shift (set 1); `warpMask` gets the mask generation
 // the draw reads.
-bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *warp, int32_t *warpMask) {
+// With `genPhase`, a draw moved on by that many periods (genBegin()): of the picture on screen, or
+// the first of one the PC sent again. It becomes 0 when that could not be done.
+bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *warp, int32_t *warpMask,
+                          float *genPhase) {
     Slot &slot = slots[index];
     VkCommandBuffer cmd = slot.drawCommandBuffer;
     VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (!check(vk.ResetCommandBuffer(cmd, 0), "reset render command buffer") ||
         !check(vk.BeginCommandBuffer(cmd, &beginInfo), "begin render command buffer")) return false;
+    const bool direct = directScreen.drawing();
+    if (direct) directScreen.beginDraw(cmd);
     if (frontBuffer && !sharedPresented) {
         beginSharedPresent(vk.CmdPipelineBarrier, cmd, swapchainImages[imageIndex]);
     }
@@ -576,8 +767,8 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
     VkClearValue clear = {};
     clear.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
     VkRenderPassBeginInfo rpBegin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    rpBegin.renderPass = renderPass;
-    rpBegin.framebuffer = framebuffers[imageIndex];
+    rpBegin.renderPass = direct ? directScreen.renderPass() : renderPass;
+    rpBegin.framebuffer = direct ? directScreen.framebuffer() : framebuffers[imageIndex];
     rpBegin.renderArea = {{0, 0}, swapchainExtent};
     rpBegin.clearValueCount = 1;
     rpBegin.pClearValues = &clear;
@@ -589,17 +780,6 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
     const auto reason = pyroUpscalingReason(upscaleMode, tenBit || hdr, width, height, output, sgsrReady);
     upscalingReason = reason;
     const bool upscale = reason == UPSCALING_ACTIVE && upscaleMode == UPSCALE_SGSR && sgsrReady;
-    vk.CmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
-
-    VkViewport viewport = {};
-    viewport.width = rotatedOutput.width;
-    viewport.height = rotatedOutput.height;
-    viewport.x = rotatedOutput.x;
-    viewport.y = rotatedOutput.y;
-    viewport.maxDepth = 1.0f;
-    VkRect2D scissor = {{0, 0}, swapchainExtent};
-    vk.CmdSetViewport(cmd, 0, 1, &viewport);
-    vk.CmdSetScissor(cmd, 0, 1, &scissor);
     bool useLut = false;
     if (lutActive()) {
         if (ensureLutPipelines(warp != nullptr, upscale)) {
@@ -614,6 +794,24 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
         }
     }
     colorLutActiveAtomic.store(useLut, std::memory_order_relaxed);
+    const FrameGeneration::Pipeline *gen = nullptr;
+    if (genPhase != nullptr && generation) {
+        const int variant = (upscale ? FrameGeneration::kUpscale : 0) + (useLut ? FrameGeneration::kLut : 0) +
+                            (warp != nullptr ? FrameGeneration::kWarp : 0);
+        gen = genBegin(cmd, variant, *genPhase, index == generation->slot);
+        if (gen == nullptr) *genPhase = 0.0f;
+    }
+    vk.CmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport viewport = {};
+    viewport.width = rotatedOutput.width;
+    viewport.height = rotatedOutput.height;
+    viewport.x = rotatedOutput.x;
+    viewport.y = rotatedOutput.y;
+    viewport.maxDepth = 1.0f;
+    VkRect2D scissor = {{0, 0}, swapchainExtent};
+    vk.CmdSetViewport(cmd, 0, 1, &viewport);
+    vk.CmdSetScissor(cmd, 0, 1, &scissor);
     VkPipelineLayout activeLayout = VK_NULL_HANDLE;
     if (upscale) {
         const PyroWaveSgsrParams params = {{1.0f / float(width), 1.0f / float(height), float(width), float(height)},
@@ -622,7 +820,8 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
                               : (warp == nullptr ? upscaleLayout : warpUpscaleLayout);
         const VkPipeline activePipe = useLut ? (warp == nullptr ? lutUpscalePipeline : warpLutUpscalePipeline)
                                              : (warp == nullptr ? upscalePipeline : warpUpscalePipeline);
-        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
+        if (gen != nullptr) activeLayout = gen->layout;
+        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gen != nullptr ? gen->pipeline : activePipe);
         vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1,
                                  &slot.descriptorSet, 0, nullptr);
         vk.CmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), &params);
@@ -631,7 +830,8 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
                               : (warp == nullptr ? pipelineLayout : warpLayout);
         const VkPipeline activePipe = useLut ? (warp == nullptr ? lutPipeline : warpLutPipeline)
                                              : (warp == nullptr ? pipeline : warpPipeline);
-        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
+        if (gen != nullptr) activeLayout = gen->layout;
+        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gen != nullptr ? gen->pipeline : activePipe);
         vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1,
                                  &slot.descriptorSet, 0, nullptr);
         vk.CmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(color), &color);
@@ -645,9 +845,54 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
         vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout,
                                  lutSetIndex, 1, &lutSet, 0, nullptr);
     }
+    if (gen != nullptr) {
+        const VkDescriptorSet motion = generation->engine.drawSet();
+        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, gen->set, 1, &motion, 0, nullptr);
+        vk.CmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                            upscale ? sizeof(PyroWaveSgsrParams) : sizeof(PyroWaveColorParams), sizeof(float), genPhase);
+    }
     vk.CmdDraw(cmd, 3, 1, 0, 0);
+    // The magnifier: the same draw once more, enlarged and cut to the lens
+    LensDraw shownLens;
+    const uint32_t lensVersion = lens.take(&shownLens);
+    LensPass pass;
+    if (shownLens.zoom > 0.0f && !frontBuffer &&
+        lensPass(shownLens, {output.x, output.y, output.width, output.height}, swapchainExtent.width,
+                 swapchainExtent.height, rotationQuarterTurns, maxViewport, &pass)) {
+        const VkViewport enlarged = {pass.viewport.x, pass.viewport.y, pass.viewport.width, pass.viewport.height,
+                                     0.0f, 1.0f};
+        const VkRect2D cut = {{pass.scissorX, pass.scissorY}, {pass.scissorWidth, pass.scissorHeight}};
+        vk.CmdSetViewport(cmd, 0, 1, &enlarged);
+        vk.CmdSetScissor(cmd, 0, 1, &cut);
+        vk.CmdDraw(cmd, 3, 1, 0, 0);
+    }
+    lensDrawn = lensVersion;
+    drawAgain = false;
     vk.CmdEndRenderPass(cmd);
+    if (direct) directScreen.endDraw(cmd);
+    if (gen != nullptr) generation->engine.endFill(cmd);
     return check(vk.EndCommandBuffer(cmd), "vkEndCommandBuffer");
+}
+
+void Renderer::setLens(const LensDraw &value) {
+    {
+        // Under the mutex the present thread checks lensPending() with, so its wait sees it
+        std::lock_guard<std::mutex> lock(slotMutex);
+        lens.set(value);
+    }
+    slotReady.notify_one();
+}
+
+// The picture on screen shows the lens as it was. Nothing is drawn for it into a front buffer.
+bool Renderer::lensPending() const {
+    return shownSlot >= 0 && (drawAgain || (!frontBuffer && lens.changed(lensDrawn)));
+}
+
+// How long until the picture on screen may be drawn again for the lens: not while a new one can
+// be expected, and once a refresh.
+int64_t Renderer::lensRedrawInNs() const {
+    const int64_t period = presentTiming.periodNs() > 0 ? presentTiming.periodNs() : 16'666'667;
+    return std::max(shownPictureNs + kLensStillNs, lensTriedNs + period) - nowNs();
 }
 
 // Frame Warp needs a redraw between the host's pictures to be replaceable by the next new

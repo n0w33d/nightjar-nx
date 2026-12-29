@@ -96,7 +96,7 @@ pub fn refresh_grid(refresh_us: i64, period_ns: i64) -> Grid {
 
 /// The share of pictures, in percent, that Balanced waits for on the refresh grid, where a late one
 /// costs a whole refresh. With the clock's own 60 recorded arrivals came out no evener than with
-/// Lowest latency at 120 Hz (`tests/recorded.rs`).
+/// Low latency at 120 Hz (`tests/recorded.rs`).
 const BALANCED_PERCENTILE: u8 = 95;
 
 /// How long Balanced counts refreshes on from the last one the display told of.
@@ -117,6 +117,10 @@ pub fn prefers_immediate(vrr: bool, wayland: bool, gamescope: bool) -> bool {
 #[path = "gamescope_fifo.rs"]
 mod gamescope_fifo;
 pub use gamescope_fifo::*;
+
+#[path = "tearing_watch.rs"]
+mod tearing_watch;
+pub use tearing_watch::*;
 
 /// The longest a picture waits in the in-order frame pacings before a newer due one replaces it:
 /// one frame of the stream, at most 250 ms (Android's `FramePacingPolicy.shouldDrainOutput`).
@@ -178,11 +182,16 @@ pub fn deadline_before_refresh(refresh_hz: f32) -> i64 {
     (3_000.0 + refresh_us / 4.0).min(refresh_us * 3.0 / 5.0) as i64
 }
 
-/// Whether fractional V-Sync stands aside for VRR: VRR is active on this display (`vrr_active`,
-/// false when VRR is off or when the display check fell back to V-Sync on a fixed-refresh or
-/// windowed display), or the pacing shows pictures as they come.
-pub fn fractional_vsync_stands_aside(vrr_active: bool, mode: PacingMode) -> bool {
-    vrr_active || mode != PacingMode::Vsync
+/// Whether fractional V-Sync stands aside: VRR is wanted and the display check did not fall back to
+/// V-Sync (`fell_back`: a fixed-refresh or windowed display), the pacing shows pictures as they come,
+/// or the player picked Ultra low latency, whether VRR is wanted or not.
+pub fn fractional_vsync_stands_aside(
+    vrr_wanted: bool,
+    fell_back: bool,
+    mode: PacingMode,
+    frame_pacing: FramePacing,
+) -> bool {
+    vrr_wanted && !fell_back || frame_pacing.never_holds() || mode != PacingMode::Vsync
 }
 
 /// The draws a held picture's margin follows (`DrawTime`): 32, half a second at 60 fps.
@@ -298,20 +307,27 @@ pub fn path_deadline_us(uncomposed: bool, commit_us: Option<u64>, refresh_hz: f3
 /// Aimed at the refresh itself, most pictures of a steering host came too late for it and waited for
 /// the next one.
 ///
-/// Three keep the refresh itself: exclusive fullscreen that skips instead of waiting, Apple's
-/// displays, whose deadline is not measured, and Lowest latency whose presents wait where often
-/// nothing composes (`quickest`: a KMS plane, X11). There the earlier aim showed its pictures later, by
-/// calculation about 4 ms on a KMS plane. A picture fractional V-Sync holds for its turn is aimed
-/// at the hold's own target instead (`phase::held_present_lead_us`, the refresh it is presented in plus
-/// the guard `phase::held_guard_us`): aimed at the deadline, a host that steers delivered the picture
-/// after the refresh that opens the turn, so the hold never waited.
+/// Two keep the refresh itself (`aims_at_the_refresh`): exclusive fullscreen that skips instead of
+/// waiting, and Low latency whose presents wait where often nothing composes (`quickest`: a KMS
+/// plane, X11). There the earlier aim showed its pictures later, by calculation about 4 ms on a KMS
+/// plane. A picture fractional V-Sync holds for its turn is aimed at the hold's own target instead
+/// (`phase::held_present_lead_us`, the refresh it is presented in plus the guard
+/// `phase::held_guard_us`): aimed at the deadline, a host that steers delivered the picture after the
+/// refresh that opens the turn, so the hold never waited.
 pub fn phase_lock_aim_us(quickest: bool, skipping: bool, exclusive: bool, deadline_us: i64) -> i64 {
-    let at_refresh = if skipping {
-        exclusive
+    if aims_at_the_refresh(quickest, skipping, exclusive, cfg!(target_vendor = "apple")) {
+        0
     } else {
-        quickest || cfg!(target_vendor = "apple")
-    };
-    if at_refresh { 0 } else { deadline_us }
+        deadline_us
+    }
+}
+
+/// Whether the phase lock aims at the refresh itself and not at a deadline before it. Never on
+/// Apple's displays: Metal needs a present some milliseconds before the refresh in any window, and
+/// with refreshes to spare too. Aimed at the refresh, half of the pictures of a 60 fps stream could
+/// miss it on a 120 Hz Mac.
+pub fn aims_at_the_refresh(quickest: bool, skipping: bool, exclusive: bool, apple: bool) -> bool {
+    !apple && if skipping { exclusive } else { quickest }
 }
 
 /// Whether a stream of `frame_us` a frame on a display of `refresh_hz` skips a picture instead of
@@ -330,14 +346,19 @@ pub fn skips_instead_of_waiting(
     refresh_hz: f32,
 ) -> bool {
     mode == PacingMode::Vsync
-        && matches!(frame_pacing, FramePacing::Latency | FramePacing::Balanced)
+        && matches!(
+            frame_pacing,
+            FramePacing::Ultra | FramePacing::Latency | FramePacing::Balanced
+        )
         && refresh_hz > 0.0
         && frame_us as f64 <= 1_020_000.0 / f64::from(refresh_hz)
 }
 
 #[path = "no_wait.rs"]
 pub(super) mod no_wait;
-pub use no_wait::{NoWait, ReadingWait, present_without_waiting, presents_at_vsync};
+pub use no_wait::{NoWait, ReadingWait};
+#[cfg(any(windows, target_os = "linux"))]
+pub use no_wait::{present_without_waiting, presents_at_vsync};
 
 /// Presents with sync interval 1 when `latched` (the scan wait would cost the next picture its
 /// turn, `scan_sync::ScanWait::Latch`), else with tearing. Returns whether the present succeeded.
@@ -486,6 +507,8 @@ pub struct Pending {
     /// True once this picture's readiness was already fed to `stream::phase::Phase` so a
     /// refused `skipped_picture` retry never double-samples the same frame.
     pub phase_sampled: bool,
+    /// A HostTimes picture can remain queued across a change of mode, even with zero hold.
+    pub host_timed: bool,
 }
 
 pub struct Pacer {
@@ -495,6 +518,9 @@ pub struct Pacer {
     /// held by a picture waiting here, the decoder drops the oldest of them instead of the
     /// newest frame.
     pub(super) pending: std::sync::Arc<std::sync::Mutex<VecDeque<Pending>>>,
+    /// Reused across bursts. Returning discarded surfaces to the driver must happen
+    /// after releasing the queue shared with the decoder.
+    discarded: Vec<Pending>,
     /// The frame pacing setting, which applies while the mode is V-Sync.
     pub(super) frame_pacing: FramePacing,
     /// The pictures go straight to the display (KMS), where each present waits for the refresh.
@@ -505,6 +531,9 @@ pub struct Pacer {
     deadline_us: i64,
     /// The display's shortest refresh interval, for a clock made again.
     min_interval_us: i64,
+    /// Each present waits for the display's answer to the one before (`glass_turn`), so the clock
+    /// need not keep them apart.
+    turns: bool,
     /// Whether the clock last learnt its delay on the refresh grid: a Balanced stream that the
     /// display check turns from VRR to V-Sync, or back, starts its delay again.
     clock_on_grid: bool,
@@ -544,11 +573,13 @@ impl Pacer {
             clock: PresentClock::new(ClockSettings::adaptive(min_interval_us))
                 .with_grid_percentile(BALANCED_PERCENTILE),
             pending,
+            discarded: Vec::with_capacity(2),
             frame_pacing: FramePacing::Latency,
             kms: false,
             grid: None,
             deadline_us: 0,
             min_interval_us,
+            turns: false,
             clock_on_grid: false,
             frame_us: frame_us(60),
             fps_millihz: 60_000,
@@ -639,7 +670,7 @@ impl Pacer {
     /// FPS limit, the smoothest pacing, and Balanced straight to the display (KMS) at its own rate.
     pub fn in_order(&self) -> bool {
         match self.frame_pacing {
-            FramePacing::Latency => false,
+            FramePacing::Ultra | FramePacing::Latency => false,
             FramePacing::Balanced => self.kms && self.at_display_rate(),
             FramePacing::CapFps | FramePacing::Smoothness => true,
         }
@@ -651,7 +682,38 @@ impl Pacer {
             self.next_balanced_ns = 0;
         }
         self.min_interval_us = min_interval_us;
-        self.clock.set_min_interval_us(min_interval_us);
+        self.space_presents();
+    }
+
+    /// Whether each present waits for the display's answer to the one before (`glass_turn`). Kept
+    /// apart by the clock as well, pictures can wait up to a whole extra refresh here
+    /// (`present_clock::Settings::min_interval_us`).
+    pub fn set_turns(&mut self, turns: bool) {
+        if std::mem::replace(&mut self.turns, turns) != turns {
+            self.space_presents();
+        }
+    }
+
+    /// Whether the pictures may take turns: not where they do not queue, as every one tears, is
+    /// timed to a refresh or is to be shown in turn. With V-Sync only pictures about `as_fast` as
+    /// the display queue.
+    pub fn may_take_turns(&self, as_fast: bool) -> bool {
+        self.mode != PacingMode::Immediate
+            && (self.mode != PacingMode::Vsync || as_fast)
+            && !self.keeps_every_picture()
+            && !self.host_grid()
+    }
+
+    /// Whether more than one picture may be on its way for an uneven network, a second one or on fast
+    /// screens a third (`GlassTurn::left_out`): with V-Sync, but not where no picture is to be held
+    /// for another.
+    pub fn bridges_gaps(&self) -> bool {
+        self.mode == PacingMode::Vsync && !self.frame_pacing.never_holds()
+    }
+
+    fn space_presents(&mut self) {
+        let apart_us = if self.turns { 0 } else { self.min_interval_us };
+        self.clock.set_min_interval_us(apart_us);
     }
 
     /// Updates the [`PresentClock`]'s [`LinkProfile`] when changed. The tighter ones are for a display
@@ -676,7 +738,7 @@ impl Pacer {
     /// Updates how many display refreshes fractional V-Sync holds each picture for (1 when off).
     pub fn set_held_refreshes(&mut self, refreshes: u32) {
         let clamped = refreshes.max(1);
-        if clamped > 1 {
+        if clamped > 1 || self.mode != PacingMode::Vsync {
             self.next_balanced_ns = 0;
         }
         self.held_refreshes = clamped;
@@ -812,6 +874,7 @@ impl Pacer {
             late,
             uploaded: false,
             phase_sampled: false,
+            host_timed: self.mode == PacingMode::HostTimes,
         });
     }
 
@@ -820,7 +883,7 @@ impl Pacer {
     /// so the refresh it picks is one the picture can still make; it is presented that much before
     /// the clock's release (`lead_us` ahead of the deadline), never before it is ready.
     ///
-    /// Shown at once instead, as with Lowest latency: a picture with no cadence to keep
+    /// Shown at once instead, as with Low latency: a picture with no cadence to keep
     /// (`PresentClock::on_cadence`), like the first ones after a still screen, and each one while the
     /// display has told no refresh for a second. Counted from an old one, a refresh could be off.
     fn schedule_on_grid(&mut self, decoded: &Decoded) -> (u64, i64, bool) {
@@ -871,83 +934,63 @@ impl Pacer {
     /// late-commit is active (`kms_late_commit == true`, nightjar#412): a single transient two-deep
     /// arrival across the commit deadline shows both frames in turn, while a genuine standing
     /// queue (`>= 4` consecutive refreshes, a stale front frame, or `>= 3` due frames) drains
-    /// immediately to keep display latency low.
+    /// immediately to keep display latency low. Ultra low latency takes the newer of every pair.
     pub fn take_due_for_kms(
         &mut self,
         now_us: u64,
         kms_late_commit: bool,
     ) -> (Option<Pending>, u32) {
+        self.take_due_releasing(now_us, kms_late_commit, drop)
+    }
+
+    pub(super) fn take_due_releasing(
+        &mut self,
+        now_us: u64,
+        kms_late_commit: bool,
+        release: impl FnMut(Pending),
+    ) -> (Option<Pending>, u32) {
         const KMS_SUSTAINED_QUEUE_REFRESHES: u8 = 4;
-        let mut chosen = None;
-        let mut dropped = 0;
         let keeps_every_picture = self.keeps_every_picture();
         if !keeps_every_picture && self.balanced_due_at().is_some_and(|gate| now_us < gate) {
             return (None, 0);
         }
         let stale_us = self.stale_frame_us();
+        let stale = |p: &Pending| now_us.saturating_sub(p.decoded.ready_us) > stale_us;
+        let due = |p: &Pending| p.present_us <= now_us;
         let mut pending = super::super::pipeline::lock(&self.pending);
-        if keeps_every_picture {
-            self.kms_two_deep_streak = 0;
-            while pending.get(1).is_some_and(|next| next.present_us <= now_us)
-                && pending
-                    .front()
-                    .is_some_and(|p| now_us.saturating_sub(p.decoded.ready_us) > stale_us)
-            {
-                pending.pop_front();
-                dropped += 1;
-            }
-            if pending.front().is_some_and(|p| p.present_us <= now_us) {
-                chosen = pending.pop_front();
-            }
-            return (chosen, dropped);
-        }
-        if kms_late_commit {
-            let mut due_count = 0usize;
-            for item in pending.iter() {
-                if item.present_us <= now_us {
-                    due_count += 1;
-                    if due_count >= 3 {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if due_count == 2 {
-                let front_stale = pending
-                    .front()
-                    .is_some_and(|p| now_us.saturating_sub(p.decoded.ready_us) > stale_us);
-                let next_streak = self.kms_two_deep_streak.saturating_add(1);
-                if !front_stale && next_streak < KMS_SUSTAINED_QUEUE_REFRESHES {
-                    self.kms_two_deep_streak = next_streak;
-                    chosen = pending.pop_front();
-                } else {
-                    self.kms_two_deep_streak = 0;
-                    let _ = pending.pop_front();
-                    dropped = 1;
-                    chosen = pending.pop_front();
-                }
-            } else {
-                self.kms_two_deep_streak = 0;
-                while pending.front().is_some_and(|p| p.present_us <= now_us) {
-                    if chosen.is_some() {
-                        dropped += 1;
-                    }
-                    chosen = pending.pop_front();
-                }
-            }
+        let transient_pair = !keeps_every_picture
+            && kms_late_commit
+            && !self.frame_pacing.never_holds()
+            && self.kms_two_deep_streak < KMS_SUSTAINED_QUEUE_REFRESHES - 1
+            && pending.iter().take(3).take_while(|p| due(p)).count() == 2
+            && !pending.front().is_some_and(stale);
+        if transient_pair {
+            self.kms_two_deep_streak += 1;
         } else {
             self.kms_two_deep_streak = 0;
-            while pending.front().is_some_and(|p| p.present_us <= now_us) {
-                if chosen.is_some() {
-                    dropped += 1;
-                }
-                chosen = pending.pop_front();
+            // Keep the last due picture. In-order modes also keep a fresh front picture.
+            while pending.get(1).is_some_and(due)
+                && let Some(old) = pending.pop_front_if(|p| {
+                    if keeps_every_picture {
+                        stale(p)
+                    } else {
+                        due(p)
+                    }
+                })
+            {
+                self.discarded.push(old);
             }
         }
+        let chosen = pending.pop_front_if(|p| due(p));
         drop(pending);
-        if let Some(shown) = &chosen
+        let dropped = self.discarded.len() as u32;
+        self.discarded.drain(..).for_each(release);
+        if !keeps_every_picture
+            && let Some(shown) = &chosen
             && self.balanced_on_clock()
+            // A picture timed by the host clock can still be queued when V-Sync
+            // takes over. A second wait can let the next picture be replaced.
+            && !shown.host_timed
         {
             self.next_balanced_ns = video_pacing::next_frame_time_ns_for_vsync(
                 self.next_balanced_ns,

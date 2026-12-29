@@ -63,7 +63,7 @@ public final class FramePacingPolicy {
     /**
      * {@code unlockedAboveRefresh}: the player unlocked a frame rate above any the screen reports, as on a TV that
      * reports 60 Hz and shows 90 or 120. On the reported refreshes every other picture would be skipped there, so the
-     * paced modes use the PC's frame times, as MediaCodec does (nightjar#231). Lowest latency shows frames as they come.
+     * paced modes use the PC's frame times, as MediaCodec does (nightjar#231). Low latency shows frames as they come.
      */
     static int pyroWaveMode(int requestedMode, boolean vrr, boolean hostFrameTimes, boolean adaptive,
                             boolean unlockedAboveRefresh) {
@@ -175,11 +175,6 @@ public final class FramePacingPolicy {
                 && framePacing == com.limelight.preferences.PreferenceConfiguration.FRAME_PACING_BALANCED;
     }
 
-    /** How far a refresh may be from a whole multiple of the stream's rate, per multiple. */
-    static final double RATE_TOLERANCE_HZ = 0.5;
-    /** The most refreshes fractional V-Sync holds a frame for. */
-    static final int MAX_HELD_REFRESHES = 4;
-
     public static int refreshesPerFrame(double refreshHz, double fps, boolean vrr, boolean fractional) {
         return NightjarPolicyJni.vsyncRefreshesPerFrame(refreshHz, fps, vrr, fractional);
     }
@@ -195,7 +190,6 @@ public final class FramePacingPolicy {
     }
 
     static final long EARLY_FOR_NS = 2_000_000_000L;
-    static final long MAX_REPORT_PERIOD_NS = 41_700_000L;
     static final long EARLY_SPARE_NS = 3_000_000L;
 
     static boolean earlyForTurn(long releaseNs, long turnNs, long intervalNs, long deadlineNs) {

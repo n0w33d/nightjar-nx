@@ -1,6 +1,6 @@
-//! The in-stream Control Center on both clients. Four tabs group the available actions into
-//! modules, with Return to stream and the ways out under every page. Each offered tile has
-//! one home. A single Shortcuts card opens the full list and editor.
+//! The in-stream Control Center on both clients. The first page links to a few actions from
+//! the full menu under More. Both use the same offered tiles, states and controller buttons.
+//! Return to stream and the ways out stand under every page.
 //!
 //! The controller's four menu buttons (Y, X, LB, RB) stay the user's own choices; the triggers
 //! step through the modules. What a later PC feature adds ([`Extra`]) shows only when the PC says
@@ -37,10 +37,12 @@ pub enum Module {
     Guests,
     /// Reconnecting and ending the PC's session.
     Power,
+    /// Split screen: who plays where, the bitrate share, and a second PC beside this stream.
+    Split,
 }
 
 impl Module {
-    pub const ALL: [Module; 8] = [
+    pub const ALL: [Module; 9] = [
         Module::Quick,
         Module::Picture,
         Module::Audio,
@@ -49,11 +51,12 @@ impl Module {
         Module::Controller,
         Module::Guests,
         Module::Power,
+        Module::Split,
     ];
 
     /// The name under its icon on the rail: `key` names Android's `control_center_<key>` string
-    /// and `en` is the English text the desktop translates. One short word, so eight fit a
-    /// phone's width.
+    /// and `en` is the English text the desktop translates. One short word or two, so four
+    /// fit side by side on a phone.
     pub fn label(self) -> Label {
         let (key, en) = match self {
             Module::Quick => ("quick", "Quick"),
@@ -64,6 +67,7 @@ impl Module {
             Module::Controller => ("controller", "Controller"),
             Module::Guests => ("guests", "Guests"),
             Module::Power => ("power", "Power"),
+            Module::Split => ("split", "Split screen"),
         };
         Label { key, en }
     }
@@ -78,78 +82,6 @@ impl Module {
     }
 }
 
-/// Focused 4-tab top-level drawer grouping over [`Module`], preserving full backward
-/// compatibility with [`Module`] for callers that still render the 8-module breakdown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DrawerTab {
-    /// Everyday in-stream controls, shortcuts, live bitrate, and instant replay clips.
-    #[default]
-    Quick,
-    /// Video quality, scaling, HDR/picture options, and diagnostics.
-    Picture,
-    /// Microphone and host/client audio switches.
-    Audio,
-    /// On-screen controls, connected controllers, PC actions, guests, and session power.
-    ControlsPc,
-}
-
-impl DrawerTab {
-    pub const ALL: [DrawerTab; 4] = [
-        DrawerTab::Quick,
-        DrawerTab::Picture,
-        DrawerTab::Audio,
-        DrawerTab::ControlsPc,
-    ];
-
-    /// The tab's Android string key suffix (`control_center_<key>`) and English label.
-    pub fn label(self) -> Label {
-        let (key, en) = match self {
-            DrawerTab::Quick => ("quick", "Quick"),
-            DrawerTab::Picture => ("picture", "Picture"),
-            DrawerTab::Audio => ("audio", "Audio"),
-            DrawerTab::ControlsPc => ("controls_pc", "Controls & PC"),
-        };
-        Label { key, en }
-    }
-
-    /// Stable wire key for JNI and tests (`quick`, `picture`, `audio`, `controls_pc`).
-    pub fn key(self) -> &'static str {
-        self.label().key
-    }
-
-    pub fn parse(key: &str) -> Option<DrawerTab> {
-        DrawerTab::ALL.into_iter().find(|tab| tab.key() == key)
-    }
-
-    /// Maps any legacy 8-module value onto its focused 4-tab drawer destination.
-    pub fn from_module(module: Module) -> DrawerTab {
-        match module {
-            Module::Quick | Module::Clips => DrawerTab::Quick,
-            Module::Picture => DrawerTab::Picture,
-            Module::Audio => DrawerTab::Audio,
-            Module::Controller | Module::Pc | Module::Guests | Module::Power => {
-                DrawerTab::ControlsPc
-            }
-        }
-    }
-
-    /// Constituent modules folded into this drawer tab, in presentation order.
-    pub fn modules(self) -> &'static [Module] {
-        match self {
-            DrawerTab::Quick => &[Module::Quick, Module::Clips],
-            DrawerTab::Picture => &[Module::Picture],
-            DrawerTab::Audio => &[Module::Audio],
-            DrawerTab::ControlsPc => &[
-                Module::Controller,
-                Module::Pc,
-                Module::Guests,
-                Module::Power,
-            ],
-        }
-    }
-}
-
 /// The module a stream menu tile belongs to. The ways out that sit under every page
 /// ([`FOOTER`]) and the menu's own More and Close have none.
 pub fn module_of(tile: &str) -> Option<Module> {
@@ -157,10 +89,27 @@ pub fn module_of(tile: &str) -> Option<Module> {
         "keyboard" | "controller_mouse" | "overlay" | "shortcuts" | "touch_mode" | "help" => {
             Module::Quick
         }
-        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "color_lut"
-        | "video_scaling" | "automatic_quality" | "automatic_bitrate" | "stream_size"
-        | "stream_health" | "monitor_switch" | "export_statistics" | "picture_position"
-        | "flip_screen" | "zoom" | "zoom_reset" | "picture_in_picture" => Module::Picture,
+        "bitrate"
+        | "rate_change"
+        | "video_output"
+        | "overlay_page"
+        | "picture"
+        | "color_lut"
+        | "video_scaling"
+        | "automatic_quality"
+        | "automatic_bitrate"
+        | "stream_size"
+        | "frame_generation"
+        | "device_frame_generation"
+        | "stream_health"
+        | "monitor_switch"
+        | "export_statistics"
+        | "picture_position"
+        | "flip_screen"
+        | "zoom"
+        | "zoom_reset"
+        | "magnifier"
+        | "picture_in_picture" => Module::Picture,
         // Local stream volume and the PC's night mode / headphone surround sit beside the microphone.
         "stream_volume" | "microphone" | "mic_button" | "mic_input_device" | "night_mode"
         | "headphone_surround" | "audio_haptics" | "controller_audio" => Module::Audio,
@@ -184,8 +133,11 @@ pub fn module_of(tile: &str) -> Option<Module> {
         | "controller_settings"
         | "pc_keyboard"
         | "mouse_cursor"
-        | "keyboard_keys" => Module::Controller,
+        | "keyboard_keys"
+        | "remote_pointer"
+        | "system_keys" => Module::Controller,
         "guests" => Module::Guests,
+        "split_screen" => Module::Split,
         // Quick Suspend: the host offers one of the two, as its game runs or waits paused.
         "suspend_game" | "resume_game" | "reconnect" | "end_host_session" | "end_session" => {
             Module::Power
@@ -311,12 +263,62 @@ impl Page {
 /// The Control Center for what a client offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Dock {
-    /// The modules that have something, in rail order. Quick is always there.
+    /// Shortcuts to the most useful actions on this stream, followed in the UI by More.
+    pub primary: Vec<Cell>,
+    /// The full menu under More. Quick is always there.
     pub pages: Vec<Page>,
     /// Return to stream, then the ways out: under every page.
     pub footer: Vec<&'static str>,
     /// What each controller button runs now: only what is offered.
     pub buttons: BTreeMap<Hotkey, &'static str>,
+}
+
+/// Three cards plus Return to stream, Leave and (where allowed) Quit game make at most
+/// six actions. A restricted stream fills only from what it can do. Never offer an extra
+/// keyboard or a second bitrate editor to fill a space.
+fn primary(pages: &[Page]) -> Vec<Cell> {
+    let card = |id: &str| {
+        pages
+            .iter()
+            .flat_map(|page| &page.cards)
+            .find(|cell| matches!(cell, Cell::Tile { id: tile, .. } if *tile == id))
+    };
+    let pause = card("resume_game").or_else(|| card("suspend_game"));
+    let keyboard = card("keyboard").or_else(|| card("pc_keyboard"));
+    let mut actions: Vec<_> = [
+        keyboard.or_else(|| card("overlay")),
+        card("rate_change").or_else(|| card("bitrate")),
+        pause,
+        keyboard.and_then(|_| card("overlay")),
+        card("shortcuts"),
+        card("controller_mouse"),
+        card("microphone"),
+        card("overlay_page"),
+        card("onscreen_controls"),
+        card("magnifier"),
+        card("native_page"),
+        card("server_commands"),
+    ]
+    .into_iter()
+    .flatten()
+    .take(3)
+    .cloned()
+    .collect();
+    // An input-only connection can have no input permission. Use only rows that
+    // already exist for this stream, and put the harmless status page first.
+    for id in ["host_status", "reconnect", "controller_settings"] {
+        if actions.len() >= 2 {
+            break;
+        }
+        if pages.iter().any(|page| page.rows.contains(&id)) {
+            actions.push(Cell::Tile {
+                id,
+                on: None,
+                hotkey: None,
+            });
+        }
+    }
+    actions
 }
 
 impl Dock {
@@ -350,57 +352,6 @@ impl Dock {
             Some((page.module, at))
         })
     }
-
-    /// The focused 4-tab drawer tabs that have at least one constituent page, in [`DrawerTab::ALL`] order.
-    pub fn tabs(&self) -> Vec<DrawerTab> {
-        let mut shown: Vec<DrawerTab> = DrawerTab::ALL
-            .into_iter()
-            .filter(|tab| {
-                tab.modules()
-                    .iter()
-                    .any(|m| self.page(*m).is_some_and(|p| !p.is_empty()))
-            })
-            .collect();
-        if shown.is_empty() {
-            shown.push(DrawerTab::Quick);
-        }
-        shown
-    }
-
-    /// All pages belonging to `tab`, ordered by [`DrawerTab::modules`].
-    pub fn tab_pages(&self, tab: DrawerTab) -> Vec<&Page> {
-        tab.modules()
-            .iter()
-            .filter_map(|module| self.page(*module))
-            .collect()
-    }
-
-    /// Which [`DrawerTab`] holds tile `id`, or `None` for footer actions.
-    pub fn tab_of(&self, id: &str) -> Option<DrawerTab> {
-        self.pages
-            .iter()
-            .find(|page| {
-                page.cards
-                    .iter()
-                    .any(|cell| matches!(cell, Cell::Tile { id: tile, .. } if *tile == id))
-                    || page.rows.contains(&id)
-            })
-            .map(|page| DrawerTab::from_module(page.module))
-    }
-
-    /// Steps along [`Self::tabs`] from `from`, clamping at both ends.
-    pub fn step_tab(&self, from: DrawerTab, forward: bool) -> DrawerTab {
-        let tabs = self.tabs();
-        let Some(at) = tabs.iter().position(|&tab| tab == from) else {
-            return tabs[0];
-        };
-        let to = if forward {
-            (at + 1).min(tabs.len() - 1)
-        } else {
-            at.saturating_sub(1)
-        };
-        tabs[to]
-    }
 }
 
 /// The Control Center for these offers: [`stream_menu::TILES`] sorted directly into modules.
@@ -412,10 +363,22 @@ pub fn dock(
     buttons: &Buttons,
     gates: &Gates,
 ) -> Result<Dock, UnknownTile> {
-    let (extras, tiles): (Vec<Offer>, Vec<Offer>) = offers
+    let (extras, mut tiles): (Vec<Offer>, Vec<Offer>) = offers
         .iter()
         .cloned()
         .partition(|offer| extra(&offer.id).is_some());
+    // A gate alone never offers Pause. It also takes the PC's current ready/paused
+    // state, and a live rate-change channel supersedes the older HTTP bitrate path.
+    let offered = |id: &str| offers.iter().any(|offer| offer.id == id);
+    tiles.retain(|tile| match tile.id.as_str() {
+        "suspend_game" => gates.quick_suspend && !offered("resume_game"),
+        "resume_game" => gates.quick_suspend,
+        "bitrate" => !offered("rate_change"),
+        // Older callers also offer a separate switch. A bitrate editor owns its mode.
+        "automatic_bitrate" => !offered("bitrate") && !offered("rate_change"),
+        "quit_game" => !offered("close_game"),
+        _ => true,
+    });
     let resolved_buttons = stream_menu::resolve_buttons(&tiles, buttons)?;
     let mut pages: Vec<Page> = Module::ALL
         .into_iter()
@@ -502,6 +465,7 @@ pub fn dock(
     }
     pages.retain(|page| page.module == Module::Quick || !page.is_empty());
     Ok(Dock {
+        primary: primary(&pages),
         pages,
         footer,
         buttons: resolved_buttons,
@@ -617,8 +581,19 @@ mod tests {
             let module = module_of(tile.id);
             assert_eq!(module.is_none(), FOOTER.contains(&tile.id), "{}", tile.id);
         }
-        let dock = dock(&everything(), Some(2), &Buttons::new(), &Gates::default()).unwrap();
         for tile in TILES {
+            // Even the mutually exclusive variants (rate change/HTTP, pause/resume,
+            // native/classic quit) must each have one home when offered.
+            let dock = dock(
+                &[Offer::action(tile.id)],
+                None,
+                &Buttons::new(),
+                &Gates {
+                    quick_suspend: true,
+                    ..Gates::default()
+                },
+            )
+            .unwrap();
             let cards = dock
                 .pages
                 .iter()
@@ -638,11 +613,99 @@ mod tests {
                 Place::Footer => assert_eq!(rows, 0, "{}", tile.id),
             }
         }
-        assert_eq!(dock.footer.first(), Some(&CLOSE));
-        assert_eq!(
-            dock.footer,
-            [CLOSE, "disconnect", "close_game", "quit_game"]
+        let all = dock(&everything(), Some(2), &Buttons::new(), &Gates::default()).unwrap();
+        assert_eq!(all.footer, [CLOSE, "disconnect", "close_game"]);
+        let picture = ids(all.page(Module::Picture).unwrap());
+        assert!(picture.contains(&"rate_change") && !picture.contains(&"bitrate"));
+        assert!(
+            !all.page(Module::Picture)
+                .unwrap()
+                .rows
+                .contains(&"automatic_bitrate")
         );
+    }
+
+    #[test]
+    fn primary_links_to_four_to_six_existing_actions_including_the_footer() {
+        for offers in [
+            everything(),
+            // A monitor on a TV has no input and can have no bitrate control.
+            vec![
+                Offer::switch("overlay", false),
+                Offer::action("overlay_page"),
+                Offer::action("disconnect"),
+            ],
+            // A controller-only connection has no picture controls.
+            vec![
+                Offer::action("pc_keyboard"),
+                Offer::action("shortcuts"),
+                Offer::action("disconnect"),
+            ],
+            vec![
+                Offer::action("host_status"),
+                Offer::action("reconnect"),
+                Offer::action("disconnect"),
+            ],
+        ] {
+            let dock = dock(&offers, None, &Buttons::new(), &Gates::default()).unwrap();
+            assert!((4..=6).contains(&(dock.primary.len() + dock.footer.len())));
+            for cell in &dock.primary {
+                assert!(dock.pages.iter().any(|page| page.cards.contains(cell)
+                    || matches!(cell, Cell::Tile { id, .. } if page.rows.contains(id))));
+                assert_eq!(
+                    dock.primary.iter().filter(|other| *other == cell).count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pause_needs_both_a_capability_and_live_state_and_never_appears_with_resume() {
+        for (supported, state, expected) in [
+            (false, Some("suspend_game"), None),
+            (false, Some("resume_game"), None),
+            (true, None, None),
+            (true, Some("suspend_game"), Some("suspend_game")),
+            (true, Some("resume_game"), Some("resume_game")),
+        ] {
+            let mut offers = vec![
+                Offer::action("keyboard"),
+                Offer::action("bitrate"),
+                Offer::switch("overlay", true),
+            ];
+            offers.extend(state.map(Offer::action));
+            let dock = dock(
+                &offers,
+                None,
+                &Buttons::new(),
+                &Gates {
+                    quick_suspend: supported,
+                    ..Gates::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                dock.page(Module::Power).map(ids).unwrap_or_default(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(dock.primary.len(), 3);
+            assert!(
+                matches!(dock.primary[2], Cell::Tile { id, .. } if id == expected.unwrap_or("overlay"))
+            );
+        }
+        let all = dock(
+            &everything(),
+            None,
+            &Buttons::new(),
+            &Gates {
+                quick_suspend: true,
+                ..Gates::default()
+            },
+        )
+        .unwrap();
+        assert!(ids(all.page(Module::Power).unwrap()).contains(&"resume_game"));
+        assert!(!ids(all.page(Module::Power).unwrap()).contains(&"suspend_game"));
     }
 
     #[test]
@@ -658,7 +721,8 @@ mod tests {
                 Module::Pc,
                 Module::Controller,
                 Module::Guests,
-                Module::Power
+                Module::Power,
+                Module::Split
             ]
         );
         assert!(
@@ -744,7 +808,7 @@ mod tests {
         for id in ["pc_keyboard", "mouse_cursor", "keyboard_keys"] {
             assert_eq!(module_of(id), Some(Module::Controller));
         }
-        for id in ["zoom", "zoom_reset", "picture_in_picture"] {
+        for id in ["zoom", "zoom_reset", "magnifier", "picture_in_picture"] {
             assert_eq!(module_of(id), Some(Module::Picture));
         }
         let (module, index) = d.hotkey(Hotkey::X).unwrap();
@@ -877,7 +941,8 @@ mod tests {
             Module::Pc,
             "Clips is skipped while it has nothing"
         );
-        assert_eq!(dock.step(Module::Power, true), Module::Power);
+        assert_eq!(dock.step(Module::Power, true), Module::Split);
+        assert_eq!(dock.step(Module::Split, true), Module::Split);
         assert_eq!(
             dock.step(Module::Clips, true),
             Module::Quick,
@@ -889,7 +954,7 @@ mod tests {
     fn module_names_are_stable_and_short() {
         for module in Module::ALL {
             assert_eq!(Module::parse(module.key()), Some(module));
-            assert!(module.label().en.chars().count() <= 10, "{module:?}");
+            assert!(module.label().en.chars().count() <= 12, "{module:?}");
         }
         assert_eq!(Module::parse("more"), None);
     }
@@ -971,101 +1036,8 @@ mod tests {
     }
 
     #[test]
-    fn drawer_tab_partitions_every_module_cleanly() {
-        let mut seen = Vec::new();
-        for tab in DrawerTab::ALL {
-            assert_eq!(DrawerTab::parse(tab.key()), Some(tab));
-            assert!(!tab.label().en.is_empty());
-            for &module in tab.modules() {
-                assert_eq!(DrawerTab::from_module(module), tab, "{module:?}");
-                seen.push(module);
-            }
-        }
-        assert_eq!(seen.len(), Module::ALL.len());
-        for module in Module::ALL {
-            assert!(seen.contains(&module), "missing {module:?}");
-        }
-        assert_eq!(DrawerTab::parse("pc"), None);
-    }
-
-    #[test]
-    fn drawer_tabs_group_offers_and_clamp_steps() {
-        let full = dock(
-            &everything(),
-            Some(1),
-            &Buttons::new(),
-            &Gates {
-                stream_dvr: true,
-                ..Gates::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            full.tabs(),
-            [
-                DrawerTab::Quick,
-                DrawerTab::Picture,
-                DrawerTab::Audio,
-                DrawerTab::ControlsPc
-            ]
-        );
-        assert_eq!(full.tab_of("keyboard"), Some(DrawerTab::Quick));
-        assert_eq!(full.tab_of("bitrate"), Some(DrawerTab::Picture));
-        assert_eq!(full.tab_of("microphone"), Some(DrawerTab::Audio));
-        assert_eq!(
-            full.tab_of("onscreen_controls"),
-            Some(DrawerTab::ControlsPc)
-        );
-        assert_eq!(full.tab_of("host_status"), Some(DrawerTab::ControlsPc));
-        assert_eq!(full.tab_of("guests"), Some(DrawerTab::ControlsPc));
-        assert_eq!(full.tab_of("reconnect"), Some(DrawerTab::ControlsPc));
-        assert_eq!(full.tab_of("disconnect"), None);
-        assert_eq!(full.step_tab(DrawerTab::Quick, false), DrawerTab::Quick);
-        assert_eq!(full.step_tab(DrawerTab::Quick, true), DrawerTab::Picture);
-        assert_eq!(full.step_tab(DrawerTab::Audio, true), DrawerTab::ControlsPc);
-        assert_eq!(
-            full.step_tab(DrawerTab::ControlsPc, true),
-            DrawerTab::ControlsPc
-        );
-        assert_eq!(full.tab_pages(DrawerTab::ControlsPc).len(), 4);
-
-        // Without audio or picture offers, Quick steps directly to Controls & PC.
-        let minimal = dock(
-            &[
-                Offer::action("keyboard"),
-                Offer::action("reconnect"),
-                Offer::action("disconnect"),
-            ],
-            None,
-            &Buttons::new(),
-            &Gates::default(),
-        )
-        .unwrap();
-        assert_eq!(minimal.tabs(), [DrawerTab::Quick, DrawerTab::ControlsPc]);
-        assert_eq!(
-            minimal.step_tab(DrawerTab::Quick, true),
-            DrawerTab::ControlsPc
-        );
-        assert_eq!(minimal.step_tab(DrawerTab::Audio, true), DrawerTab::Quick);
-
-        // Clips folds into Quick when Stream DVR is gated on.
-        let with_dvr = dock(
-            &[Offer::action("keyboard"), Offer::action("save_clip")],
-            None,
-            &Buttons::new(),
-            &Gates {
-                stream_dvr: true,
-                ..Gates::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(with_dvr.tabs(), [DrawerTab::Quick]);
-        assert_eq!(with_dvr.tab_of("save_clip"), Some(DrawerTab::Quick));
-        assert_eq!(with_dvr.tab_pages(DrawerTab::Quick).len(), 2);
-
-        // 8.0 Control Center controls route cleanly to their tabs; local stream volume keeps Audio
-        // visible on every host even without mic or host audio capabilities.
-        let volume_only = dock(
+    fn the_stream_volume_keeps_audio_on_a_pc_without_a_microphone_or_sound_of_its_own() {
+        let dock = dock(
             &[
                 Offer::action("stream_volume"),
                 Offer::action("monitor_switch"),
@@ -1077,18 +1049,11 @@ mod tests {
             &Gates::default(),
         )
         .unwrap();
+        let shown: Vec<Module> = dock.pages.iter().map(|page| page.module).collect();
+        // Quick is always there: its tiles are the player's own to add.
         assert_eq!(
-            volume_only.tabs(),
-            [DrawerTab::Picture, DrawerTab::Audio, DrawerTab::ControlsPc]
-        );
-        assert_eq!(volume_only.tab_of("stream_volume"), Some(DrawerTab::Audio));
-        assert_eq!(
-            volume_only.tab_of("monitor_switch"),
-            Some(DrawerTab::Picture)
-        );
-        assert_eq!(
-            volume_only.tab_of("privacy_curtain"),
-            Some(DrawerTab::ControlsPc)
+            shown,
+            [Module::Quick, Module::Picture, Module::Audio, Module::Pc]
         );
     }
 }

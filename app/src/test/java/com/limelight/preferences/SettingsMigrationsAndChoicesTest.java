@@ -81,6 +81,22 @@ public class SettingsMigrationsAndChoicesTest {
         assertTrue(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).autoBitrate);
     }
 
+    /** Up to 8.1.1 the overlay's opacity was a share of a panel 80% opaque: what a person chose keeps its look, once. */
+    @Test
+    public void anEarlierOverlayOpacityLooksTheSameUnderItsNewNumber() {
+        Application app = RuntimeEnvironment.getApplication();
+        assertEquals("a new install", 80, PreferenceConfiguration.readPreferences(app).overlayOpacity);
+        for (int[] share : new int[][] {{100, 80}, {95, 75}, {75, 60}, {50, 40}, {25, 20}, {20, 20}}) {
+            // The XML default may be written before the first read, and an imported backup brings the old key back.
+            prefs().edit().clear().putInt("performance_overlay_panel_opacity", 80)
+                    .putInt("performance_overlay_opacity", share[0]).commit();
+            for (int read = 1; read <= 2; read++) {
+                assertEquals(share[0] + "%, read " + read, share[1], PreferenceConfiguration.readPreferences(app).overlayOpacity);
+                assertFalse(prefs().contains("performance_overlay_opacity"));
+            }
+        }
+    }
+
     // nightjar#243: 7.2.0 removed "Low-latency decoding" and deleted a saved Off, which some boxes need for AV1.
     @Test
     public void lowLatencyDecodingOffFromBefore720KeepsAv1WithoutItsFlags() {
@@ -160,13 +176,30 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
-    public void aDecoderCrashResetClearsTheFrontBufferOptInWithVulkan() {
+    public void aDecoderCrashResetClearsTheScreenOutputWithVulkan() {
         SharedPreferences p = prefs();
         p.edit().putBoolean("checkbox_vulkan_render", true)
-                .putBoolean("checkbox_vulkan_front_buffer", true).commit();
+                .putString("list_direct_to_screen", "fastest").commit();
         PreferenceConfiguration.resetStreamingSettings(RuntimeEnvironment.getApplication());
         assertFalse(p.contains("checkbox_vulkan_render"));
+        assertFalse(p.contains("list_direct_to_screen"));
+    }
+
+    @Test
+    public void whoHadTheVulkanFrontBufferKeepsItAndEveryoneElseGoesStraightToTheScreen() {
+        SharedPreferences p = prefs();
+        p.edit().putBoolean("checkbox_vulkan_front_buffer", true).commit();
+        assertEquals(DirectToScreen.FASTEST, PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).directToScreen);
         assertFalse(p.contains("checkbox_vulkan_front_buffer"));
+        assertEquals("fastest", p.getString("list_direct_to_screen", null));
+
+        p.edit().clear().putBoolean("checkbox_vulkan_front_buffer", false).commit();
+        assertEquals(DirectToScreen.ON, PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).directToScreen);
+        assertFalse(p.contains("checkbox_vulkan_front_buffer"));
+
+        // An older backup does not undo a choice made since.
+        p.edit().clear().putBoolean("checkbox_vulkan_front_buffer", true).putString("list_direct_to_screen", "off").commit();
+        assertEquals(DirectToScreen.OFF, PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).directToScreen);
     }
 
     @Test
@@ -594,5 +627,58 @@ public class SettingsMigrationsAndChoicesTest {
         assertFalse(PreferenceConfiguration.readPreferences(app).disableWarnings);
         assertFalse(PreferenceConfiguration.migrateDisableWarningsDefault(prefs()));
         assertFalse(prefs().getBoolean("checkbox_disable_warnings", true));
+    }
+
+    // 8.0.0 to 8.0.2 had it on, and a first start, a look at the settings or a reset stored every default.
+    @Test
+    public void keepWifiAwakeGoesOffOnceUnlessItWasChosenBeforeItWasTheDefault() {
+        Application app = RuntimeEnvironment.getApplication();
+        // A new install, before and after the defaults are stored.
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        prefs().edit().clear().commit();
+        android.preference.PreferenceManager.setDefaultValues(app, R.xml.preferences, true);
+        assertFalse(prefs().getBoolean("checkbox_wifi_keepawake", true));
+        // The migration tells 8.0.x by this key: every install that stored its defaults has it.
+        assertTrue(prefs().contains("list_work_shortcut_mode"));
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+
+        // 8.0.2, never touched.
+        prefs().edit().clear().putBoolean("checkbox_wifi_keepawake", true)
+                .putString("list_work_shortcut_mode", "smart").commit();
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        assertFalse(prefs().getBoolean("checkbox_wifi_keepawake", true));
+        // Turned on again it stays on.
+        prefs().edit().putBoolean("checkbox_wifi_keepawake", true).commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+
+        // 7.9.7 had it off and no Work shortcut routing: an "on" was chosen.
+        prefs().edit().clear().putBoolean("checkbox_wifi_keepawake", true).commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        prefs().edit().putString("list_work_shortcut_mode", "smart").commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+
+        // An install from before 7.9.6 has nothing stored and got it from 8.0.x only by its default.
+        prefs().edit().clear().putString("list_fps", "60").commit();
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+    }
+
+    @Test
+    public void aBackupFrom802BringsKeepWifiAwakeOnlyAsAChoice() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        com.limelight.backup.ClientBackupManager manager = new com.limelight.backup.ClientBackupManager(app);
+        char[] password = "correct-horse-battery".toCharArray();
+        // As 8.0.2 stored its defaults.
+        prefs().edit().clear().putBoolean("checkbox_wifi_keepawake", true)
+                .putString("list_work_shortcut_mode", "smart").commit();
+        String of802 = manager.exportEncrypted(password, false);
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        prefs().edit().putBoolean("checkbox_wifi_keepawake", true).commit();
+        String chosen = manager.exportEncrypted(password, false);
+
+        manager.applyPreparedRestore(manager.prepareRestore(of802, password), false);
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        manager.applyPreparedRestore(manager.prepareRestore(chosen, password), false);
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
     }
 }

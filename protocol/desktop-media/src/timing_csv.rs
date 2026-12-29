@@ -26,7 +26,7 @@
 //! doc, "Scan line and capability"): `scan_line_at_present` and `in_vblank_at_present`
 //! (`D3DKMTGetScanLine`, 1 or 0) and `race_reason` (`on`, or what rules racing out: `no tearing`,
 //! `no scanline`, `no scan seen`, `scan rows differ from the display's`, `not fullscreen`,
-//! `no VRR`, `no idle at this frame rate`, `no VRR scan restart`, `no scanline, VRR on`, the words of
+//! `no VRR`, `no idle at this frame rate`, `no VRR scan restart`, `no scanline VRR on`, the words of
 //! `stream::scanline::Reason`; empty while it is being checked); all empty when the beam race is
 //! off.
 //! Four more describe how the frame was put on the screen (docs/beam-racing.md, "Raced
@@ -202,6 +202,10 @@ pub struct TimingCsv {
 /// The file named by `NIGHTJAR_TIMING_CSV`, if it is set.
 pub fn path_from_env() -> Option<PathBuf> {
     let value = std::env::var_os("NIGHTJAR_TIMING_CSV").filter(|v| !v.is_empty())?;
+    // An iPhone's app folder has a new name with each install: a plain file name goes to the
+    // folder the Files app shows (Library/Caches on an Apple TV).
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    let value = nightjar_desktop_config::downloads_dir()?.join(value);
     Some(resolve(Path::new(&value)))
 }
 
@@ -480,7 +484,15 @@ fn write_extra_fields(out: &mut String, row: &Row) {
     field(out, timestamp(flip.stat_sync_us));
     field(out, row.scan.line);
     field(out, row.scan.vblank.map(u8::from));
-    field(out, Some(row.scan.reason));
+    // Readers split on commas even inside quotes. The verdict is the only free text:
+    // status is always "rendered" and presentation flags are fixed names joined by '|'.
+    out.push(',');
+    out.extend(
+        row.scan
+            .reason
+            .chars()
+            .filter(|&c| !matches!(c, ',' | '"' | '\r' | '\n')),
+    );
     field(out, timestamp(flip.issued_us));
     field(out, row.glass.frame);
     milliseconds(out, row.glass.to_glass_us.map(|us| us * 1000));

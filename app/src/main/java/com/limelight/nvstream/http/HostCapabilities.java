@@ -87,6 +87,7 @@ public final class HostCapabilities {
         SHARED_FOLDERS(0),
         COOP(0),
         MIC_ONLY(0),
+        SPEAKERS_ONLY(0),
         CONTINUE_HERE(0),
         PC_RESTART(0),
         PC_SHUTDOWN(0),
@@ -94,6 +95,9 @@ public final class HostCapabilities {
         HOST_UPDATE(0),
         PAIRING_APPROVE(0),
         QUICK_SUSPEND(0),
+        PAUSE_AND_PLAY(0),
+        TARGETED_QUIT(0),
+        TARGETED_END(0),
         STREAM_DVR(0),
         AWAY_WAKE_RELAY(0),
         STREAM_DOCTOR_V2(0),
@@ -107,6 +111,7 @@ public final class HostCapabilities {
         CHACHA_CIPHER(0),
         AEAD_AUDIO(0),
         ACKED_LTR(0),
+        INPUT_REPEAT(0),
         HDR_CALIBRATION(0),
         GAMEPAD_OVERRIDE(0),
         WORKSTATION_WORKSPACES(0),
@@ -116,8 +121,15 @@ public final class HostCapabilities {
         WIFI_KEEP_AWAKE(0),
         PRIVACY_CURTAIN(0),
         MONITOR_SWITCH(0),
+        /** Native session.frame_generation: the PC has Lossless Scaling and takes the running game's choice. */
+        FRAME_GENERATION(0),
         DVR_DOWNLOAD(0),
-        WORKSTATION_AGENT(0);
+        WORKSTATION_AGENT(0),
+        GAME_UPDATES(0),
+        /** ScreenChangeVersion 1: the PC's virtual display takes a foldable's other screen's size too. */
+        SCREEN_CHANGE(0),
+        /** Native audio.headphone_surround: the PC renders surround for headphones and takes a launch's choice of it. */
+        HEADPHONE_SURROUND(0);
 
         @StringRes public final int label;
 
@@ -211,6 +223,7 @@ public final class HostCapabilities {
     private final String json;
     private final Family family;
     private final String hostVersion;
+    private final GameQuitTarget gameQuitTarget;
     private final int nativeApiVersion;
     private final int internetPlayVersion;
     private final int hdrFormats;
@@ -226,6 +239,7 @@ public final class HostCapabilities {
         this.json = null;
         this.family = Family.UNKNOWN;
         this.hostVersion = null;
+        this.gameQuitTarget = GameQuitTarget.LEGACY;
         this.nativeApiVersion = -1;
         this.internetPlayVersion = Integer.MIN_VALUE;
         this.hdrFormats = 0;
@@ -244,6 +258,7 @@ public final class HostCapabilities {
 
     private HostCapabilities(Json.Obj snap) {
         this.json = snap.isNull("json") ? null : snap.getString("json");
+        this.gameQuitTarget = GameQuitTarget.read(snap);
         this.family = Family.valueOf(snap.getString("family"));
         this.hostVersion = snap.isNull("host_version") ? null : snap.getString("host_version");
         this.nativeApiVersion = snap.getInt("native_api_version");
@@ -306,6 +321,7 @@ public final class HostCapabilities {
     public Family family() { return family; }
     public boolean isRubylight() { return family == Family.RUBYLIGHT; }
     public String hostVersion() { return hostVersion; }
+    public GameQuitTarget gameQuitTarget() { return gameQuitTarget; }
     public int nativeApiVersion() { return nativeApiVersion; }
     /** Play over the internet on the PC: 0 while it is off there, -1 without it, {@code Integer.MIN_VALUE} unknown. */
     public int internetPlayVersion() { return internetPlayVersion; }
@@ -408,6 +424,11 @@ public final class HostCapabilities {
         } catch (Json.SyntaxException e) {
             return null;
         }
+    }
+
+    /** False for a version that is missing or unreadable, and for the pre-releases of {@code minimum}. */
+    public static boolean rubylightAtLeast(String version, String minimum) {
+        return versionAtLeast(parseRubylightVersion(version), parseRubylightVersion(minimum));
     }
 
     static boolean versionAtLeast(long[] version, long[] minimum) {

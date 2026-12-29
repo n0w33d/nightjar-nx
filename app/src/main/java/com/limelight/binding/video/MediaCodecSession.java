@@ -12,7 +12,6 @@ import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.Surface;
@@ -188,10 +187,18 @@ final class MediaCodecSession {
         return DecoderSelection.supportsProfile(r.decoderFor(r.videoFormat), mimeType, profile);
     }
 
+    private boolean owns(MediaCodec codec) {
+        return codec != null && !r.stopping && codec == r.videoDecoder;
+    }
+
     boolean configureAndStartDecoder(MediaFormat format) {
+        // Cleanup can abandon a vendor call after the bounded join. Keep its identity stable,
+        // and never continue setup on an abandoned codec (or on its replacement).
+        MediaCodec codec = r.videoDecoder;
+        if (!owns(codec)) return false;
         applyRequiredInputSize(format, Math.max(streamMaxInputSize(), r.requiredInputBufferSize));
         // A stream handed back from Vulkan draws on the standard renderer from here
-        if (!r.vulkanHelper.handOverFromVulkan()) {
+        if (!r.vulkanHelper.handOverFromVulkan() || !owns(codec)) {
             return false;
         }
         // Set HDR metadata if present
@@ -219,7 +226,7 @@ final class MediaCodecSession {
                 if (r.fullRangeVulkanPending) {
                     r.fullRangeVulkanPending = false;
                     r.fullRangeVulkanActive = true;
-                    String decoderName = r.videoDecoder != null ? r.videoDecoder.getName() : r.activeDecoderName;
+                    String decoderName = codec.getName();
                     boolean mediaTek = MediaCodecHelper.isMediaTekDecoder(decoderName);
                     r.vulkanHelper.notifyFullRange(mediaTek
                             ? R.string.full_range_vulkan_switched_mediatek
@@ -228,10 +235,12 @@ final class MediaCodecSession {
                 // Vulkan paces its own frames; stop any Choreographer thread started before a mid-stream switch.
                 r.vsyncPacer.quitChoreographerThread();
                 r.colorLut.applyToActivePresenter();
+                r.magnifier.onPresenterReady();
             } else {
                 r.wantVulkan = false;
                 String detail = VulkanRendererBridge.getLastError();
                 if (r.vulkanHelper.frameWarp) r.vulkanHelper.declineFrameWarp(R.string.frame_warp_reason_renderer);
+                r.vulkanHelper.declineFrameGeneration(R.string.frame_warp_reason_renderer);
                 // Frame Warp chooses Vulkan unasked; only a user who asked for it hears it is unused.
                 if (r.prefs.vulkanRender) {
                     r.vulkanHelper.notifyVulkanUnused(r.context.getString(R.string.vulkan_reason_start) +
@@ -244,16 +253,19 @@ final class MediaCodecSession {
                     r.vulkanHelper.notifyFullRange(R.string.full_range_vulkan_unavailable);
                 }
                 r.colorLut.onPresenterHandedBackToDirect();
+                r.magnifier.onPresenterHandedBackToDirect();
             }
         }
         Surface surface = r.vulkanRenderer != null ? r.vulkanRenderer.getDecoderSurface() :
                 r.upscaler == null ? r.renderTarget : r.upscaler.getInputSurface();
         // Register MediaCodec.Callback BEFORE configure()/start() when async mode is active.
-        r.asyncMode.registerCallback(r.videoDecoder);
+        if (!owns(codec)) return false;
+        r.asyncMode.registerCallback(codec);
+        if (!owns(codec)) return false;
         String mimeType = format.getString(MediaFormat.KEY_MIME);
         boolean dolbyVision = HdrFormatPolicy.MIME_DOLBY_VISION.equals(mimeType);
         try {
-            r.videoDecoder.configure(format, surface, null, 0);
+            codec.configure(format, surface, null, 0);
         } catch (IllegalArgumentException e) {
             // Recovery reads IllegalArgumentException as an invalid surface and quietly stops the
             // stream. A decoder refusing the grown input buffer must go through reset and
@@ -263,17 +275,20 @@ final class MediaCodecSession {
             }
             throw e;
         }
-        r.videoDecoder.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT);
+        if (!owns(codec)) return false;
+        codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT);
+        if (!owns(codec)) return false;
         // Set dolbyVisionActive BEFORE start() so an immediate async MediaCodec.Callback.onError
         // triggers dvRuntimeFallback cleanly instead of retrying the broken DV decoder (nightjar#249).
         r.dolbyVisionActive = dolbyVision;
         try {
-            r.videoDecoder.start();
+            codec.start();
         } catch (RuntimeException e) {
             r.dolbyVisionActive = false;
             throw e;
         }
 
+        if (!owns(codec)) return false;
         r.configuredFormat = format;
         boolean directSurface = r.vulkanRenderer == null && r.upscaler == null && r.packing == null;
         int hdr10PlusProfile = hdr10PlusProfileForMime(mimeType);
@@ -284,6 +299,7 @@ final class MediaCodecSession {
                 !r.codecSelector.sdr10 &&
                 (r.prefs == null || r.prefs.hdrFormat != HdrFormatChoice.HDR10) &&
                 HdrFormatPolicy.passesHdr10Plus(HdrPolicy.displayHdrTypes(r.outputDisplay), r.getStreamTransfer());
+        r.vulkanHelper.noteHdr10PlusSeen();
         r.directHdr10Plus = directHdr10Plus;
         r.directHdr10PlusProfileSupported = directHdr10Plus &&
                 DecoderSelection.supportsProfile(r.decoderFor(r.videoFormat), mimeType, hdr10PlusProfile);
@@ -300,28 +316,32 @@ final class MediaCodecSession {
         r.framePresenter.resetFullRangeDeferral();
 
         try {
-            setFrameRenderedListener();
+            setFrameRenderedListener(codec);
         } catch (IllegalStateException e) {
             LimeLog.warning("Frame rendered listener unavailable: " + e);
         }
 
-        reassertLowLatencyParameters(format);
+        if (!owns(codec)) return false;
+        reassertLowLatencyParameters(codec, format);
+        if (!owns(codec)) return false;
 
         // Vendor parameters are applied at start; echoed or declared values confirm acceptance.
         // These only describe the decoder; a failure here must not count as a rejected configure.
         try {
-            inputFormat = r.videoDecoder.getInputFormat();
+            MediaFormat configuredInput = codec.getInputFormat();
+            if (!owns(codec)) return false;
+            inputFormat = configuredInput;
             LimeLog.info("Input format: " + inputFormat);
             r.telemetry.updateDecoderDiagnostics();
         } catch (RuntimeException e) {
             LimeLog.warning("Decoder diagnostics unavailable: " + e);
             r.telemetry.decoderDiagnostics = "";
         }
-        return true;
+        return owns(codec);
     }
 
     // Some decoders only honour low-latency settings sent after start, so send them again at runtime.
-    private void reassertLowLatencyParameters(MediaFormat format) {
+    private void reassertLowLatencyParameters(MediaCodec codec, MediaFormat format) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return;
         }
@@ -329,7 +349,7 @@ final class MediaCodecSession {
         if (format.containsKey(MediaFormat.KEY_LOW_LATENCY)) {
             params.putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, format.getInteger(MediaFormat.KEY_LOW_LATENCY));
         }
-        List<String> vendorParams = MediaCodecHelper.getIntegerVendorParameters(r.videoDecoder.getName());
+        List<String> vendorParams = MediaCodecHelper.getIntegerVendorParameters(codec.getName());
         if (vendorParams != null) {
             for (String key : vendorParams) {
                 if (format.containsKey(key)) {
@@ -337,11 +357,11 @@ final class MediaCodecSession {
                 }
             }
         }
-        if (params.isEmpty()) {
+        if (params.isEmpty() || !owns(codec)) {
             return;
         }
         try {
-            r.videoDecoder.setParameters(params);
+            codec.setParameters(params);
         } catch (Exception e) {
             LimeLog.warning("Decoder rejected runtime low-latency parameters: " + e);
         }
@@ -355,14 +375,17 @@ final class MediaCodecSession {
 
     boolean tryConfigureDecoder(MediaCodecInfo selectedDecoderInfo, MediaFormat format, boolean throwOnCodecError) {
         boolean configured = false;
+        MediaCodec codec = null;
         try {
+            if (r.stopping) return false;
             if (r.decoderAbandoned) {
                 // The abandoned instance was dropped in cleanup and is never reused; this
                 // configure always creates a fresh one below.
                 LimeLog.warning("Configuring a fresh decoder after the previous one was abandoned unreleased");
                 r.decoderAbandoned = false;
             }
-            r.videoDecoder = MediaCodec.createByCodecName(selectedDecoderInfo.getName());
+            codec = MediaCodec.createByCodecName(selectedDecoderInfo.getName());
+            if (!r.recovery.publishDecoder(codec)) return false;
             if (!configureAndStartDecoder(format)) {
                 return false;
             }
@@ -392,13 +415,13 @@ final class MediaCodecSession {
                 throw new IllegalStateException(e);
             }
         } finally {
-            if (!configured && r.videoDecoder != null) {
+            if (!configured && owns(codec)) {
                 r.dolbyVisionActive = false;
                 r.directHdr10Plus = false;
                 r.directHdr10PlusProfileSupported = false;
                 r.reconfigure.reconfigureLimits = null;
-                r.videoDecoder.release();
                 r.videoDecoder = null;
+                codec.release();
             }
         }
         return configured;
@@ -643,9 +666,10 @@ final class MediaCodecSession {
     void onConfigureTrySucceeded(MediaCodecInfo selectedDecoderInfo, String mimeType, MediaFormat mediaFormat,
                                  int tryNumber, boolean retryWithoutUpscaling, boolean dolbyVision) {
         boolean androidLowLatency = MediaCodecHelper.asksForAndroidLowLatency(mediaFormat);
+        // How many outputs this decoder can spare. Whether a second one waits is up to Bunches.
         r.outputBufferQueueLimit = DecoderQueuePolicy.outputLimit(selectedDecoderInfo.getName(),
                 androidLowLatency && MediaCodecHelper.decoderSupportsAndroidRLowLatency(selectedDecoderInfo, mimeType),
-                true, tryNumber != 0 || r.codecRecoveryAttempts != 0);
+                false, tryNumber != 0 || r.codecRecoveryAttempts != 0);
         r.configuredOutputBufferQueueLimit = r.outputBufferQueueLimit;
         if (retryWithoutUpscaling) {
             r.upscalingPolicy.fail(UpscalingPolicy.Reason.GPU_ERROR);
@@ -708,21 +732,28 @@ final class MediaCodecSession {
     }
 
     void setFrameRenderedListener() {
+        setFrameRenderedListener(r.videoDecoder);
+    }
+
+    private void setFrameRenderedListener(MediaCodec codec) {
+        if (!owns(codec)) return;
         // MediaCodec's callback on the GPU path refers to the intermediate texture, not the display.
         android.os.Handler handler = r.renderCallbackHandler != null ? r.renderCallbackHandler : r.latencyHandler;
         if (r.upscaler == null && r.vulkanRenderer == null && handler != null) {
-            r.videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+            codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
                 @Override
                 public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
                     // Callbacks may be batched; their timestamp, not delivery time, measures rendering.
                     r.frameLatencyStats.onFrameRendered(presentationTimeUs, renderTimeNanos, System.nanoTime());
+                    r.vsyncPacer.onFrameShown(presentationTimeUs, renderTimeNanos);
                     if (r.hostFrameTimes) {
                         r.inFlight.onRendered(presentationTimeUs);
                     }
                     r.framePresenter.cadenceGuard.onFrameRenderedCallback();
+                    r.reconfigure.noteShown(presentationTimeUs);
                 }
             }, handler);
-            frameRenderedListenerSet = true;
+            if (owns(codec)) frameRenderedListenerSet = true;
         }
     }
 
@@ -835,7 +866,7 @@ final class MediaCodecSession {
 
     void prepareForStop() {
         // Let the decoding code know to ignore codec exceptions now
-        r.stopping = true;
+        r.recovery.stop();
         SubmitHandoff<MediaCodecDecodeLoop.HandedUnit> handoff = r.submitHandoff;
         if (handoff != null) handoff.close(0);
         if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
@@ -851,20 +882,6 @@ final class MediaCodecSession {
             r.rendererThread.interrupt();
         }
 
-        // Stop any active codec recovery operations
-        if (r.hangResetPending || Looper.myLooper() == Looper.getMainLooper()) {
-            // A reset holds the monitor inside MediaCodec: for seconds (the restart an HDR change
-            // asks for, a big AV1 decoder's) or for good (one that hung, which the watchdog ends the
-            // stream for). The UI must not wait for it (#69). Waiting threads look at the type again
-            // within a second, and stop() repeats this with the wake-up on the shutdown worker.
-            r.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE);
-        } else {
-            synchronized (r.codecRecoveryMonitor) {
-                r.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE);
-                r.codecRecoveryMonitor.notifyAll();
-            }
-        }
-
         // The output surface may be about to go away, so stop presenting to it now. From the UI this
         // waits for the GPU at most 2.5 s; destroy() on the shutdown worker waits for the rest (#73).
         VulkanRendererBridge vulkan = r.vulkanRenderer;
@@ -872,6 +889,7 @@ final class MediaCodecSession {
             // The problem report's row is written after the stop, which the renderer no longer answers
             String diagnostics = vulkan.getDiagnosticsText();
             if (diagnostics != null) r.vulkanHelper.vulkanDiagnostics = diagnostics;
+            r.vulkanHelper.noteHdr10PlusSeen();
             vulkan.stop();
         }
         // Volatile read, never the recovery monitor: a publish racing this stop is either seen
@@ -968,19 +986,21 @@ final class MediaCodecSession {
             r.vulkanHelper.closeUpscaler();
         }
         r.framePresenter.cadenceGuard.resetDisplayCallbacks();
-        r.refreshSlots.close(); r.vsyncPacer.holdStamp.close(); r.residency.close(); r.debt.close();
+        r.refreshSlots.close(); r.sourceBeat.close(); r.bunches.close(); r.vsyncPacer.holdStamp.close(); r.residency.close(); r.debt.close();
         r.inFlight.close(); r.framePresenter.displayQueue.close(); r.presentScheduler.close(); r.compositorWatch.close();
-        r.telemetry.lossWindow.close(); r.telemetry.pyroWaveLossWindow.close();
+        r.telemetry.lossWindow.close(); r.telemetry.pyroWaveLossWindow.close(); r.lateFrames.close();
         if (r.recoveryBackoff != null) r.recoveryBackoff.close();
+        ExternalHold externalHold = r.vsyncPacer.externalHold;
+        if (externalHold != null) externalHold.close();
     }
 
     // Promotes None/Flush to Restart and leaves Reset alone.
     void requestRestart(String reason) {
         r.restartReason = reason;
         LimeLog.info("Decoder restart requested: " + reason);
-        if (!r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE,
+        if (!r.recovery.promote(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE,
                 MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART)) {
-            r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH,
+            r.recovery.promote(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH,
                     MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART);
         }
         r.asyncMode.requestQuiesce();

@@ -1,7 +1,15 @@
 use super::*;
 
 fn test_dock(a: &Available, saved: usize) -> Dock {
-    dock(a, saved, &model::Buttons::new(), &Gates::default())
+    dock(
+        a,
+        saved,
+        &model::Buttons::new(),
+        &Gates {
+            quick_suspend: a.suspend.is_some(),
+            ..Gates::default()
+        },
+    )
 }
 
 fn dock_tile_id(d: &Dock, module: Module, index: usize) -> Option<&'static str> {
@@ -33,7 +41,7 @@ fn a_button_runs_a_way_out_or_a_tile_the_user_gave_it() {
     );
     assert_eq!(dock_button_leave(&menu, Hotkey::Rb), None);
     assert_eq!(menu.hotkey(Hotkey::Rb), None);
-    assert_eq!(Page::ConfirmDisconnect.title(), tr("Disconnect"));
+    assert_eq!(Page::ConfirmDisconnect.title(), tr("Leave"));
 }
 
 #[test]
@@ -104,6 +112,7 @@ fn everything() -> Available {
     Available {
         keyboard: false,
         pc_keyboard: true,
+        magnifier: Some(true),
         mouse: Some(true),
         overlay: true,
         shortcuts: true,
@@ -118,6 +127,7 @@ fn everything() -> Available {
         usb: true,
         controller_settings: true,
         guests: true,
+        split_screen: false,
         suspend: Some(false),
         dvr: None,
         party_audio: false,
@@ -291,7 +301,7 @@ fn the_desktop_names_each_tile_as_the_model_and_android_do() {
         .collect();
     named.push((model::ADD, en("Add shortcut")));
     named.push((model::CLOSE, en("Return to stream")));
-    named.push(("disconnect", en("Disconnect")));
+    named.push(("disconnect", en("Leave")));
     named
         .extend([HostExit::CloseGame, HostExit::QuitApp].map(|exit| (exit_id(exit), exit.label())));
     let (english, german) = (
@@ -509,9 +519,9 @@ fn frame(
     (nodes, focus)
 }
 
-/// Quit game in the footer is a quiet outlined soft-danger pill with red words.
+/// Quit game in the footer has danger's soft fill and ink.
 #[test]
-fn quit_game_in_the_footer_is_quiet_with_red_words() {
+fn quit_game_in_the_footer_has_dangers_ink() {
     crate::theme::own_palette();
     let ctx = egui::Context::default();
     crate::theme::apply(&ctx);
@@ -527,6 +537,8 @@ fn quit_game_in_the_footer_is_quiet_with_red_words() {
         egui::Window::new("Control Center")
             .id(egui::Id::unique("footer-test"))
             .title_bar(false)
+            // A window that fades in would dim every ink.
+            .fade_in(false)
             .min_width(412.0)
             .max_width(412.0)
             .show(ui.ctx(), |ui| {
@@ -541,6 +553,8 @@ fn quit_game_in_the_footer_is_quiet_with_red_words() {
             egui::Window::new("Control Center")
                 .id(egui::Id::unique("footer-test"))
                 .title_bar(false)
+                // A window that fades in would dim every ink.
+                .fade_in(false)
                 .min_width(412.0)
                 .max_width(412.0)
                 .show(ui.ctx(), |ui| {
@@ -554,7 +568,7 @@ fn quit_game_in_the_footer_is_quiet_with_red_words() {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, quit_ink)),
             egui::Shape::Text(t) if t.galley.text() == "Quit game" => {
-                *quit_ink = t.galley.job.sections.first().map(|s| s.format.color)
+                *quit_ink = Some(t.fallback_color)
             }
             _ => {}
         }
@@ -566,8 +580,8 @@ fn quit_game_in_the_footer_is_quiet_with_red_words() {
         .for_each(|c| walk(&c.shape, &mut quit_ink));
     assert_eq!(
         quit_ink,
-        Some(*crate::theme::ERROR),
-        "Quit game's words are red"
+        Some(*crate::theme::ON_ERROR_CONTAINER),
+        "Quit game's words are danger's"
     );
 }
 
@@ -594,11 +608,7 @@ fn the_ways_out_sit_side_by_side_across_the_panel() {
             .map(|(_, r)| *r)
             .unwrap_or_else(|| panic!("{name} in {nodes:#?}"))
     };
-    let (ret, disconnect, close) = (
-        find("Return to stream"),
-        find("Disconnect"),
-        find("Quit game"),
-    );
+    let (ret, disconnect, close) = (find("Return to stream"), find("Leave"), find("Quit game"));
     assert!(
         ret.bottom() <= disconnect.top() + 1.0,
         "Return to stream sits above Disconnect"
@@ -618,17 +628,17 @@ fn the_ways_out_sit_side_by_side_across_the_panel() {
     assert!(
         !nodes
             .iter()
-            .any(|(label, _)| label.starts_with("End session")),
+            .any(|(label, _)| label.starts_with("Leave and restore PC")),
         "End session is under Power"
     );
     let spoken = nodes
         .iter()
-        .find(|(label, _)| label.starts_with("Disconnect"))
+        .find(|(label, _)| label.starts_with("Leave"))
         .unwrap()
         .0
         .clone();
     assert!(
-        spoken.starts_with("Disconnect, "),
+        spoken.starts_with("Leave, "),
         "Disconnect's keys are read out: {spoken}"
     );
 }
@@ -659,9 +669,9 @@ fn quitting_on_disconnect_shows_one_clear_exit_and_cancel_owns_initial_focus() {
             .0;
         }
         let count = |text: &str| nodes.iter().filter(|(s, _)| s.starts_with(text)).count();
-        assert_eq!(count("Leave and quit"), 1);
+        assert_eq!(count("Quit game"), 1);
         assert_eq!(count("Return to stream"), 1);
-        assert_eq!(count("Disconnect") + count("Quit game"), 0);
+        assert_eq!(count("Leave"), 0);
     }
     for quitting in [true, false] {
         let mut focus = None;
@@ -928,8 +938,8 @@ fn pc_keyboard_tile_is_offered_on_desktop_and_assignable_to_controller_buttons()
         Some("pc_keyboard")
     );
     assert_eq!(
-        d.tab_of("pc_keyboard"),
-        Some(nightjar_policy::control_center::DrawerTab::ControlsPc)
+        nightjar_policy::control_center::module_of("pc_keyboard"),
+        Some(Module::Controller)
     );
 }
 
@@ -965,4 +975,36 @@ fn tile_buttons_follow_the_controller_in_hand() {
         [None; 4],
         "a remote or a keyboard can't press them"
     );
+}
+
+/// Offered only with a Siri Remote, as a row the model keeps under Controller and never gives a button.
+#[test]
+fn the_siri_remote_switch_is_offered_only_with_its_state() {
+    let offered = |on| {
+        offers(&Available {
+            remote_pointer: on,
+            ..everything()
+        })
+        .into_iter()
+        .find(|offer| offer.id == "remote_pointer")
+    };
+    assert_eq!(offered(None), None);
+    assert_eq!(offered(Some(false)).and_then(|o| o.on), Some(false));
+    assert_eq!(offered(Some(true)).and_then(|o| o.on), Some(true));
+    let d = test_dock(
+        &Available {
+            remote_pointer: Some(false),
+            ..everything()
+        },
+        1,
+    );
+    assert!(
+        d.page(Module::Controller)
+            .unwrap()
+            .rows
+            .contains(&"remote_pointer")
+    );
+    assert!(ASSIGNABLE.iter().all(|(id, _)| *id != "remote_pointer"));
+    let tile = remote_pointer_tile(true);
+    assert_eq!((tile.id, tile.on), ("remote_pointer", Some(true)));
 }

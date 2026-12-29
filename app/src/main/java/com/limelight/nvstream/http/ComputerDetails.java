@@ -96,6 +96,8 @@ public class ComputerDetails {
     public AddressTuple localAddress;
     public AddressTuple remoteAddress;
     public AddressTuple manualAddress;
+    /** Only while a typed address is added: it named no port, so the ports beside another host are asked too. */
+    public boolean typedWithoutPort;
     public AddressTuple ipv6Address;
     /**
      * The known address the user chose to always connect through, or null for the automatic pick
@@ -137,7 +139,10 @@ public class ComputerDetails {
     public boolean ownWay;
     /** The last poll found this PC offline, from another network than the PC's own. Not saved. */
     public boolean fromAway;
-    /** What to do about an offline PC from another network, for Away.adviceText; Away.NONE for nothing. Not saved. */
+    /**
+     * What to do about an offline PC from another network, for Away.adviceText; Away.NONE for nothing. A PC that is not
+     * known to be offline yet has it only while it is looked for over the internet. Not saved.
+     */
     public int awayAdvice = -1;
     /**
      * The last poll reached none of the PC's addresses, and at one of them another certificate than the pinned one
@@ -189,6 +194,12 @@ public class ComputerDetails {
                 pyroWaveBurstProbe;
     }
 
+    /** Offline PCs can lack live pairing and permission data. Explicit denials still apply. */
+    public boolean allowsGameShortcuts() {
+        return uuid != null && !uuid.isEmpty() && (pairState == null || pairState == PairingManager.PairState.PAIRED)
+                && hasPermission(PERMISSION_LAUNCH);
+    }
+
     public boolean hasPermission(int mask) {
         // Hosts without Apollo permissions retain their existing behavior.
         return permission == -1 || (permission & mask) != 0;
@@ -228,6 +239,7 @@ public class ComputerDetails {
         this.pinnedAddress = details.pinnedAddress;
         update(details);
         this.alias = details.alias;
+        this.typedWithoutPort = details.typedWithoutPort;
     }
 
     /** The PC's known addresses without repeats, in the automatic pick's order: local, manual, remote, IPv6. */
@@ -344,7 +356,7 @@ public class ComputerDetails {
                 virtualDisplayFrameLimiterEnabled, frameLimiterFpsLimitMilliHz, pyroWaveHostLinkMbps,
                 pyroWaveBandwidthProbeBytes, pyroWaveBurstProbe, pyroWaveCriticalFecPercentage,
                 pyroWaveMinParityShards, packed444Modes, hostPlatform, hostLastFailure, internetPath, unreachable,
-                anotherCertificate, internetKey, ownWay, fromAway, awayAdvice,
+                anotherCertificate, internetKey, ownWay, fromAway, awayAdvice, typedWithoutPort,
         };
     }
 

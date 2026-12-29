@@ -13,6 +13,7 @@ import android.view.KeyEvent;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.limelight.R;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
@@ -104,7 +105,11 @@ public class WorkSessionControllerTest {
     }
 
     private void attachSession(WorkSessionController controller) {
-        transport.reply("pc", "workstation.status", NativeApiFixtures.ok(STATUS_ACTIVE));
+        attachSession(controller, STATUS_ACTIVE);
+    }
+
+    private void attachSession(WorkSessionController controller, String status) {
+        transport.reply("pc", "workstation.status", NativeApiFixtures.ok(status));
         controller.refresh(true);
         assertTrue(controller.isProjected());
         transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
@@ -249,6 +254,32 @@ public class WorkSessionControllerTest {
         assertFalse(end.getObject("action").getBoolean("confirm_end"));
         assertEquals(2, host.refusals.size());
         assertEquals("end", host.refusals.get(1));
+    }
+
+    /** The PC writes them in English, and they say what a person can do. */
+    @Test
+    @Config(qualifiers = "de")
+    public void whyWorkShowsNoWindowIsSaidInTheLanguageOfTheApp() {
+        host.context = RuntimeEnvironment.getApplication();
+        String[][] cases = {
+                {"Work didn't start, because its program opened no window that can be shown. Try again.",
+                        host.context.getString(R.string.ws_refused_no_window_start)},
+                {"Work is still running on the PC, but none of its windows can be shown right now. "
+                        + "Try again in a moment.", host.context.getString(R.string.ws_refused_no_window)},
+                {"Something else.", "Something else."},
+        };
+        assertTrue("German string, not an English fallback", cases[0][1].contains("Fenster"));
+        assertTrue("German string, not an English fallback", cases[1][1].contains("Fenster"));
+        WorkSessionController controller = controller();
+        transport.reply("pc", "workstation.status", NativeApiFixtures.ok(STATUS_ACTIVE));
+        controller.refresh(true);
+        assertTrue(controller.isProjected());
+        for (String[] c : cases) {
+            transport.reply("pc", "workstation.session", NativeApiFixtures.ok(
+                    REFUSED_JSON.replaceFirst("\"message\":\"[^\"]*\"", "\"message\":\"" + c[0] + "\"")));
+            controller.start();
+            assertEquals(c[1], controller.state().lastError());
+        }
     }
 
     @Test
@@ -617,25 +648,176 @@ public class WorkSessionControllerTest {
                 .replace("\"displays\":2", "\"capabilities\":{\"security_key\":true,"
                         + "\"wheel_input\":true,\"pen_input\":true,\"clipboard_image\":true,"
                         + "\"files_download\":true,\"file_cancel\":true,\"multi_app\":true,\"microphone\":true,"
-                        + "\"desktop_presentation\":true},\"displays\":2");
+                        + "\"desktop_presentation\":true,\"window_end\":true},\"displays\":2");
         WorkSessionController controller = controller();
         transport.reply("pc", "workstation.status", NativeApiFixtures.ok(caps));
         controller.refresh(true);
         transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
         controller.start();
         assertFalse(bridge.capabilityCalls.isEmpty());
-        assertEquals("1,1,1,1,1,1,1,1,1,1",
+        assertEquals("1,1,1,1,1,1,1,1,1,1,1",
                 bridge.capabilityCalls.get(bridge.capabilityCalls.size() - 1));
 
-        // Losing the Tablet grant immediately revokes pen gating in the native session.
+        // Losing the Tablet grant immediately revokes pen gating in the native session. This host
+        // doesn't say when it stops a window, so it is never asked to.
         controller.applyStatusJson(Json.parseObject(STATUS_ACTIVE.replace(
                 "\"peripherals\":[\"playback\"]", "\"peripherals\":[\"playback\"]")
                 .replace("\"displays\":2", "\"capabilities\":{\"security_key\":true,"
                         + "\"wheel_input\":true,\"pen_input\":true,\"clipboard_image\":true,"
                         + "\"files_download\":true,\"multi_app\":true,\"microphone\":true,"
                         + "\"desktop_presentation\":true},\"displays\":2")));
-        assertEquals("1,1,1,1,1,0,1,1,1,0",
+        assertEquals("1,1,1,1,1,0,1,1,1,0,0",
                 bridge.capabilityCalls.get(bridge.capabilityCalls.size() - 1));
+    }
+
+    @Test
+    public void aPcThatMatchesTheScreenIsAskedForItsSizeOnceWithEachAttachment() {
+        host.context = RuntimeEnvironment.getApplication();
+        WorkSessionController controller = controller();
+        transport.reply("pc", "workstation.status", NativeApiFixtures.ok(STATUS_ACTIVE.replace(
+                "\"displays\":2", "\"capabilities\":{\"match_screen\":true},\"displays\":2")));
+        controller.refresh(true);
+        assertFalse(transport.calls.contains("pc|workstation.displays"));
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        controller.start();
+        assertEquals(1, Collections.frequency(transport.calls, "pc|workstation.displays"));
+        // There is no usable answer. Nobody asked here, so the PC only keeps its size.
+        assertNull(controller.state().lastError());
+        controller.refresh(true);
+        assertEquals(1, Collections.frequency(transport.calls, "pc|workstation.displays"));
+
+        // Nor is a window too small for a desktop anybody's mistake.
+        host.context.getResources().getDisplayMetrics().widthPixels = 150;
+        controller.state().matchScreenOf(host.context, false);
+        assertEquals(2, Collections.frequency(transport.calls, "pc|workstation.displays"));
+        assertNull(controller.state().lastError());
+
+        controller.state().matchScreenOf(host.context, true);
+        assertNotNull(controller.state().lastError());
+    }
+
+    @Test
+    public void aWindowThatKeepsFailingIsExplainedOnce() {
+        Application app = RuntimeEnvironment.getApplication();
+        host.context = app;
+        WorkSessionController controller = new WorkSessionController(
+                client(), bridge, certDer, host, Runnable::run, Runnable::run);
+        attachSession(controller);
+        controller.pollTickOffMainForTest();
+        assertEquals(0, org.robolectric.shadows.ShadowToast.shownToastCount());
+
+        bridge.windowFailing = true;
+        controller.pollTickOffMainForTest();
+        controller.pollTickOffMainForTest();
+        assertEquals(1, org.robolectric.shadows.ShadowToast.shownToastCount());
+        assertEquals(app.getString(com.limelight.R.string.ws_window_failing),
+                org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
+    }
+
+    @Test
+    public void workWithoutAWindowSaysSoAndStaysConnected() {
+        Application app = RuntimeEnvironment.getApplication();
+        host.context = app;
+        host.primarySurfaceHost = new WorkSurfaceHost(app);
+        WorkSessionController controller = new WorkSessionController(
+                client(), bridge, certDer, host, Runnable::run, Runnable::run);
+        attachSession(controller);
+        controller.pollTickOffMainForTest();
+        android.widget.TextView message = host.primarySurfaceHost.blankMessage();
+        assertEquals(android.view.View.GONE, message.getVisibility());
+
+        bridge.noWindowOpen = true;
+        bridge.transportEvents.add(new String[]{"video_waiting", "video"});
+        controller.pollTickOffMainForTest();
+        assertEquals(app.getString(com.limelight.R.string.ws_no_window),
+                message.getText().toString());
+        assertEquals(android.view.View.VISIBLE, message.getVisibility());
+        assertTrue(controller.isConnected());
+        assertEquals(0, org.robolectric.shadows.ShadowToast.shownToastCount());
+
+        bridge.noWindowOpen = false;
+        bridge.transportEvents.add(new String[]{"video_bound", "video"});
+        controller.pollTickOffMainForTest();
+        assertEquals(android.view.View.GONE, message.getVisibility());
+    }
+
+    @Test
+    public void aMissingPictureNamesTheSideAtFault() {
+        Application app = RuntimeEnvironment.getApplication();
+        host.context = app;
+        host.primarySurfaceHost = new WorkSurfaceHost(app);
+        WorkSessionController controller = new WorkSessionController(
+                client(), bridge, certDer, host, Runnable::run, Runnable::run);
+        attachSession(controller);
+        android.widget.TextView message = host.primarySurfaceHost.blankMessage();
+        // A PC that refuses its desktop is no Work without a window.
+        bridge.noWindowOpen = true;
+        String[] reasons = {"refused", "useless_answer", "not_shown", "none_came"};
+        int[] texts = {
+                com.limelight.R.string.ws_no_picture_refused,
+                com.limelight.R.string.ws_no_picture_answer,
+                com.limelight.R.string.ws_no_picture_not_shown,
+                com.limelight.R.string.ws_no_picture_none_came,
+        };
+        for (int i = 0; i < reasons.length; i++) {
+            bridge.noPicture = reasons[i];
+            controller.pollTickOffMainForTest();
+            assertEquals(app.getString(texts[i]), message.getText().toString());
+            assertEquals(android.view.View.VISIBLE, message.getVisibility());
+        }
+
+        bridge.noPicture = null;
+        bridge.noWindowOpen = false;
+        controller.pollTickOffMainForTest();
+        assertEquals(android.view.View.GONE, message.getVisibility());
+    }
+
+    @Test
+    public void whoTypesIntoAGapHearsOfItAtOnceAndOnlyWhileTheyHaveTheKeyboard() {
+        Application app = RuntimeEnvironment.getApplication();
+        host.context = app;
+        host.primarySurfaceHost = new WorkSurfaceHost(app);
+        WorkSessionController controller = new WorkSessionController(
+                client(), bridge, certDer, host, Runnable::run, Runnable::run);
+        attachSession(controller);
+        android.widget.TextView note = host.primarySurfaceHost.typingNote();
+        assertEquals(android.view.View.GONE, note.getVisibility());
+        String[] notes = {"lost", "tap"};
+        int[] texts = {
+                com.limelight.R.string.ws_typing_lost,
+                com.limelight.R.string.ws_typing_tap,
+        };
+        for (int i = 0; i < notes.length; i++) {
+            bridge.typingNote = notes[i];
+            controller.pollTickOffMainForTest();
+            assertEquals(app.getString(texts[i]), note.getText().toString());
+            assertEquals(android.view.View.VISIBLE, note.getVisibility());
+        }
+        controller.releaseLocalInput();
+        controller.pollTickOffMainForTest();
+        assertEquals(android.view.View.GONE, note.getVisibility());
+
+        controller.takeInput();
+        assertEquals(android.view.View.VISIBLE, note.getVisibility());
+        bridge.typingNote = null;
+        controller.pollTickOffMainForTest();
+        assertEquals(android.view.View.GONE, note.getVisibility());
+    }
+
+    @Test
+    public void whoMayOnlyWatchIsNeverToldOfLostTyping() {
+        Application app = RuntimeEnvironment.getApplication();
+        host.context = app;
+        host.primarySurfaceHost = new WorkSurfaceHost(app);
+        WorkSessionController controller = new WorkSessionController(
+                client(), bridge, certDer, host, Runnable::run, Runnable::run);
+        attachSession(controller, STATUS_ACTIVE.replace("\"control\":true", "\"control\":false"));
+        assertFalse(controller.state().grants().control);
+        assertFalse(controller.state().isInputReleased());
+        bridge.typingNote = "lost";
+        controller.pollTickOffMainForTest();
+        assertEquals(android.view.View.GONE,
+                host.primarySurfaceHost.typingNote().getVisibility());
     }
 
     @Test
@@ -650,7 +832,7 @@ public class WorkSessionControllerTest {
                 0, bridge.detachCount);
         assertNull(controller.attachedTicketToken());
         assertTrue(controller.state().isDetached());
-        assertTrue(controller.state().lastMessage().contains("Connection lost"));
+        assertEquals("Resume to reconnect to Work.", controller.state().lastMessage());
         assertEquals(1, bridge.attachCount);
         controller.release();
         assertEquals(1, bridge.detachCount);
@@ -976,7 +1158,7 @@ public class WorkSessionControllerTest {
         assertFalse(controller.state().sendClipboardFile("out.txt", 3, sha,
                 afterPicker.getAbsolutePath(), controller.state().currentAttachmentIdentity()));
         assertFalse(afterPicker.exists());
-        assertTrue(controller.state().lastError().contains("Clipboard write"));
+        assertTrue(controller.state().lastError().contains("“Write clipboard”"));
         assertTrue(bridge.copiedClipboardFiles.isEmpty());
         assertTrue(bridge.clipboardFileBegins.isEmpty());
 
@@ -996,7 +1178,7 @@ public class WorkSessionControllerTest {
         assertFalse(pending.exists());
         assertTrue(host.errors.size() > errorsBefore);
         assertEquals("clipboard upload", host.errors.get(host.errors.size() - 1)[0]);
-        assertTrue(controller.state().lastError().contains("Files write"));
+        assertTrue(controller.state().lastError().contains("“Write files”"));
         assertTrue(bridge.copiedClipboardFiles.isEmpty());
         assertTrue(bridge.clipboardFileBegins.isEmpty());
 
@@ -1880,6 +2062,17 @@ public class WorkSessionControllerTest {
                 2L, 2, idr.clone(), 0, idr.length));
         while (!deferredMain.isEmpty()) deferredMain.remove(0).run();
         assertFalse("Fresh frame after resume must unblank normally", primarySurface.isBlanked());
+
+        // Another window comes. Until its picture shows, a tap still names the one that was tapped.
+        decoder.decode(new WorkVideoDecoder.Frame(102L, 8L, "h264", 640, 480, 3000L, true,
+                1L, 3, idr.clone(), 0, idr.length));
+        deferredMain.remove(0).run();
+        assertTrue(primarySurface.isBlanked());
+        assertEquals(101L, controller.inputRouter().surfaceId());
+        assertEquals(7L, controller.inputRouter().surfaceIncarnation());
+        while (!deferredMain.isEmpty()) deferredMain.remove(0).run();
+        assertFalse(primarySurface.isBlanked());
+        assertEquals(102L, controller.inputRouter().surfaceId());
     }
 
     @Test

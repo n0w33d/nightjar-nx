@@ -484,6 +484,10 @@ impl Listener for Events {
         engine::announce_host_packed444_modes(modes);
     }
 
+    fn host_dolby(&self, codecs: u8) {
+        engine::announce_host_dolby(codecs);
+    }
+
     fn announced_hdr_format(&self, format: u8) {
         engine::announce_hdr_format(format);
     }
@@ -650,6 +654,10 @@ impl Listener for Events {
             ControlEvent::RateChange(result) => {
                 let args = rate_change_args(&result).map(bridge::int);
                 b.post(m.rate_change, &args);
+            }
+            ControlEvent::ScreenChange(outcome) => {
+                let args = extras::screen_change_args(&outcome).map(bridge::int);
+                b.post(m.screen_change, &args);
             }
             ControlEvent::ClockSync { reply, received } => {
                 engine::clock_sync(&reply, platform::monotonic_us_at(received));

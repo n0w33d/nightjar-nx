@@ -1,5 +1,7 @@
 //! Unit tests for session configuration, startup helpers, termination gating and stages.
 
+use std::sync::atomic::AtomicUsize;
+
 use super::shared::{first_outcome, rtsp_error_code};
 use super::start::{
     decide_location, microphone_wanted, open_microphone_socket, ping_audio_after_play,
@@ -190,7 +192,7 @@ fn a_microphone_socket_that_does_not_open_is_warned_about() {
     let (heard, _terminated) = heard();
     // TEST-NET-1 is never this machine's address, so the bind fails.
     let local: SocketAddr = "192.0.2.1:0".parse().unwrap();
-    assert!(open_microphone_socket(local, false, heard.as_ref()).is_none());
+    assert!(open_microphone_socket(local, StreamLocation::Local, false, heard.as_ref()).is_none());
     let warnings = heard.warnings.lock().unwrap();
     assert!(
         warnings
@@ -200,7 +202,16 @@ fn a_microphone_socket_that_does_not_open_is_warned_about() {
     );
     drop(warnings);
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    assert!(open_microphone_socket(loopback, false, heard.as_ref()).is_some());
+    let open = |location| {
+        open_microphone_socket(loopback, location, false, heard.as_ref()).expect("a socket")
+    };
+    let _sockets = [open(StreamLocation::Local), open(StreamLocation::Remote)];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert_eq!(
+        _sockets.map(|s| priority::tests::read_option(&s, libc::IPPROTO_IP, libc::IP_TOS)),
+        [priority::AUDIO_TOS, 0],
+        "marked at home only"
+    );
 }
 
 #[test]
@@ -225,6 +236,73 @@ fn stopping_suppresses_held_and_late_termination_callbacks() {
         terminated.recv_timeout(Duration::from_millis(150)).is_err(),
         "teardown must suppress subsequent terminations"
     );
+}
+
+/// A PC that answers `reason` after `delay` when asked why it ended the stream.
+struct Reasoned {
+    reason: Option<&'static str>,
+    delay: Duration,
+    asked: AtomicUsize,
+    terminated: Mutex<std::sync::mpsc::Sender<i32>>,
+}
+
+impl Listener for Reasoned {
+    fn connection_terminated(&self, error: i32) {
+        let _ = self.terminated.lock().unwrap().send(error);
+    }
+
+    fn host_failure(&self) -> Option<String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        self.reason.map(str::to_owned)
+    }
+}
+
+/// The code an app hears, and how often the PC was asked, when a stream ends with a lost
+/// connection; `gave_up`: because the PC ended it in a long silence.
+fn told_after_a_silence(reason: Option<&'static str>, delay: Duration, gave_up: bool) -> (i32, usize) {
+    let (sender, terminated) = std::sync::mpsc::channel();
+    let app = Arc::new(Reasoned {
+        reason,
+        delay,
+        asked: AtomicUsize::new(0),
+        terminated: Mutex::new(sender),
+    });
+    let shared = Shared::new(app.clone(), true, false);
+    shared.started();
+    if gave_up {
+        shared.host_gave_up(error::DISCONNECTED);
+    } else {
+        shared.terminate(error::DISCONNECTED);
+    }
+    let code = terminated.recv_timeout(Duration::from_secs(10)).expect("the end is told");
+    (code, app.asked.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_removed_guest_stays_out_after_a_dropout_and_a_lost_device_comes_back() {
+    let now = Duration::ZERO;
+    let lost = Some("the client's control stream timed out");
+    let removed = Some("The player removed you from the game");
+    assert_eq!(told_after_a_silence(removed, now, true), (error::HOST_FAILED, 1));
+    let expired = Some("Your time as a guest in this game ended");
+    assert_eq!(told_after_a_silence(expired, now, true), (error::HOST_FAILED, 1));
+    let capture = Some("the capture failed: the display went away");
+    assert_eq!(told_after_a_silence(capture, now, true), (error::HOST_FAILED, 1));
+    assert_eq!(told_after_a_silence(lost, now, true), (error::DISCONNECTED, 1));
+    // An app or a PC without an answer.
+    assert_eq!(told_after_a_silence(None, now, true), (error::DISCONNECTED, 1));
+    // Any other lost connection asks nothing.
+    assert_eq!(told_after_a_silence(removed, now, false), (error::DISCONNECTED, 0));
+}
+
+#[test]
+fn a_reconnect_does_not_wait_for_a_pc_that_answers_late() {
+    let started = Instant::now();
+    let late = shared::HOST_FAILURE_WAIT + Duration::from_secs(4);
+    let removed = Some("The player removed you from the game");
+    assert_eq!(told_after_a_silence(removed, late, true), (error::DISCONNECTED, 1));
+    assert!(started.elapsed() < late, "{:?}", started.elapsed());
 }
 
 struct TrackedAudio {
@@ -302,7 +380,6 @@ impl VideoDecoder for TrackedVideo {
 
 #[test]
 fn spawn_cleanup_guards_clean_up_only_when_not_taken() {
-    use std::sync::atomic::AtomicUsize;
 
     // Unstarted video decoder guard dropped (e.g. thread spawn failure) runs stop + cleanup once.
     let v_stops = Arc::new(AtomicUsize::new(0));
@@ -454,7 +531,7 @@ fn a_sound_output_stuck_in_play_is_waited_for_unless_it_can_be_left_behind() {
             self.own
         }
     }
-    for own in [false, true] {
+    for (own, abandoned) in [(false, false), (true, false), (false, true)] {
         let (entered, playing) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
         let cleaned = Arc::new(AtomicBool::new(false));
@@ -484,6 +561,10 @@ fn a_sound_output_stuck_in_play_is_waited_for_unless_it_can_be_left_behind() {
         );
         assert!(audio_shared.queue.offer(Some(vec![1])));
         playing.recv_timeout(std::time::Duration::from_secs(10)).expect("a packet plays");
+        parts
+            .shared
+            .video_abandoned
+            .store(abandoned, Ordering::Release);
         let stopping = std::thread::spawn(move || Session { parts }.stop_checked());
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
         while !heard.warnings.lock().unwrap().iter().any(|line| line.contains("AudioDec")) {
@@ -498,7 +579,7 @@ fn a_sound_output_stuck_in_play_is_waited_for_unless_it_can_be_left_behind() {
             std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(!stopping.is_finished(), "the stream has not ended yet");
             drop(release);
-            assert!(stopping.join().unwrap(), "it was only slow");
+            assert_eq!(stopping.join().unwrap(), !abandoned);
             assert!(cleaned.load(Ordering::SeqCst), "the output was closed");
         }
     }

@@ -7,6 +7,7 @@
 //! Changes within v1 are additive: response types ignore unknown fields,
 //! enums decode values they don't know as `Unknown`, and request types reject
 //! unknown fields so typos fail loudly.
+pub mod advice;
 pub mod audio;
 pub mod capabilities;
 pub mod coop;
@@ -16,6 +17,7 @@ pub mod dvr;
 pub mod error;
 pub mod files;
 pub mod folders;
+pub mod frame_generation;
 pub mod guests;
 pub mod hub;
 pub mod library;
@@ -34,6 +36,7 @@ pub mod wake_relay;
 pub mod workspace;
 pub mod workstation;
 pub mod workstation_agent;
+pub mod workstation_refusals;
 pub mod workstation_workspaces;
 
 /// The version this crate describes. It is also the `NativeApiVersion` value
@@ -47,12 +50,17 @@ pub const SERVERINFO_FIELD: &str = "NativeApiVersion";
 /// Feature strings in `Capabilities::features`. Clients ignore unknown ones.
 pub mod feature {
     pub const LIBRARY: &str = "library";
+    /// [`crate::library::Game::update`] is filled in where a store's files say it, and
+    /// `POST /library/update` asks the store to update a game without starting a stream.
+    pub const LIBRARY_UPDATES: &str = "library.updates";
     pub const SESSION: &str = "session";
     pub const CLOSE_GAME: &str = "session.close_game";
     pub const RADEON_READ: &str = "radeon.read";
     pub const RADEON_WRITE: &str = "radeon.write";
     /// `Session::launcher` is filled in.
     pub const SESSION_LAUNCHER: &str = "session.launcher";
+    /// `Session::launch_step` is filled in while a launch waits.
+    pub const SESSION_LAUNCH_STEP: &str = "session.launch_step";
     /// `Session::radeon_profile` is filled in, and apps carry a Radeon profile.
     pub const RADEON_PROFILE: &str = "radeon.profile";
     /// `POST /session/couch-menu` opens and closes the menu the host draws into
@@ -73,6 +81,8 @@ pub mod feature {
     /// the device's microphone on the host, without picture, sound or input.
     /// It needs the launch permission, but not the host's input-only mode.
     pub const MIC_ONLY: &str = "session.mic_only";
+    /// Audio playback without a picture, input or microphone. Requires View and Launch.
+    pub const SPEAKERS_ONLY: &str = "session.speakers_only";
     /// `POST /files` answers: the host's File transfer setting is on.
     pub const FILES_UPLOAD: &str = "files.upload";
     /// `GET /files` and `GET /files/content` answer, as above.
@@ -115,6 +125,12 @@ pub mod feature {
     /// [`crate::quick_suspend`]: `GET /session/suspend`, `POST /session/suspend` and
     /// `POST /session/resume`, while Quick Suspend is on in the host's settings.
     pub const QUICK_SUSPEND: &str = "session.quick_suspend";
+    /// A guarded launch can keep one previous game paused until the new game ends.
+    pub const PAUSE_AND_PLAY: &str = "session.pause_and_play";
+    /// Paired clients with Launch and Host control can POST a GameTarget to /session/quit-game.
+    pub const TARGETED_QUIT: &str = "session.targeted_quit";
+    /// Paired clients with Launch may restore their PC for a named foreground game.
+    pub const TARGETED_END: &str = "session.targeted_end";
     /// [`crate::dvr`]: `GET /dvr`, `POST /dvr/clip`, `POST /dvr/record`, `GET /dvr/clips` and
     /// `DELETE /dvr/clips/{id}` answer: the host keeps instant-replay clips. Whether the
     /// replay buffer runs for this stream is in `GET /dvr`.
@@ -144,6 +160,9 @@ pub mod feature {
     /// [`crate::privacy_curtain`]: `GET` and `POST /session/privacy-curtain` read and toggle
     /// the host's physical monitor privacy curtain (`off` / `blank` / `poster`).
     pub const PRIVACY_CURTAIN: &str = "session.privacy_curtain";
+    /// [`crate::frame_generation`]: `GET` and `POST /session/frame-generation` read and switch
+    /// the frames Lossless Scaling generates for the caller's game. Only where it is installed.
+    pub const FRAME_GENERATION: &str = "session.frame_generation";
     /// [`crate::monitor_switch`]: `GET /session/displays` lists active displays for live
     /// mid-stream monitor switching and `POST /session/displays/switch` moves the caller's
     /// eligible stream to a chosen display.

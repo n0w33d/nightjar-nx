@@ -142,7 +142,7 @@ def find(label, scroll=False):
                 if not (label.startswith(f"{PACKAGE}:id/shell_")
                         or label in (f"{PACKAGE}:id/settings_search_button", f"{PACKAGE}:id/pc_options_hint")):
                     bar_ids.update({
-                        f"{PACKAGE}:id/settings_bottom_row",
+                        f"{PACKAGE}:id/shell_bottom",
                         f"{PACKAGE}:id/home_bottom_row",
                         f"{PACKAGE}:id/pc_bottom_row",
                         f"{PACKAGE}:id/app_bottom_row",
@@ -197,7 +197,7 @@ def find_text(pattern, scroll=False):
     for _ in range(24 if scroll else 8):
         root = tree()
         bottom_bars = [bounds(b)[1] for b in root.iter("node")
-                       if b.get("resource-id") in ("android:id/navigationBarBackground", f"{PACKAGE}:id/settings_bottom_row")
+                       if b.get("resource-id") in ("android:id/navigationBarBackground", f"{PACKAGE}:id/shell_bottom")
                        and bounds(b)[1] > 0]
         bottom_limit = min(bottom_bars) if bottom_bars else None
         for node in root.iter("node"):
@@ -875,8 +875,8 @@ def capture_debug_checks():
         time.sleep(1)
         node = find(f"{PACKAGE}:id/performanceOverlay")
         text = node.get("text", "")
-        assert "Rendered: 119.9 FPS" in text and "Video payload: 14.2 Mbps" in text, node.attrib
-        assert "Host processing: 2.1 ms" in text and "Display wait: 1.20 ms" in text, node.attrib
+        assert "FPS: 119.9 shown" in text and "Video: 14.2 Mbps" in text, node.attrib
+        assert "Host: 2.1 ms" in text and "Display wait: 1.20 ms" in text, node.attrib
         assert "PC CPU: 41.6%" in text and "AMD Radeon (preview): 42.0%" in text, node.attrib
         width, height = screenshot("overlay-statistics" + suffix)
         if not TV:
@@ -1367,7 +1367,7 @@ def main():
             screenshot("01-launch")
             native = native_resolution()
             prefs(f"{PACKAGE}_preferences", lambda root: pref_value(root, "prefs_version") == "4" and
-                  pref_value(root, "list_resolution") == native and pref_value(root, "frame_pacing") == "latency" and
+                  pref_value(root, "list_resolution") == native and pref_value(root, "frame_pacing") == "balanced" and
                   pref_value(root, "checkbox_phone_performance_hints") != "true",
                   f"Fresh install is not at native {native} with Phone performance hints off")
             tap("android:id/button1")

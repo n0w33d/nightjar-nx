@@ -70,6 +70,7 @@ fn desktop_ux_control_settings_default_off_and_override_scopes_match() {
 fn mcp_safety_settings_default_fail_closed_and_are_global_only() {
     let defaults = Settings::default();
     assert!(!defaults.mcp_computer_use_enabled);
+    assert!(!defaults.mcp_troubleshooting_enabled);
     assert!(defaults.mcp_require_session_approval);
     assert_eq!(defaults.mcp_human_takeover_cooldown_ms, 5_000);
     assert_eq!(defaults.mcp_max_actions_per_sec, 10);
@@ -82,6 +83,7 @@ fn mcp_safety_settings_default_fail_closed_and_are_global_only() {
     assert!(DESKTOP_OVERRIDE_KEYS.contains(&"work_shortcut_mode"));
     for key in [
         "mcp_computer_use_enabled",
+        "mcp_troubleshooting_enabled",
         "mcp_require_session_approval",
         "mcp_human_takeover_cooldown_ms",
         "mcp_max_actions_per_sec",
@@ -104,4 +106,21 @@ fn mcp_safety_settings_default_fail_closed_and_are_global_only() {
     assert_eq!(clamped.mcp_max_actions_per_sec, 60);
     assert_eq!(clamped.mcp_guard_config().human_takeover_cooldown_ms, 500);
     assert_eq!(clamped.mcp_guard_config().max_actions_per_sec, 60);
+}
+
+#[test]
+fn trackpad_exclusivity_is_an_opt_in_saved_with_native_gestures() {
+    use nightjar_desktop_config::config::{Overrides, SETTINGS_TOGETHER};
+    let old: Settings = serde_json::from_str(r#"{"native_touchpad":true}"#).unwrap();
+    assert!(old.native_touchpad && !old.exclusive_trackpad);
+    let keys = &["native_touchpad", "exclusive_trackpad"][..];
+    assert!(SETTINGS_TOGETHER.contains(&keys));
+    assert!(keys.iter().all(|key| DESKTOP_OVERRIDE_KEYS.contains(key)));
+    let mut game = Overrides::default();
+    let mut settings = old.clone();
+    settings.exclusive_trackpad = true;
+    game.capture(&settings, keys);
+    assert_eq!(game.apply(&Settings::default()), settings);
+    game.clear(keys);
+    assert_eq!(game.apply(&old), old);
 }

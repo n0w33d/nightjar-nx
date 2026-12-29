@@ -30,10 +30,18 @@ final class GameStatusText {
         int[] descriptions = {R.string.health_network, R.string.health_decoder, R.string.health_host,
                 R.string.health_presentation, R.string.health_heat};
         for (StreamHealth.Finding finding : report.findings) {
-            text.append("\n\n").append(finding == StreamHealth.Finding.PERIODIC ?
-                    context.getString(R.string.health_periodic,
-                            WifiDiagnostics.period(context, report.stallPeriodMs), report.stalls) :
-                    finding == StreamHealth.Finding.BURSTS ?
+            if (finding == StreamHealth.Finding.PERIODIC) {
+                if (report.channelScan != null) {
+                    text.append("\n\n").append(WifiDiagnostics.routerScan(context, report.channelScan.returnsMs,
+                            report.channelScan.pauseMs));
+                }
+                if (report.stallPeriodMs > 0) {
+                    text.append("\n\n").append(context.getString(R.string.health_periodic,
+                            WifiDiagnostics.period(context, report.stallPeriodMs), report.stalls));
+                }
+                continue;
+            }
+            text.append("\n\n").append(finding == StreamHealth.Finding.BURSTS ?
                     context.getResources().getQuantityString(R.plurals.health_bursts, report.samples, report.lateSamples, report.samples) :
                     context.getString(descriptions[finding.ordinal()]));
         }
@@ -143,6 +151,7 @@ final class GameStatusText {
             case MoonBridge.CLIENT_ERROR_ENGINE_UNAVAILABLE: return code + " (the streaming engine could not start this stream)";
             case MoonBridge.CLIENT_ERROR_UNUSABLE_ANSWER: return code + " (the PC's answer could not be used)";
             case MoonBridge.CLIENT_ERROR_DECODER: return code + " (video decoder failed on this device)";
+            case MoonBridge.CLIENT_ERROR_SESSION_SWITCH: return code + " (the PC switched to another Windows session)";
             // This device's own code for a connection that ended without any reason from the PC.
             case -1: return code + " (connection lost, no reason from the PC)";
             default: return code + " (reported by the PC)";

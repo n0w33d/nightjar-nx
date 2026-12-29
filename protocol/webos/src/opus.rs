@@ -1,8 +1,8 @@
-//! Opus decoding (and 5.1 layout repacking) with libopus, opened at run time: the copy bundled
-//! in the app's `lib/` folder when the package carries one, else the TV's own `libopus.so.0`.
+//! Opus decoding (and 5.1 layout repacking) with libopus, opened at run time: the TV's own
+//! `libopus.so.0`, which webOS has from version 5 on, else the copy in the app's `lib/` folder.
 
 use std::ffi::{c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use libloading::Library;
@@ -40,17 +40,18 @@ struct Api {
     enc_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+/// Where libopus is looked for. The TV's own comes first, tuned for its chip.
+fn candidates(app_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::from("libopus.so.0"), PathBuf::from("libopus.so")];
+    found.extend(app_dir.map(|dir| dir.join("lib/libopus.so.0")));
+    found
+}
+
 fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| {
-        let mut candidates = Vec::new();
-        if let Some(dir) = crate::paths::app_dir() {
-            candidates.push(dir.join("lib/libopus.so.0"));
-        }
-        candidates.push(Path::new("libopus.so.0").to_path_buf());
-        candidates.push(Path::new("libopus.so").to_path_buf());
         let mut last = String::from("not found");
-        for candidate in candidates {
+        for candidate in candidates(crate::paths::app_dir().as_deref()) {
             if candidate.is_absolute() && !candidate.exists() {
                 continue;
             }
@@ -302,6 +303,16 @@ impl Drop for Repacker {
 mod tests {
     use super::*;
 
+    /// One package serves every TV: webOS 5 and later keep playing with their own libopus,
+    /// and webOS 4, which has none, gets the packaged one.
+    #[test]
+    fn the_tvs_own_libopus_comes_before_the_packaged_one() {
+        let found = candidates(Some(Path::new("/app")));
+        assert_eq!(found[0], Path::new("libopus.so.0"));
+        assert_eq!(found.last().unwrap(), Path::new("/app/lib/libopus.so.0"));
+        assert!(candidates(None).iter().all(|path| path.is_relative()));
+    }
+
     #[test]
     fn recognizes_standard_ndl_51_layout_and_flags_nonstandard_for_repacking() {
         let standard = OpusConfig {
@@ -329,6 +340,86 @@ mod tests {
         assert!(!is_ndl_51_passthrough(&wrong_rate));
         assert!(Repacker::new(&stereo, 240).is_err());
         assert!(Repacker::new(&wrong_rate, 240).is_err());
+    }
+
+    /// High-quality 5.1 made by the same libopus, repacked for the TV and decoded as the TV does.
+    #[test]
+    fn repacked_surround_keeps_the_subwoofers_tone_on_its_channel() {
+        const FRAMES: usize = 240;
+        const TONES: [f64; 6] = [400.0, 500.0, 600.0, 40.0, 700.0, 800.0];
+        let Ok(api) = api() else {
+            eprintln!("skipped: no libopus here");
+            return;
+        };
+        let (Some(create), Some(encode), Some(destroy)) =
+            (api.enc_create, api.enc_encode, api.enc_destroy)
+        else {
+            eprintln!("skipped: libopus without an encoder");
+            return;
+        };
+        let mut config = OpusConfig {
+            sample_rate: 48_000,
+            channel_count: 6,
+            streams: 6,
+            coupled_streams: 0,
+            mapping: [0, 1, 4, 5, 2, 3, 0, 0, 0, 0, 0, 0],
+        };
+        let mut error = 0;
+        // SAFETY: the mapping has an entry for each of the six channels.
+        let host = unsafe {
+            create(
+                48_000,
+                6,
+                6,
+                0,
+                config.mapping.as_ptr(),
+                OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+                &mut error,
+            )
+        };
+        assert_eq!(error, 0);
+        let mut repacker = Repacker::new(&config, FRAMES).unwrap();
+        (config.streams, config.coupled_streams) = (NDL_51_STREAMS, NDL_51_COUPLED);
+        let mut tv = Decoder::new(&config, FRAMES).unwrap();
+        let (mut heard, mut pcm) = (vec![], vec![]);
+        for packet in 0..220 {
+            let sound: Vec<i16> = (0..FRAMES * 6)
+                .map(|i| {
+                    let at = (packet * FRAMES + i / 6) as f64 / 48_000.0;
+                    (3_000.0 * (std::f64::consts::TAU * TONES[i % 6] * at).sin()) as i16
+                })
+                .collect();
+            let mut data = [0u8; 4096];
+            // SAFETY: `sound` holds FRAMES frames of six samples, `data` its own length.
+            let length = unsafe {
+                encode(
+                    host,
+                    sound.as_ptr(),
+                    FRAMES as c_int,
+                    data.as_mut_ptr(),
+                    data.len() as i32,
+                )
+            };
+            assert!(length > 0);
+            let repacked = repacker.repack(Some(&data[..length as usize])).unwrap();
+            assert_eq!(tv.decode(Some(repacked), &mut pcm), FRAMES);
+            if packet >= 20 {
+                heard.extend_from_slice(&pcm);
+            }
+        }
+        // SAFETY: created above, destroyed once.
+        unsafe { destroy(host) };
+        for output in 0..6 {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (at, frame) in heard.as_chunks::<6>().0.iter().enumerate() {
+                let phase = std::f64::consts::TAU * 40.0 * at as f64 / 48_000.0;
+                re += f64::from(frame[output]) * phase.cos();
+                im += f64::from(frame[output]) * phase.sin();
+            }
+            let gain = 2.0 * re.hypot(im) / 48_000.0 / 3_000.0;
+            let wanted = if output == 3 { 1.0 } else { 0.0 };
+            assert!((gain - wanted).abs() < 0.03, "40 Hz on {output} is {gain}");
+        }
     }
 
     #[test]

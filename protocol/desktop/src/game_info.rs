@@ -3,10 +3,12 @@
 //! carries the requests over HTTPS ([`crate::update_net::Native::exchange`]), keeps the records
 //! and images on disk and runs one lookup at a time, so the services' pace holds.
 //!
-//! Without keys it asks nothing and every call answers None: Nightjar looks as it did.
+//! Without keys only an explicit press can ask Steam about a known numeric app id. The
+//! automatic path reads that game's cached public details without contacting any service.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +35,10 @@ pub struct Answer {
 /// Carries one request. The app's is HTTPS; tests answer from fixtures and never reach a network.
 pub trait Http: Send + Sync {
     fn send(&self, request: &Request) -> Answer;
+
+    fn store(&self, _id: u32) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// HTTPS through the update check's transport: WinHTTP on Windows, ureq elsewhere.
@@ -40,6 +46,41 @@ pub struct Https(pub crate::update_net::Native);
 
 impl Http for Https {
     fn send(&self, request: &Request) -> Answer {
+        self.carry(request, request.service == Service::Image)
+    }
+
+    fn store(&self, id: u32) -> Option<Vec<u8>> {
+        store_response(&self.0, id)
+    }
+}
+
+/// One anonymous, bounded GET. The update transport does not follow redirects.
+fn store_response(transport: &dyn crate::update_net::Transport, id: u32) -> Option<Vec<u8>> {
+    use nightjar_policy::game_info::steam_store;
+    use std::io::Read;
+    let url = crate::update_net::Url::parse(&steam_store::url(id.into())?)?;
+    let reply = transport.get(&url, false).ok()?;
+    let limit = steam_store::LIMIT as u64;
+    if reply.status != 200 || reply.length.is_some_and(|size| size > limit) {
+        return None;
+    }
+    let mut body = Vec::new();
+    reply.body.take(limit + 1).read_to_end(&mut body).ok()?;
+    (body.len() <= steam_store::LIMIT).then_some(body)
+}
+
+/// The same, but no redirect is followed: what somebody picks from comes from SteamGridDB's own
+/// servers or not at all ([`crate::pictures`]).
+pub struct Direct(pub Https);
+
+impl Http for Direct {
+    fn send(&self, request: &Request) -> Answer {
+        self.0.carry(request, false)
+    }
+}
+
+impl Https {
+    fn carry(&self, request: &Request, follow: bool) -> Answer {
         let Some(url) = crate::update_net::Url::parse(&request.url).filter(|u| u.secure) else {
             return Answer {
                 status: 0,
@@ -47,7 +88,6 @@ impl Http for Https {
                 body: Vec::new(),
             };
         };
-        let follow = request.service == Service::Image;
         match self.0.exchange(
             &request.method,
             &url,
@@ -122,7 +162,38 @@ pub struct GameInfo {
     session: Mutex<Option<Session>>,
     /// The records read or made this run, by key.
     records: Mutex<HashMap<String, Record>>,
+    /// The bytes of pictures written since the folder was last held to its budget.
+    unchecked: AtomicU64,
     started: Instant,
+}
+
+/// After this many bytes of new pictures the folder is measured again; the first of a run always is.
+const CHECK_EVERY: u64 = 32 << 20;
+
+/// A picture that is read counts as used; noted once a day, which is as fine as giving up needs.
+fn used(path: &Path) {
+    let day = Duration::from_secs(cache::DAY);
+    let old = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day));
+    if old && let Ok(file) = std::fs::File::options().append(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Deletes the pictures longest unused until the folder holds no more than `budget` bytes.
+fn hold_to(images: &Path, budget: u64) {
+    let Ok(listed) = std::fs::read_dir(images) else {
+        return;
+    };
+    let files = listed.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+        Some((entry.path(), meta.modified().ok()?, meta.len()))
+    });
+    for path in cache::past_budget(files.collect(), budget) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn wall_secs() -> u64 {
@@ -140,6 +211,7 @@ impl GameInfo {
             http,
             session: Mutex::new(None),
             records: Mutex::new(HashMap::new()),
+            unchecked: AtomicU64::new(CHECK_EVERY),
             started: Instant::now(),
         }
     }
@@ -199,10 +271,52 @@ impl GameInfo {
             .insert(record.key.clone(), record.clone());
     }
 
+    /// Store records have their own cache, so enabling or removing an optional IGDB key
+    /// never changes their provenance or sends their titles to another service.
+    pub fn store_facts(&self, id: u32, fetch: bool) -> Option<cache::Facts> {
+        if id == 0 {
+            return None;
+        }
+        let key = format!("store:{id}");
+        if let Some(record) = self.kept(&key)
+            && let Some(facts) = record
+                .facts
+                .filter(|f| f.steam_id == Some(id) && !f.is_empty())
+        {
+            return Some(facts);
+        }
+        if !fetch {
+            return None;
+        }
+        let body = self.http.store(id)?;
+        let facts = nightjar_policy::game_info::steam_store::facts(id.into(), &body)?;
+        self.keep(&Record {
+            key,
+            fetched_at: wall_secs(),
+            facts: Some(facts.clone()),
+            info: cache::Outcome::Found,
+            ..Default::default()
+        });
+        Some(facts)
+    }
+
     /// The record of `game`, from the cache while it holds, else looked up now (blocking: call it
     /// off the UI thread). `cover` asks SteamGridDB for a cover too; facts are asked whenever IGDB
     /// has keys. None without keys.
     pub fn record(&self, game: &Game, cover: bool) -> Option<Record> {
+        // An explicitly chosen Steam description stays useful even with an IGDB account.
+        // Never fold it into a cover job or write it under the IGDB record's key.
+        if !cover
+            && let Some(id) = game.steam.and_then(|id| u32::try_from(id).ok())
+            && let Some(facts) = self.store_facts(id, false)
+        {
+            return Some(Record {
+                key: names::key(&game.name, game.steam),
+                facts: Some(facts),
+                info: cache::Outcome::Found,
+                ..Default::default()
+            });
+        }
         let keys = self.keys();
         let wants = Wants {
             cover: cover && keys.art(),
@@ -273,6 +387,7 @@ impl GameInfo {
             if (bytes.len() as u64) < crate::update_net::EXCHANGE_LIMIT
                 && let Ok(decoded) = image::load_from_memory(&bytes)
             {
+                used(&path);
                 return Some(decoded);
             }
             let _ = std::fs::remove_file(&path);
@@ -304,13 +419,24 @@ impl GameInfo {
         if std::fs::write(&part, &answer.body).is_ok() && std::fs::rename(&part, &path).is_err() {
             let _ = std::fs::remove_file(&part);
         }
+        let size = answer.body.len() as u64;
+        if self.unchecked.fetch_add(size, Ordering::Relaxed) + size >= CHECK_EVERY {
+            self.unchecked.store(0, Ordering::Relaxed);
+            hold_to(&self.dir.join("img"), cache::IMAGES_BUDGET);
+        }
         Some(decoded)
+    }
+
+    /// Whether SteamGridDB's art is for `game`: with its key, and only for a game. What an older version found
+    /// for a PC's "Desktop" is some game with that word in its name.
+    fn art_for(&self, game: &Game) -> bool {
+        self.keys().art() && !game.is_no_game()
     }
 
     /// SteamGridDB's decoded cover for `game`, for one the PC has none for. None without its key,
     /// or when there is none.
     pub fn cover(&self, game: &Game) -> Option<image::DynamicImage> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.record(game, true)?;
@@ -319,7 +445,7 @@ impl GameInfo {
 
     /// SteamGridDB's decoded wide hero banner for `game`. None without its key, or when there is none.
     pub fn hero(&self, game: &Game) -> Option<image::DynamicImage> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.record(game, true)?;
@@ -328,30 +454,26 @@ impl GameInfo {
 
     /// SteamGridDB's cover for `game` when its record and image are already on disk; asks nothing.
     pub fn kept_cover(&self, game: &Game) -> Option<Vec<u8>> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.kept(&names::key(&game.name, game.steam))?;
-        std::fs::read(
-            self.dir
-                .join("img")
-                .join(cache::image_file(record.cover.as_deref()?)),
-        )
-        .ok()
+        self.read_image(record.cover.as_deref()?)
     }
 
     /// SteamGridDB's cached hero banner for `game` when its record and image are already on disk; asks nothing.
     pub fn kept_hero(&self, game: &Game) -> Option<Vec<u8>> {
-        if !self.keys().art() {
+        if !self.art_for(game) {
             return None;
         }
         let record = self.kept(&names::key(&game.name, game.steam))?;
-        std::fs::read(
-            self.dir
-                .join("img")
-                .join(cache::image_file(record.hero.as_deref()?)),
-        )
-        .ok()
+        self.read_image(record.hero.as_deref()?)
+    }
+    fn read_image(&self, url: &str) -> Option<Vec<u8>> {
+        let path = self.dir.join("img").join(cache::image_file(url));
+        let bytes = std::fs::read(&path).ok()?;
+        used(&path);
+        Some(bytes)
     }
 }
 

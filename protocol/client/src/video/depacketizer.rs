@@ -324,6 +324,11 @@ impl Depacketizer {
             data,
             buffers,
         };
+        let took_us = frame.enqueue_time_us.saturating_sub(frame.receive_time_us);
+        if took_us > 0 && frame.data().len() >= super::LARGE_FRAME_BYTES {
+            io.stats.large_frame_bytes += frame.data().len() as u64;
+            io.stats.large_frame_us += took_us;
+        }
         if let Err(frame) = io.sink.frame(frame) {
             // The decode queue overflowed: recover with a key frame. This frame, the flushed
             // ones and every whole frame dropped until the key frame are decoder drops.
@@ -429,6 +434,11 @@ impl Depacketizer {
         }
 
         self.last_packet_in_stream = stream_packet_index;
+        // Only the first and last packets carry framing work beyond the continuity check.
+        if !first_packet && !last_packet {
+            self.queue_fragment(data);
+            return;
+        }
 
         let mut frame_header_size = 0;
         // The first packet's prefix SEI after the AUD, which the decoder gets (HDR10+ among it).

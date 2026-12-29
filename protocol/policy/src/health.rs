@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 
+use crate::channel_scan::Beat;
 use crate::stats::Stats;
 
 pub const HISTORY_MS: u64 = 30_000;
@@ -39,6 +40,8 @@ pub enum Finding {
     Host,
     Presentation,
     Heat,
+    /// Stalls that come back at a steady distance: [`Report::stall_period_ms`] or
+    /// [`Report::channel_scan`].
     Periodic,
     /// Frames arrived in bursts: late against the host's clock in many seconds (see
     /// [`BURST_MIN_VOTES`]).
@@ -116,6 +119,8 @@ pub struct Report {
     pub host_includes_send: bool,
     /// Counted samples with late frames, the evidence of [`Finding::Bursts`].
     pub late_samples: usize,
+    /// The access point keeps leaving its Wi-Fi channel, as of the last sample.
+    pub channel_scan: Option<Beat>,
 }
 
 impl Report {
@@ -134,6 +139,34 @@ pub struct StreamHealth {
 }
 
 impl StreamHealth {
+    /// The last six seconds of a moving stream. A brief switch to fullscreen, a stale report or a
+    /// decoder bottleneck must never make this device take the bitrate away from the player.
+    pub fn sustained_loss(&mut self, now_ms: u64) -> bool {
+        let Some(last) = self.samples.back() else {
+            return false;
+        };
+        let (Some(loss), Some(received)) = (last.loss_percent, last.received_fps) else {
+            return false;
+        };
+        if loss <= 0.0 || !last.recent_video {
+            return false;
+        }
+        let hits = self
+            .samples
+            .iter()
+            .rev()
+            .take_while(|sample| now_ms.saturating_sub(sample.now_ms) < 6_000)
+            .filter(|s| s.recent_video && network_evidence(s))
+            .count();
+        let report = self.report(now_ms);
+        report.can_suggest_bitrate()
+            && report
+                .findings
+                .iter()
+                .all(|finding| matches!(finding, Finding::Network | Finding::Bursts))
+            && can_smooth_loss(report.samples, hits, loss, received)
+    }
+
     /// Records a stats tick. The counters count only while `recent_video` says they are current.
     pub fn add(&mut self, stats: &Stats) {
         if self
@@ -273,7 +306,8 @@ impl StreamHealth {
             })
             .collect();
         // A rhythm spans minutes, so it stands on its own rather than on the last 30 seconds.
-        if self.stall_period_ms > 0 {
+        let channel_scan = self.samples.back().and_then(|last| last.channel_scan);
+        if self.stall_period_ms > 0 || channel_scan.is_some() {
             findings.push(Finding::Periodic);
         }
         let recent = self.samples.back().is_some_and(|last| {
@@ -291,8 +325,19 @@ impl StreamHealth {
             stall_period_ms: self.stall_period_ms,
             host_includes_send,
             late_samples: votes[Finding::Bursts as usize] as usize,
+            channel_scan,
         }
     }
+}
+
+/// Shared with Android. Only a *current* loss on a moving picture and four affected seconds in
+/// the last six justify a single reversible reduction. Jitter alone is not evidence for a cut.
+pub fn can_smooth_loss(samples: usize, hits: usize, loss_percent: f32, received_fps: f32) -> bool {
+    samples >= 10
+        && hits >= 4
+        && (2.0..=100.0).contains(&loss_percent)
+        && received_fps.is_finite()
+        && received_fps >= 10.0
 }
 
 fn network_evidence(s: &Stats) -> bool {

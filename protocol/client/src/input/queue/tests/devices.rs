@@ -224,6 +224,56 @@ fn motion_keeps_the_latest_reading_and_parks_the_gyro_reliably() {
     assert_eq!(out[1].delivery, Delivery::Reliable);
 }
 
+/// "Gyro button": the gyro leaves only while the button is held, the release ends the turn with a
+/// reliable zero, and the button, the accelerometer and other controllers are untouched.
+#[test]
+fn a_gyro_button_lets_the_gyro_through_only_while_held() {
+    use nightjar_policy::controller::gyro_button::GyroButton;
+    let gyro = |id, xyz| Input::Motion { id, kind: motion_type::GYRO, xyz };
+    let mut q = queue(&sunshine());
+    q.set_gyro_button(GyroButton::HoldL2);
+    let turn = |q: &mut InputQueue, id| {
+        q.send_controller_motion(id, motion_type::GYRO, 1., 2., 3.).unwrap();
+    };
+    let trigger = |q: &mut InputQueue, left| {
+        q.send_controller(0, 3, 0, left, 0, (0, 0), (0, 0)).unwrap();
+    };
+    let t0 = Instant::now();
+    turn(&mut q, 0);
+    q.send_controller_motion(0, motion_type::ACCEL, 4., 5., 6.).unwrap();
+    assert_eq!(
+        take(&mut q, t0),
+        [Input::Motion { id: 0, kind: motion_type::ACCEL, xyz: [4., 5., 6.] }]
+    );
+    trigger(&mut q, 200);
+    turn(&mut q, 0);
+    turn(&mut q, 1);
+    let sent = take(&mut q, t0);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(matches!(sent[0], Input::Controller { left_trigger: 200, .. }));
+    assert_eq!(sent[1], gyro(0, [1., 2., 3.]));
+    // A turn still queued when the trigger goes becomes the zero, not a turn after it.
+    turn(&mut q, 0);
+    trigger(&mut q, 0);
+    let mut out = Vec::new();
+    q.poll(t0, false, &mut out);
+    let motion: Vec<_> = out
+        .iter()
+        .filter(|p| matches!(decode(&p.data).unwrap(), Input::Motion { .. }))
+        .collect();
+    assert_eq!(motion.len(), 1);
+    assert_eq!(decode(&motion[0].data).unwrap(), gyro(0, [0.; 3]));
+    assert_eq!(motion[0].delivery, Delivery::Reliable);
+    // A few zeros more, then nothing.
+    let mut later = Vec::new();
+    for _ in 0..20 {
+        turn(&mut q, 0);
+        later.extend(take(&mut q, t0));
+    }
+    assert!((1..20).contains(&later.len()), "{later:?}");
+    assert!(later.iter().all(|sample| *sample == gyro(0, [0.; 3])));
+}
+
 /// A pen's roll goes as 0x5500000B only to a host that takes it; otherwise, and for a
 /// roll out of range, the pen packet stays the stock one.
 #[test]
@@ -297,6 +347,66 @@ fn a_pen_button_change_stays_reliable_when_a_newer_move_replaces_it() {
         })
         .collect();
     assert_eq!(xs, [(0.1, Delivery::Reliable), (0.3, Delivery::Reliable)]);
+}
+
+/// A stylus tool change goes reliably and is not collapsed across tools, so the PC sees
+/// the new tool even when a move with the same event and buttons follows.
+#[test]
+fn a_pen_tool_change_goes_reliably_and_is_not_collapsed() {
+    let mut q = queue(&sunshine());
+    let t0 = Instant::now();
+    let pen = |q: &mut InputQueue, event, tool, buttons, x| {
+        q.send_pen(event, tool, buttons, x, 0.5, 0.5, 0., 0., 0, 0, pen::ROLL_UNKNOWN)
+    };
+    pen(&mut q, touch_event::DOWN, 1, 0, 0.1).unwrap();
+    pen(&mut q, touch_event::MOVE, 1, 0, 0.2).unwrap();
+    pen(&mut q, touch_event::MOVE, 1, 0, 0.3).unwrap();
+    pen(&mut q, touch_event::MOVE, 2, 0, 0.4).unwrap();
+    pen(&mut q, touch_event::MOVE, 2, 0, 0.5).unwrap();
+    let mut out = Vec::new();
+    q.poll(t0, false, &mut out);
+    q.poll(t0 + MOTION_BATCHING_INTERVAL, false, &mut out);
+    let sent: Vec<(u8, f32, Delivery)> = out
+        .iter()
+        .filter_map(|p| match decode(&p.data).unwrap() {
+            Input::Pen { tool, x, .. } => Some((tool, x, p.delivery)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (1, 0.1, Delivery::Reliable),
+            (1, 0.3, Delivery::Unreliable),
+            (2, 0.5, Delivery::Reliable),
+        ]
+    );
+}
+
+/// A tool change in the middle of a pen move batch is a barrier: the older tool's move
+/// leaves before it, not folded into the new tool's move.
+#[test]
+fn a_pen_tool_change_ends_the_older_tools_batch() {
+    let mut q = queue(&sunshine());
+    let t0 = Instant::now();
+    let pen = |q: &mut InputQueue, event, tool, x| {
+        q.send_pen(event, tool, 0, x, 0.5, 0.5, 0., 0., 0, 0, pen::ROLL_UNKNOWN)
+    };
+    pen(&mut q, touch_event::MOVE, 1, 0.1).unwrap();
+    pen(&mut q, touch_event::MOVE, 2, 0.2).unwrap();
+    pen(&mut q, touch_event::MOVE, 2, 0.3).unwrap();
+    let mut out = Vec::new();
+    q.poll(t0, false, &mut out);
+    q.poll(t0 + MOTION_BATCHING_INTERVAL, false, &mut out);
+    let tools: Vec<u8> = out
+        .iter()
+        .filter_map(|p| match decode(&p.data).unwrap() {
+            Input::Pen { tool, .. } => Some(tool),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools, [1, 2], "tool 1 leaves before tool 2's batch can collapse it");
+    assert_eq!(out.last().unwrap().delivery, Delivery::Reliable);
 }
 
 #[test]

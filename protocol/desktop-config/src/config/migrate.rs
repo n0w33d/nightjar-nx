@@ -3,7 +3,8 @@
 use serde::Deserialize;
 
 use super::{
-    DEADZONE, DISPLAY_SCALES, FramePacing, MIC_GAIN, MIC_GAIN_STEP, RENDER_SCALE, Settings,
+    DEADZONE, DISPLAY_SCALES, FramePacing, MIC_GAIN, MIC_GAIN_STEP, NativeDecoding, RENDER_SCALE,
+    Settings,
 };
 
 pub(super) fn render_scale<'de, D: serde::Deserializer<'de>>(
@@ -41,18 +42,20 @@ pub(super) fn mcp_max_actions_per_sec<'de, D: serde::Deserializer<'de>>(
 impl Settings {
     /// What every load does to settings saved by an earlier version. Idempotent.
     pub(crate) fn migrate(&mut self) {
-        self.settings_version = self.settings_version.max(4);
+        self.settings_version = self.settings_version.max(6);
         normalize_values(&mut SettingsValues(self));
     }
 }
 
 /// Applies raw JSON migrations for a main `settings.json` object before deserializing into
 /// [`Settings`]: folds pre-7.2 retired keys (`adaptive_bitrate`/`client_hint_bitrate`/`keep_bitrate`
-/// -> `lower_bitrate`, `experimental_packed_444` -> `prefer_yuv444`), runs one-time default
+/// -> `lower_bitrate`, `experimental_packed_444` -> `prefer_yuv444`) and the overlay's opacity up to
+/// 8.1.1 (`overlay_opacity` -> `overlay_panel_opacity`), runs one-time default
 /// transitions (`auto_reconnect`, `ui_zoom` 100% -> Auto, `mouse_mode` Capture -> Automatic, and
-/// `hide_connection_warnings` false -> true) using `settings_version`, notes a Lowest latency frame
-/// pacing that may only be the old default, and drops retired keys so old files load cleanly
-/// without `.bad` backups.
+/// `hide_connection_warnings` false -> true, `wifi_keepawake` true -> false, and on a Mac with Apple
+/// silicon `pyrowave_decoder` Cpu -> Gpu) using `settings_version`, notes a Low latency frame pacing
+/// that may only be the old default, and drops retired keys so old files load cleanly without
+/// `.bad` backups.
 pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_json::Value>) {
     let version = values
         .get("settings_version")
@@ -102,21 +105,70 @@ pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_js
         values.insert("settings_version".to_owned(), 3.into());
     }
     if version < 4 {
-        // Balanced replaced Lowest latency as the default on Windows. Every save wrote all
-        // settings, so a saved Lowest latency may be a choice or only the old default: it stays,
+        // Balanced replaced Low latency as the default on Windows. Every save wrote all
+        // settings, so a saved Low latency may be a choice or only the old default: it stays,
         // and the launcher asks once.
         if FramePacing::STANDARD != FramePacing::Latency && lowest_latency_unexplained(values) {
             values.insert("balanced_pacing_notice".to_owned(), true.into());
         }
         values.insert("settings_version".to_owned(), 4.into());
     }
-    fold_sharp_color(values);
-    fold_lower_bitrate(values);
-    drop_retired_keys(values);
+    if version < 5 {
+        // Keep Wi-Fi awake is off again unless it is turned on. 8.0.0 to 8.0.2 (versions 3 and 4)
+        // had it on and saved that with all settings, so an "on" of theirs goes off once. One from
+        // before was chosen: it was off by default then. A PC's, game's or profile's own stays.
+        if version >= 3
+            && values
+                .get("wifi_keepawake")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            values.insert("wifi_keepawake".to_owned(), false.into());
+        }
+        values.insert("settings_version".to_owned(), 5.into());
+    }
+    if version < 6 {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            pyrowave_on_the_gpu(values);
+        }
+        values.insert("settings_version".to_owned(), 6.into());
+    }
+    // A saved Off may be a deliberate opt-out. Only a missing choice gets the new default.
+    fold_earlier_keys(values);
+    let new_default = !values.contains_key("native_decoding");
+    values
+        .entry("native_decoding")
+        .or_insert_with(|| serde_json::json!(NativeDecoding::Automatic));
+    let tell = new_default && cfg!(target_os = "linux");
+    values.entry("native_decoders_note").or_insert(tell.into());
 }
 
-/// Whether the file holds Lowest latency without another setting that shows it was chosen: V-Sync
-/// off, or a Stream smoothness other than Auto (Lowest delay writes Lowest latency; the others write
+/// Preserve the legacy switch in every layer. A saved three-way choice wins.
+fn fold_native_decoders(values: &mut serde_json::Map<String, serde_json::Value>) {
+    let saved = values.remove("native_decoders");
+    if let Some(on) = saved.and_then(|value| value.as_bool()) {
+        let choice = if on {
+            NativeDecoding::On
+        } else {
+            NativeDecoding::Off
+        };
+        values
+            .entry("native_decoding")
+            .or_insert_with(|| serde_json::json!(choice));
+    }
+}
+
+/// The CPU was a Mac's PyroWave decoder up to 8.1.2 and every save wrote it with all settings, so a
+/// saved CPU becomes the GPU once. Where the GPU decoder cannot start, the CPU decodes as before.
+/// A PC's, game's or profile's own decoder stays.
+pub(super) fn pyrowave_on_the_gpu(values: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(decoder) = values.get_mut("pyrowave_decoder").filter(|d| *d == "Cpu") {
+        *decoder = "Gpu".into();
+    }
+}
+
+/// Whether the file holds Low latency without another setting that shows it was chosen: V-Sync
+/// off, or a Stream smoothness other than Auto (Low delay writes Low latency; the others write
 /// another pacing, so it was picked after them).
 fn lowest_latency_unexplained(values: &serde_json::Map<String, serde_json::Value>) -> bool {
     let text = |key: &str| values.get(key).and_then(serde_json::Value::as_str);
@@ -125,8 +177,58 @@ fn lowest_latency_unexplained(values: &serde_json::Map<String, serde_json::Value
         && text("simple_smoothness").is_none_or(|smoothness| smoothness == "auto")
 }
 
+/// Brings a settings file another version may have written onto what this one saves, as a load does.
+pub(super) fn tidy_settings(saved: &mut serde_json::Value) {
+    if let Some(values) = saved.as_object_mut() {
+        migrate_raw_settings(values);
+        normalize_values(values);
+    }
+}
+
+/// The same for a layer of settings: a profile's, a PC's or a game's.
+pub(super) fn tidy_layer(saved: &mut serde_json::Value) {
+    if let Some(values) = saved.as_object_mut() {
+        fold_earlier_keys(values);
+        normalize_values(values);
+    }
+}
+
+/// Carries what earlier versions saved under other keys over to today's, in any layer: the main
+/// settings, a profile's, a PC's, a game's or an import's. Then drops the keys nothing reads any more.
+pub(super) fn fold_earlier_keys(values: &mut serde_json::Map<String, serde_json::Value>) {
+    fold_sharp_color(values);
+    fold_lower_bitrate(values);
+    fold_overlay_opacity(values);
+    fold_ultra(values);
+    fold_native_decoders(values);
+    drop_retired_keys(values);
+}
+
+/// Beside a frame pacing of "Latency" in the files: it is Ultra low latency.
+const ULTRA_KEY: &str = "frame_pacing_ultra";
+
+fn fold_ultra(values: &mut serde_json::Map<String, serde_json::Value>) {
+    let ultra = values.remove(ULTRA_KEY) == Some(true.into());
+    if ultra && let Some(pacing) = values.get_mut("frame_pacing").filter(|p| *p == "Latency") {
+        *pacing = "Ultra".into();
+    }
+}
+
+/// The way back, for a layer of settings as the files hold it. A version before 8.1.3 knows no
+/// "Ultra" and would go on with its default, Balanced on Windows. This way it reads "Latency".
+pub(super) fn split_ultra(layer: &mut serde_json::Value) {
+    let Some(values) = layer.as_object_mut() else {
+        return;
+    };
+    values.remove(ULTRA_KEY);
+    if let Some(pacing) = values.get_mut("frame_pacing").filter(|p| *p == "Ultra") {
+        *pacing = "Latency".into();
+        values.insert(ULTRA_KEY.to_owned(), true.into());
+    }
+}
+
 /// Folds the retired `experimental_packed_444` key into `prefer_yuv444` (either key true -> true).
-pub(super) fn fold_sharp_color(values: &mut serde_json::Map<String, serde_json::Value>) {
+fn fold_sharp_color(values: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(packed) = values
         .remove("experimental_packed_444")
         .and_then(|v| v.as_bool())
@@ -159,7 +261,7 @@ fn folded_lower_bitrate(
 
 /// A PC's, game's or profile's layer (an import too) saved with Lower bitrate's three switches holds
 /// that choice as its own `lower_bitrate`; a value saved under the new key wins.
-pub(super) fn fold_lower_bitrate(values: &mut serde_json::Map<String, serde_json::Value>) {
+fn fold_lower_bitrate(values: &mut serde_json::Map<String, serde_json::Value>) {
     let mut take = |key: &str| values.remove(key).and_then(|value| value.as_bool());
     let switches = (
         take("adaptive_bitrate"),
@@ -173,11 +275,36 @@ pub(super) fn fold_lower_bitrate(values: &mut serde_json::Map<String, serde_json
     }
 }
 
+/// `overlay_opacity` was a share of the panel's own 80 % up to 8.1.1, so its 100 % still let the game
+/// through. `overlay_panel_opacity` is what the panel really has: an earlier choice becomes the number
+/// it looked like, once. A value saved under the new key wins.
+fn fold_overlay_opacity(values: &mut serde_json::Map<String, serde_json::Value>) {
+    let share = values
+        .remove("overlay_opacity")
+        .and_then(|value| value.as_u64())
+        .and_then(|percent| u32::try_from(percent).ok());
+    if let Some(share) = share {
+        values
+            .entry("overlay_panel_opacity")
+            .or_insert_with(|| nightjar_policy::overlay::opacity_from_share(share).into());
+    }
+}
+
 /// Drops retired desktop keys from an override layer so files from earlier versions load cleanly
 /// without failing override application.
-pub(super) fn drop_retired_keys(values: &mut serde_json::Map<String, serde_json::Value>) {
+fn drop_retired_keys(values: &mut serde_json::Map<String, serde_json::Value>) {
     for entry in nightjar_policy::settings_catalog_gen::DESKTOP_RETIRED_KEYS {
         values.remove(entry.key);
+    }
+}
+
+/// Removes the desktop-only client command keys from a layer where they must never be kept
+/// (named profiles and shared files).
+pub(super) fn strip_client_commands(layer: &mut serde_json::Value) {
+    if let Some(values) = layer.as_object_mut() {
+        for key in nightjar_policy::client_commands::KEYS {
+            values.remove(key);
+        }
     }
 }
 

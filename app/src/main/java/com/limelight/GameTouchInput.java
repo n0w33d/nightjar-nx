@@ -273,6 +273,17 @@ final class GameTouchInput {
         if (game.trackpadPointer != null) game.trackpadPointer.noteOtherPointer();
     }
 
+    /** UI thread: the controller mouse sent a relative move. */
+    void onControllerMouseMove(int dx, int dy) {
+        if (game.trackpadPointer != null) game.trackpadPointer.noteStickMove(dx, dy);
+    }
+
+    /** UI thread: the picture's shorter side where the stick is known to move a desktop's pointer, else 0. */
+    int controllerMouseLines() {
+        if (game.trackpadPointer == null || !game.trackpadPointer.stickMovesDesktop()) return 0;
+        return Math.min(game.prefConfig.width, game.prefConfig.height);
+    }
+
     /** UI thread: the PC's cursor state for automatic mouse mode (MoonBridge.bridgeClCursorState). */
     void onCursorState(int flags, int xNorm, int yNorm, int clipLeft, int clipTop, int clipRight, int clipBottom) {
         if (game.automaticMouse == null || game.trackpadPointer == null) return;
@@ -476,7 +487,7 @@ final class GameTouchInput {
         if (game.inputCaptureProvider == null) {
             return;
         }
-        grab = grab && game.conn != null && game.conn.canSendInput();
+        grab = grab && !game.background.held() && game.conn != null && game.conn.canSendInput();
         // Grab/ungrab the mouse cursor
         if (grab) {
             game.inputCaptureProvider.enableCapture();
@@ -493,12 +504,12 @@ final class GameTouchInput {
         }
 
         // Grab/ungrab system keyboard shortcuts, unless the user leaves them to Android
-        game.setMetaKeyCaptureState(grab && game.prefConfig != null && game.prefConfig.sendsSystemKeys(game.inWindow()));
+        game.setMetaKeyCaptureState(grab && game.sendsSystemKeys());
 
         game.grabbedInput = grab;
         syncCursorVisibility();
         if (game.controllerHandler != null) {
-            game.controllerHandler.setInputEnabled(grab && game.hasWindowFocus());
+            game.controllerHandler.setInputEnabled(grab && game.controllersPlay(game.hasWindowFocus()));
         }
         if (grab && game.modernController != null) game.modernController.refreshGyro();
     }
@@ -599,6 +610,8 @@ final class GameTouchInput {
     }
 
     private boolean routeMotionEvent(View view, MotionEvent event) {
+        // A button pressed on the magnifier stays its own where the pointer has left it.
+        if (game.magnifier.takes(event)) return true;
         if (game.gameTouchControls != null && game.gameTouchControls.isEditing() &&
                 (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0) return true;
         if (game.streamView != null && game.desktopGestures != null && game.prefConfig != null &&

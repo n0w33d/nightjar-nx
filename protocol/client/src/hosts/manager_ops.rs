@@ -4,15 +4,17 @@
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use nightjar_policy::hosts::{
     CandidateSlot, EndpointSlot, HostReachState, filter_probe_plan_for_vpn, has_non_wan_candidate,
-    is_tunnel_address, is_wan_candidate, poll::is_wan_address, probe_plan_with_extras, punches_now,
+    is_tunnel_address, is_wan_candidate, path_plan, poll::is_wan_address, probe_plan_with_extras,
 };
 
-use crate::http::{ServerInfo, certificate_sha256_der, pem_decode_certificate};
+use crate::http::{ServerInfo, certificate_sha256_der};
 use crate::internet;
 
+use super::beside;
 use super::manager::{HostManager, HostSnapshot, LinkAddOutcome, ManagedTuple};
 use super::poll::{
     PollIpSuccess, compute_internet_path, is_site_local_host, parallel_poll_direct_cancellable,
@@ -58,6 +60,63 @@ impl HostManager {
     /// nothing answered or a saved PC cannot be matched with the answer.
     pub fn add_typed_computer(&self, candidate: HostEntry) -> Result<HostSnapshot, LinkAddOutcome> {
         self.add_computer(candidate, None, false)
+    }
+
+    /// [`Self::add_typed_computer`] for an address typed without a port: a Rubylight that shares
+    /// the PC with another host is added too, or in its place when nothing else answers.
+    pub fn add_typed_computer_beside(
+        &self,
+        candidate: HostEntry,
+    ) -> Result<HostSnapshot, LinkAddOutcome> {
+        self.add_beside(candidate, &beside::PORTS)
+    }
+
+    pub(super) fn add_beside(
+        &self,
+        candidate: HostEntry,
+        ports: &[u16],
+    ) -> Result<HostSnapshot, LinkAddOutcome> {
+        let address = candidate
+            .manual_endpoint
+            .as_ref()
+            .map_or(&candidate.shared.address, |slot| &slot.address)
+            .clone();
+        let answers = beside::ask(
+            &self.inner.pool,
+            &address,
+            ports,
+            Some(&self.inner.shutdown_cancel),
+        );
+        let usual = self.add_typed_computer(candidate.clone());
+        let until = Instant::now() + beside::PATIENCE;
+        let at = move |port| {
+            let mut side = candidate.clone();
+            side.shared.http_port = port;
+            if let Some(slot) = side.manual_endpoint.as_mut() {
+                slot.port = port;
+            }
+            side
+        };
+        let left = move || until.saturating_duration_since(Instant::now());
+        let result = match usual {
+            // What that port says is the answer, a saved PC that does not match included.
+            Err(LinkAddOutcome::Unreachable) => match answers.recv_timeout(left()) {
+                Ok(port) => self.add_typed_computer(at(port)),
+                Err(_) => Err(LinkAddOutcome::Unreachable),
+            },
+            other => other,
+        };
+        // The answer goes back now; a second PC follows as if discovery had found it.
+        let manager = Arc::downgrade(&self.inner);
+        std::thread::spawn(move || {
+            while let Ok(port) = answers.recv_timeout(left()) {
+                let Some(inner) = manager.upgrade() else {
+                    break;
+                };
+                HostManager { inner }.discover_computer(at(port));
+            }
+        });
+        result
     }
 
     /// Like [`Self::add_computer_blocking`] for an announcement on the network. A PC with two
@@ -234,6 +293,10 @@ impl HostManager {
                     &win.candidate,
                     self.inner.vpn_active.load(Ordering::Acquire),
                 );
+                if t.networks_epoch != win.info.private_networks_epoch {
+                    t.networks_epoch = win.info.private_networks_epoch;
+                    t.last_internet_read_ms = None;
+                }
                 t.snapshot.state = HostReachState::Online;
                 t.snapshot.another_certificate = false;
                 t.snapshot.unreachable = None;
@@ -253,6 +316,7 @@ impl HostManager {
                 }
                 let reply = parse_internet_reply(t.snapshot.entry.shared.internet_play.as_deref());
                 t.snapshot.internet_path = compute_internet_path(
+                    &t.snapshot.entry.shared.unique_id,
                     t.snapshot.active_endpoint.as_ref(),
                     t.snapshot.entry.local_endpoint.as_ref(),
                     t.snapshot.entry.manual_endpoint.as_ref(),
@@ -323,6 +387,8 @@ impl HostManager {
         entry.sync_shared_from_slots();
         self.inner.store.upsert(entry.clone())?;
         let snap = self.upsert_tuple(entry);
+        // With the addresses it was known by, which the invite does not name.
+        self.inner.store.replace_entry(snap.entry.clone())?;
         drop(guard);
         self.emit(&snap);
         Ok(true)
@@ -470,6 +536,10 @@ impl HostManager {
         if let Some(poll) = superseded {
             poll.cancel();
         }
+        if snapshot.pinned_endpoint.is_some() {
+            // Nothing but that address is asked from here on.
+            internet::end_beside(uuid);
+        }
         self.emit(&snapshot);
         Ok(true)
     }
@@ -572,15 +642,6 @@ impl HostManager {
         Ok(())
     }
 
-    /// Updates a host's pinned PEM certificate in both memory and `hosts.json`.
-    pub fn set_server_certificate_pem(&self, uuid: &str, pem: Option<&str>) -> io::Result<()> {
-        let der = pem
-            .map(pem_decode_certificate)
-            .transpose()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        self.update_certificate(uuid, der.as_deref(), None)
-    }
-
     /// A PIN exchange can outlive a route, pin or registry change. Check the selection
     /// under the same tuple and removal locks that commit the certificate.
     pub fn save_pairing(&self, selected: &HostSnapshot, der: &[u8]) -> io::Result<()> {
@@ -680,6 +741,7 @@ impl HostManager {
                 } else {
                     self.inner.network_epoch.fetch_add(1, Ordering::AcqRel);
                     t.poll_state.has_polled_successfully = false;
+                    t.poll_state.failed_rounds = 0;
                     t.snapshot.state = if available {
                         HostReachState::Unknown
                     } else {
@@ -769,11 +831,8 @@ impl HostManager {
             let active_is_tunnel = active_endpoint
                 .as_ref()
                 .is_some_and(|e| nightjar_policy::hosts::is_tunnel_address(&e.address));
-            let allow_punch = punches_now(
-                slots.local.is_some(),
-                initial_state == HostReachState::Offline,
-                active_is_tunnel,
-            );
+            // One check, with no rounds after it to run anything beside.
+            let plan = path_plan(initial_state, 0, active_is_tunnel, Default::default);
             match poll_over_the_internet_cancellable(
                 &self.inner.pool,
                 &uuid,
@@ -783,7 +842,7 @@ impl HostManager {
                 &probes,
                 direct.tried,
                 likely_online,
-                allow_punch,
+                plan.waits,
                 Some(&self.inner.shutdown_cancel),
             ) {
                 Ok((_, win)) => winner = Some(win),
@@ -831,6 +890,7 @@ impl HostManager {
             }
             snap.capabilities_json = win.info.capabilities.to_versioned_json();
             snap.internet_path = compute_internet_path(
+                &snap.entry.shared.unique_id,
                 snap.active_endpoint.as_ref(),
                 snap.entry.local_endpoint.as_ref(),
                 snap.entry.manual_endpoint.as_ref(),
@@ -938,11 +998,10 @@ pub(super) fn merge_entry_in_memory(dst: &mut HostEntry, src: HostEntry) {
     if src.ipv6_endpoint.is_some() {
         dst.ipv6_endpoint = src.ipv6_endpoint;
     }
-    replace_slot_keeping_other(
-        &mut dst.remote_endpoint,
-        src.remote_endpoint,
-        &mut dst.shared.other_addresses,
-    );
+    // The router's former internet address is someone else's by now: it is not kept as another one.
+    if src.remote_endpoint.is_some() {
+        dst.remote_endpoint = src.remote_endpoint;
+    }
     for addr in src.shared.other_addresses {
         if !addr.is_empty() && !dst.shared.other_addresses.contains(&addr) {
             dst.shared.other_addresses.push(addr);
@@ -988,6 +1047,10 @@ impl HostManager {
                     &win.candidate,
                     self.inner.vpn_active.load(Ordering::Acquire),
                 );
+                if t.networks_epoch != win.info.private_networks_epoch {
+                    t.networks_epoch = win.info.private_networks_epoch;
+                    t.last_internet_read_ms = None;
+                }
                 t.snapshot.state = HostReachState::Online;
                 t.snapshot.another_certificate = false;
                 t.snapshot.unreachable = None;
@@ -1006,9 +1069,12 @@ impl HostManager {
                     t.snapshot.needs_vpn_stun = false;
                 }
                 if !win.should_clear_cert
-                    && let Some(ref raw_update) = outcome.internet_play_update
+                    && let Some(update) = outcome.internet_play_update.as_ref()
                 {
-                    t.snapshot.entry.shared.internet_play = raw_update.clone();
+                    let previous = t.snapshot.entry.shared.internet_play.clone();
+                    t.snapshot.entry.shared.internet_play = update.as_ref().map(|raw| {
+                        crate::http::merge_pending_networks(previous.as_deref(), raw.clone())
+                    });
                     t.last_internet_read_ms = Some(now_ms);
                 }
                 if let Some(caps_json) = win.info.capabilities.to_versioned_json() {
@@ -1017,6 +1083,7 @@ impl HostManager {
                 }
                 let reply = parse_internet_reply(t.snapshot.entry.shared.internet_play.as_deref());
                 t.snapshot.internet_path = compute_internet_path(
+                    &t.snapshot.entry.shared.unique_id,
                     t.snapshot.active_endpoint.as_ref(),
                     t.snapshot.entry.local_endpoint.as_ref(),
                     t.snapshot.entry.manual_endpoint.as_ref(),

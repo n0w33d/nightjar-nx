@@ -1,5 +1,7 @@
 package com.limelight.binding.input.driver;
 
+import android.os.Process;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -90,6 +92,17 @@ public abstract class AbstractController {
         this.usbWork = usbDeviceName == null ? newUsbWorker() : usbWorkerFor(usbDeviceName);
     }
 
+    /**
+     * A thread that reads or writes this controller's reports. Input runs ahead of background work, as the motion
+     * sensors' thread does, and behind the decoder's.
+     */
+    static Thread reportThread(Runnable work, String name) {
+        return new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+            work.run();
+        }, name);
+    }
+
     private static ThreadPoolExecutor newUsbWorker() {
         // No thread exists until there is work, and an idle one ends after a second.
         ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS,
@@ -120,6 +133,20 @@ public abstract class AbstractController {
             if (latches != null && latches.remove(latch) && latches.isEmpty()) {
                 pendingReleases.remove(usbDeviceName);
             }
+        }
+    }
+
+    /**
+     * Runs {@code work} on the worker of {@code usbDeviceName}, so behind what a driver still does there and before what the
+     * next one starts, and waits for it on a background thread. False if it failed or didn't end in time.
+     */
+    static boolean runOnUsbWorkerOf(String usbDeviceName, Runnable work, long timeoutMs) throws InterruptedException {
+        try {
+            usbWorkerFor(usbDeviceName).submit(work).get(timeoutMs, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            com.limelight.LimeLog.warning("USB work on a controller failed: " + e);
+            return false;
         }
     }
 
@@ -181,9 +208,15 @@ public abstract class AbstractController {
 
     public abstract void rumbleTriggers(short leftTrigger, short rightTrigger);
 
+    public static final int AUDIO_CONTROL = DualSenseAudioPacket.CONTROL;
+
+    /** Drop buffered sound and effects without releasing the device or changing its microphone negotiation. */
+    public void discardGameOutput() {}
+
     public void controllerHaptics(int sequence, byte[] pcm) {}
     public void controllerAudio(int kind, byte[] payload) {}
     public void bindAudio(com.limelight.nvstream.NvConnection connection, int number) {}
+    public void setHeadphoneBufferMs(int bufferMs) {}
     public boolean headphoneAudio(short[] samples, int length, float volume) { return false; }
 
     /** Fast non-blocking check for whether USB controller headphone audio is currently routed. */

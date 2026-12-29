@@ -1,6 +1,8 @@
 /** JNI binding of one live mutual-TLS 1.3 Work session ({@code protocol/android/src/work_session.rs}). */
 package com.limelight.workstation;
 
+import android.view.MotionEvent;
+
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
@@ -18,6 +20,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -107,7 +110,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
                                        boolean penInput, boolean clipboardImage,
                                        boolean filesDownload, boolean fileCancel, boolean multiApp,
                                        boolean microphone, boolean desktopPresentation,
-                                       boolean tabletGranted) {
+                                       boolean windowEnd, boolean tabletGranted) {
             return null;
         }
 
@@ -236,7 +239,9 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
     static final int VIDEO_META_REVISION = 7;
     static final int VIDEO_META_FRAME_NUMBER = 8;
     static final int VIDEO_META_LENGTH = 9;
-    static final int VIDEO_META_LEN = 10;
+    static final int VIDEO_META_WINDOW_WIDTH = 10;
+    static final int VIDEO_META_WINDOW_HEIGHT = 11;
+    static final int VIDEO_META_LEN = 12;
     static final int VIDEO_DRAIN_ERROR = -1;
     static final int VIDEO_DRAIN_EMPTY = 0;
     static final int VIDEO_DRAIN_OK = 1;
@@ -364,10 +369,10 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
                                       boolean penInput, boolean clipboardImage,
                                       boolean filesDownload, boolean fileCancel, boolean multiApp,
                                       boolean microphone, boolean desktopPresentation,
-                                      boolean tabletGranted) {
+                                      boolean windowEnd, boolean tabletGranted) {
             return NightjarJni.workSessionSetCapabilities(handle, securityKey, wheelInput,
                     penInput, clipboardImage, filesDownload, fileCancel, multiApp, microphone,
-                    desktopPresentation, tabletGranted);
+                    desktopPresentation, windowEnd, tabletGranted);
         }
 
         @Override
@@ -539,6 +544,13 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
     @Nullable private volatile String lastEvent;
     @Nullable private volatile String lastService;
     private volatile boolean lastKeyframeRequested;
+    private final AtomicBoolean windowFailing = new AtomicBoolean();
+    private volatile boolean noWindowOpen;
+    private volatile int openWindows;
+    private volatile int windowShown;
+    @Nullable private volatile String noPicture;
+    private volatile boolean inputHeldBack;
+    @Nullable private volatile String typingNote;
     private volatile boolean videoLive;
     private volatile boolean videoWorkspace;
     private volatile boolean inputLive;
@@ -559,6 +571,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
     private boolean capabilityMultiApp;
     private boolean capabilityMicrophone;
     private boolean capabilityDesktopPresentation;
+    private boolean capabilityWindowEnd;
     private boolean capabilityTabletGranted;
 
     /** Uses {@code nightjar_core}'s JNI work-session exports. */
@@ -788,6 +801,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
                 lastEvent = pollEvent;
                 lastService = pollService;
                 lastKeyframeRequested = poll.optBoolean("request_keyframe", false);
+                readPictureState(poll);
                 Boolean negotiationPending = poll.has("negotiation_pending")
                         && !poll.isNull("negotiation_pending")
                         ? Boolean.valueOf(poll.optBoolean("negotiation_pending", false))
@@ -941,7 +955,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
     public void setCapabilities(boolean securityKey, boolean wheelInput, boolean penInput,
                                 boolean clipboardImage, boolean filesDownload, boolean fileCancel, boolean multiApp,
                                 boolean microphone, boolean desktopPresentation,
-                                boolean tabletGranted) {
+                                boolean windowEnd, boolean tabletGranted) {
         synchronized (lock) {
             capabilitySecurityKey = securityKey;
             capabilityWheelInput = wheelInput;
@@ -952,6 +966,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
             capabilityMultiApp = multiApp;
             capabilityMicrophone = microphone;
             capabilityDesktopPresentation = desktopPresentation;
+            capabilityWindowEnd = windowEnd;
             capabilityTabletGranted = tabletGranted;
         }
         long retained;
@@ -971,6 +986,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
         boolean multiApp;
         boolean microphone;
         boolean desktopPresentation;
+        boolean windowEnd;
         boolean tabletGranted;
         synchronized (lock) {
             securityKey = capabilitySecurityKey;
@@ -982,12 +998,13 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
             multiApp = capabilityMultiApp;
             microphone = capabilityMicrophone;
             desktopPresentation = capabilityDesktopPresentation;
+            windowEnd = capabilityWindowEnd;
             tabletGranted = capabilityTabletGranted;
         }
         try {
             nativeBridge.setCapabilities(target, securityKey, wheelInput, penInput,
                     clipboardImage, filesDownload, fileCancel, multiApp, microphone, desktopPresentation,
-                    tabletGranted);
+                    windowEnd, tabletGranted);
         } catch (LinkageError | RuntimeException unavailable) {
             // Capability sync is best-effort; the host still enforces its own limits.
         }
@@ -1133,13 +1150,13 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
         int py;
         synchronized (lock) {
             if (!connected || handle != current) return;
-            Surface target = resolveSurfaceLocked(surfaceId, incarnation);
+            // As with a tap, see sendPointerEvent.
+            Surface target = resolveSurfaceLocked(surfaceId, 0L);
             if (target == null || target.width <= 0 || target.height <= 0) return;
             Long known = incarnations.get(target.surfaceId);
             if (known == null || known.longValue() == 0L) return;
-            if (incarnation != 0L && known.longValue() != incarnation) return;
             windowId = target.surfaceId;
-            resolvedInc = known.longValue();
+            resolvedInc = incarnation != 0L ? incarnation : known.longValue();
             px = Math.max(0, Math.min(target.width - 1, Math.round(x)));
             py = Math.max(0, Math.min(target.height - 1, Math.round(y)));
         }
@@ -1579,6 +1596,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
                 lastEvent = event;
                 lastService = pollService;
                 lastKeyframeRequested = poll.optBoolean("request_keyframe", false);
+                readPictureState(poll);
                 Boolean negotiationPending = poll.has("negotiation_pending")
                         ? Boolean.valueOf(poll.optBoolean("negotiation_pending", false)) : null;
                 updateNegotiationStateFromEvent(current, event, pollService,
@@ -1628,6 +1646,67 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
     @Override
     public boolean lastRequestKeyframe() {
         return lastKeyframeRequested;
+    }
+
+    @Override
+    public boolean takeWindowFailing() {
+        return windowFailing.getAndSet(false);
+    }
+
+    @Override
+    public boolean isNoWindowOpen() {
+        return connected && noWindowOpen;
+    }
+
+    @Override
+    public int openWindows() {
+        return connected ? openWindows : 0;
+    }
+
+    @Override
+    public int windowShown() {
+        return connected ? windowShown : 0;
+    }
+
+    @Override
+    @Nullable
+    public String noPicture() {
+        return connected ? noPicture : null;
+    }
+
+    @Override
+    public boolean isInputHeldBack() {
+        return inputHeldBack;
+    }
+
+    @Override
+    public boolean chooseWindow() {
+        if (!WorkSessionBridge.super.chooseWindow()) return false;
+        inputHeldBack = false;
+        return true;
+    }
+
+    @Override
+    @Nullable
+    public String typingNote() {
+        return connected ? typingNote : null;
+    }
+
+    private void readPictureState(@NonNull Json.Obj poll) {
+        if (poll.optBoolean("window_failing", false)) windowFailing.set(true);
+        noWindowOpen = poll.optBoolean("no_window", false);
+        openWindows = poll.optInt("windows", 0);
+        windowShown = poll.optInt("window_shown", 0);
+        noPicture = poll.isNull("no_picture") ? null : poll.optString("no_picture", "");
+        inputHeldBack = poll.optBoolean("input_held_back", false);
+        typingNote = poll.isNull("typing_note") ? null : poll.optString("typing_note", "");
+        Json.Arr lines = poll.optArray("log");
+        for (int i = 0; lines != null && i < lines.length(); i++) {
+            Json.Obj line = lines.optObject(i);
+            if (line == null) continue;
+            if (line.optBoolean("warning", false)) LimeLog.warning(line.optString("line"));
+            else LimeLog.info(line.optString("line"));
+        }
     }
 
     @Override
@@ -1685,6 +1764,9 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
                     && "video".equals(service)) {
                 videoLive = false;
                 videoWorkspace = false;
+            } else if ("video_waiting".equals(event)) {
+                // Input ended before the request. It binds again on a window that still shows.
+                inputLive = false;
             }
             if (("stopped".equals(event) || "refused".equals(event))
                     && "clipboard".equals(service)) {
@@ -1718,7 +1800,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
                                                         @NonNull String expectedService,
                                                         @Nullable Boolean negotiationPending) {
         if ("video".equals(expectedService)) {
-            if ("video_bound".equals(event)) {
+            if ("video_bound".equals(event) || "video_waiting".equals(event)) {
                 return service == null || "video".equals(service);
             }
             if ("refused".equals(event)) {
@@ -1867,8 +1949,12 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
             String codec = videoCodecName(videoMeta[VIDEO_META_CODEC]);
             long rawWidth = videoMeta[VIDEO_META_WIDTH];
             long rawHeight = videoMeta[VIDEO_META_HEIGHT];
+            long windowWidth = videoMeta[VIDEO_META_WINDOW_WIDTH];
+            long windowHeight = videoMeta[VIDEO_META_WINDOW_HEIGHT];
             if (codec == null || rawWidth <= 0L || rawWidth > Integer.MAX_VALUE
-                    || rawHeight <= 0L || rawHeight > Integer.MAX_VALUE) {
+                    || rawHeight <= 0L || rawHeight > Integer.MAX_VALUE
+                    || windowWidth <= 0L || windowWidth > Integer.MAX_VALUE
+                    || windowHeight <= 0L || windowHeight > Integer.MAX_VALUE) {
                 Arrays.fill(videoBuffer, 0, drainedLength, (byte) 0);
                 return null;
             }
@@ -1879,7 +1965,7 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
             long revision = videoMeta[VIDEO_META_REVISION];
             int frameNumber = (int) videoMeta[VIDEO_META_FRAME_NUMBER];
             return new WorkVideoDecoder.Frame(window, incarnation, codec, width, height,
-                    timestampUs, idr, revision, frameNumber,
+                    (int) windowWidth, (int) windowHeight, timestampUs, idr, revision, frameNumber,
                     videoBuffer, 0, drainedLength);
         } catch (LinkageError | RuntimeException unavailable) {
             if (videoBuffer != null) Arrays.fill(videoBuffer, (byte) 0);
@@ -2129,12 +2215,13 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
         synchronized (lock) {
             if (!connected || handle == 0) return;
             current = handle;
-            Surface target = resolveSurfaceLocked(surfaceId, requestedIncarnation);
+            // The picture from before the last list stays on the screen for a moment. Only the native
+            // session knows whether a tap on it still fits.
+            Surface target = resolveSurfaceLocked(surfaceId, 0L);
             if (target == null || target.width <= 0 || target.height <= 0) return;
             Long known = incarnations.get(target.surfaceId);
             if (known == null) return;
-            if (requestedIncarnation != 0 && known != requestedIncarnation) return;
-            incarnation = known;
+            incarnation = requestedIncarnation != 0 ? requestedIncarnation : known;
             viewWidth = target.width;
             viewHeight = target.height;
             windowId = target.surfaceId;
@@ -2179,13 +2266,21 @@ public final class JniWorkSessionBridge implements WorkSessionBridge {
         }
     }
 
+    /** The PC counts the middle button before the right one, Android after it. */
     private static int pointerButton(int actionCode, int buttons) {
         if (actionCode == 0) return 0;
-        if (buttons != 0) {
-            int index = Integer.numberOfTrailingZeros(buttons);
-            return Math.max(1, Math.min(5, index + 1));
+        switch (Integer.lowestOneBit(buttons)) {
+            case MotionEvent.BUTTON_TERTIARY:
+                return 2;
+            case MotionEvent.BUTTON_SECONDARY:
+                return 3;
+            case MotionEvent.BUTTON_BACK:
+                return 4;
+            case MotionEvent.BUTTON_FORWARD:
+                return 5;
+            default:
+                return 1;
         }
-        return 1;
     }
 
     // ------------------------------------------------------------------

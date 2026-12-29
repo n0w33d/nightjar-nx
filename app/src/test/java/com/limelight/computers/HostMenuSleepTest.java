@@ -126,6 +126,20 @@ public class HostMenuSleepTest {
     }
 
     @Test
+    public void theMenuOfAPcStillBeingCheckedSaysWhereItIsLookedFor() {
+        try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                     Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            ToolbarIconTintTest.Screen screen = controller.get();
+            ComputerDetails asked = pc(null, ComputerDetails.State.UNKNOWN);
+            assertEquals(screen.getString(R.string.pc_checking), HostMenu.build(screen, asked,
+                    PcGridAdapter.RowState.CHECKING, null, action -> { }).subtitle().getText().toString());
+            asked.awayAdvice = 5;
+            assertEquals(screen.getString(R.string.pc_looking), HostMenu.build(screen, asked,
+                    PcGridAdapter.RowState.CHECKING, null, action -> { }).subtitle().getText().toString());
+        }
+    }
+
+    @Test
     public void anAwayPcWithOnlyTheMacsItsWakeListedOffersWake() throws Exception {
         try (ActivityController<ToolbarIconTintTest.Screen> controller =
                      Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
@@ -159,8 +173,8 @@ public class HostMenuSleepTest {
                 assertNull(HostMenuFixture.button(menu, R.string.pcview_menu_send_wol));
                 menu.dismiss();
                 com.limelight.PcView.ComputerObject obj = new com.limelight.PcView.ComputerObject(offline);
-                assertEquals(0, PcGridAdapter.actionWord(screen, obj));
-                assertEquals(R.string.pc_accessibility_actions, PcGridAdapter.mainActionLabel(screen, obj));
+                assertEquals(R.string.files_refresh, PcGridAdapter.actionWord(screen, obj));
+                assertEquals(R.string.files_refresh, PcGridAdapter.mainActionLabel(screen, obj));
             } finally {
                 android.preference.PreferenceManager.getDefaultSharedPreferences(screen).edit().clear().commit();
             }

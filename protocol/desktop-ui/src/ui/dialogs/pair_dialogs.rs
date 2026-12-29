@@ -33,7 +33,7 @@ impl Launcher {
                     .get(id)
                     .map(|pc| self.wake_availability(&pc.record));
                 modal(ctx, "confirm-sleep", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, trf("Put {} to sleep?", &[&name]));
                     if wake == Some(WakeAvailability::Ready) {
                         ui.label(RichText::new(tr("The PC sleeps only while no app or stream runs on it. Wake it with Wake up.")).color(ON_SURFACE_VARIANT));
@@ -90,7 +90,7 @@ impl Launcher {
             } => {
                 let (id, ask, action) = (*host, *ask, *action);
                 modal(ctx, "confirm-pc-power", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     let title = match action {
                         PcPower::Restart => trf("Restart {}?", &[&name]),
                         PcPower::ShutDown => trf("Shut down {}?", &[&name]),
@@ -167,7 +167,7 @@ impl Launcher {
             } => {
                 let id = *host;
                 modal(ctx, "confirm-update", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(
                         ui,
                         trf("Update the streaming app on {} to {}?", &[&name, &version]),
@@ -192,7 +192,7 @@ impl Launcher {
             Dialog::PairRequests { only } => {
                 let only = *only;
                 modal(ctx, "pair-requests", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, tr("Pair another device"));
                     let waiting: Vec<_> = view
                         .hosts
@@ -227,7 +227,7 @@ impl Launcher {
                             row.request_focus();
                             focused = true;
                         }
-                        if row.clicked() {
+                        if clicked_for(&row, (host.id, &request.id)) {
                             next = Some(approve_dialog(host, request));
                         }
                     }
@@ -254,19 +254,24 @@ impl Launcher {
             } => {
                 let id = *host;
                 modal(ctx, "approve-pairing", |ui| {
-                    dialog_width(ui, 380.0);
+                    fit_width(ui, 380.0);
                     name_dialog(two_rows(
                         ui,
                         trf("{} wants to pair", &[&name]),
-                        semibold(text::SECTION),
+                        bold(text::TITLE),
                     ));
                     // The one part of the request the device can't choose, first in every language.
                     two_rows(
                         ui,
                         trf("From {0}, for {1}", &[&address, &pc]),
-                        semibold(text::BODY),
+                        regular(text::BODY),
                     );
-                    ui.add_space(space::S);
+                    // Clear of the ring around the next digit's place.
+                    ui.add_space(if short_window(ctx) {
+                        space::S
+                    } else {
+                        space::L
+                    });
                     let digits: Vec<char> = pin.chars().collect();
                     let said = trf("{} of {} digits entered", &[&digits.len(), &PIN_LENGTH]);
                     let short = short_window(ctx);
@@ -285,14 +290,9 @@ impl Launcher {
                     let mut filled = false;
                     if *busy {
                         ui.add_space(space::M);
-                        ui.vertical_centered(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(trf("Waiting for {}…", &[&name]))
-                                        .color(ON_SURFACE_VARIANT),
-                                )
-                                .truncate(),
-                            )
+                        // One line of a name that can have many.
+                        ui.horizontal(|ui| {
+                            waiting_line(ui, &trf("Waiting for {}…", &[&name]));
                         });
                     } else {
                         filled = pin_pad(ui, pin, focus_first, &mut focused);
@@ -336,6 +336,16 @@ impl Launcher {
                     });
                 });
             }
+            Dialog::FromMoonlight => {
+                let paired = view
+                    .hosts
+                    .list
+                    .iter()
+                    .any(|host| host.record.server_certificate.is_some());
+                modal(ctx, "from-moonlight", |ui| {
+                    (close, focused) = self.moonlight_dialog(ui, paired, focus_first, commands);
+                });
+            }
             Dialog::PairingHelp => {
                 modal(ctx, "pairing-help", |ui| {
                     let (done, guide) = pairing_panel::help(ui, focus_first);
@@ -361,16 +371,15 @@ impl Launcher {
                 let name = pc.map_or(tr("the PC"), |pc| pc.display_name());
                 modal(ctx, "pair-error", |ui| {
                     let can_retry = pc.is_some_and(|pc| !pcs::card_checking(pc));
-                    let (retry, dismiss) =
-                        pairing_panel::failed(ui, name, tr(body.as_str()), focus_first, can_retry);
-                    if focus_first {
-                        if can_retry {
-                            retry.request_focus()
-                        } else {
-                            dismiss.request_focus()
-                        }
-                        focused = true;
-                    }
+                    let (retry, dismissed) = error_details::dialog(
+                        ui,
+                        &trf("Pairing with {} failed", &[&name]),
+                        error_details::split(tr(body.as_str())),
+                        can_retry.then(|| tr("Try again")),
+                        focus_first,
+                        *ERROR,
+                    );
+                    focused |= focus_first;
                     if let Some(pc) = pc
                         && clicked_for(
                             &retry,
@@ -397,7 +406,7 @@ impl Launcher {
                         }
                         close = true;
                     }
-                    if dismiss.clicked() {
+                    if dismissed || (!can_retry && retry.clicked()) {
                         close = true;
                     }
                 });
@@ -409,12 +418,9 @@ impl Launcher {
                     tr("Connection test")
                 };
                 modal(ctx, "network-test", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(ui, title);
-                    ui.horizontal(|ui| {
-                        spinner(ui, 10.0);
-                        ui.label(tr(stage.as_str()));
-                    });
+                    waiting_row(ui, tr(stage.as_str()));
                     dialog_buttons(ui, |ui| {
                         let button = quiet_button(ui, "Cancel");
                         if focus_first {
@@ -435,7 +441,7 @@ impl Launcher {
                 let (delay, speed) = (result.delay_line(), result.speed_line());
                 let verdict = result.verdict(bitrate_kbps);
                 modal(ctx, "connection-test", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, tr("Connection test"));
                     ui.label(
                         RichText::new(tr(verdict.title))
@@ -487,10 +493,12 @@ impl Launcher {
                 id,
                 name,
                 chord,
+                combo,
                 error,
             } => {
+                let keys_before = chord.clone();
                 modal(ctx, "shortcut-editor", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(
                         ui,
                         if id.is_some() {
@@ -541,6 +549,18 @@ impl Launcher {
                         edit.request_focus();
                         focused = true;
                     }
+                    if *chord != keys_before {
+                        // Other keys are another shortcut: its combo goes, and the row shows it.
+                        *combo = None;
+                    }
+                    if let Some(pads) = &self.pad_shortcuts {
+                        shortcut_combo::row(
+                            ui,
+                            crate::glyphs::Style::of(view.pads),
+                            combo,
+                            &shortcut_combo::taken(pads, &self.shortcuts, id.as_deref()),
+                        );
+                    }
                     if let Some(error) = error {
                         ui.label(RichText::new(error.as_str()).color(ERROR));
                     }
@@ -553,6 +573,7 @@ impl Launcher {
                                 chord,
                             ) {
                                 Ok(()) => {
+                                    self.assign_shortcut_combo(id.as_deref(), *combo);
                                     commands.push(Command::SaveShortcuts);
                                     close = true;
                                 }
@@ -571,7 +592,7 @@ impl Launcher {
                 let title = crate::shortcuts::Action::from_hotkey(id)
                     .map_or(id, |action| tr(action.label()));
                 modal(ctx, "stream-hotkey", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(ui, title);
                     ui.add_space(space::S);
                     ui.label(RichText::new(tr("Press the new keys")).color(ON_SURFACE_VARIANT));
@@ -588,7 +609,7 @@ impl Launcher {
             }
             Dialog::DeleteShortcut { id, name } => {
                 modal(ctx, "delete-shortcut", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(ui, trf("Delete {}?", &[&name]));
                     dialog_buttons(ui, |ui| {
                         if danger_button(ui, "Delete").clicked() {
@@ -609,7 +630,7 @@ impl Launcher {
             }
             Dialog::ImportShortcuts(entries) => {
                 modal(ctx, "import-shortcuts", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(ui, tr("Import keyboard shortcuts?"));
                     ui.label(
                         RichText::new(trf(
@@ -636,6 +657,11 @@ impl Launcher {
                     dialog_buttons(ui, |ui| {
                         if primary_button(ui, "Import").clicked() {
                             self.shortcuts = entries.clone();
+                            // The whole list is another one now, even where an ID and its keys match.
+                            if let Some(pads) = &mut self.pad_shortcuts {
+                                *pads = Default::default();
+                            }
+                            self.keep_wheel_shortcuts(commands);
                             commands.push(Command::SaveShortcuts);
                             close = true;
                         }
@@ -657,7 +683,7 @@ impl Launcher {
                 error,
             } => {
                 modal(ctx, "profile-name", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(
                         ui,
                         if id.is_some() {
@@ -727,7 +753,7 @@ impl Launcher {
             }
             Dialog::DeleteProfile { id, name } => {
                 modal(ctx, "delete-profile", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     dialog_title(ui, trf("Delete {}?", &[&name]));
                     ui.label(RichText::new(tr("If this profile is active, new streams will use main settings instead.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {

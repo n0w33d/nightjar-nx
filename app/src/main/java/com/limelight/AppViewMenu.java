@@ -2,14 +2,13 @@ package com.limelight;
 
 import android.graphics.Bitmap;
 import android.graphics.drawable.BitmapDrawable;
-import android.os.Build;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.Toast;
 
 import com.google.android.material.snackbar.Snackbar;
-import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.GameAction;
+import com.limelight.console.StreamProfileSummary;
 import com.limelight.grid.assets.CachedAppAssetLoader;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
@@ -18,6 +17,7 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.AppQuitOnLeave;
 import com.limelight.preferences.AppStreamSettings;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.HostStreamSettings;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.ActionSheet;
@@ -41,6 +41,8 @@ final class AppViewMenu {
     private static final int CREATE_SHORTCUT_ID = 6;
     private static final int HIDE_APP_ID = 7;
     private static final int OPEN_ON_START_ID = 8;
+    private static final int COPY_LINK_ID = 9;
+    private static final int CHOOSE_PICTURE_ID = 10;
 
     private final AppView view;
     private ActionSheet activeSheet;
@@ -114,13 +116,11 @@ final class AppViewMenu {
         if (LaunchPolicy.offersQuitOnLeave(canLaunch, selectedApp.app.getControl(), selectedApp.app.getRole())) {
             addQuitOnLeaveAction(sheet, selectedApp);
         }
-        if (selectedApp.app.getControl() == NvApp.Control.NONE) {
-            addGameSettingsAction(sheet, selectedApp);
-        } else if (selectedApp.app.getControl() == NvApp.Control.MONITOR ||
+        if (selectedApp.app.getControl() == NvApp.Control.NONE || selectedApp.app.getControl() == NvApp.Control.MONITOR ||
                 (selectedApp.app.getControl() == NvApp.Control.RESUME && selectedApp.app.getRole() == NvApp.Role.REMOTE_MONITOR)) {
             addGameSettingsAction(sheet, selectedApp);
+            addControllerAction(sheet, selectedApp);
         }
-        addControllerEditorAction(sheet);
         if (selectedApp.app.getRole() != NvApp.Role.REMOTE_MONITOR) {
             sheet.addAction(R.drawable.ic_touch_controls, view.getString(R.string.library_import_controls),
                     view.getString(R.string.library_import_controls_note)).setOnClickListener(v -> {
@@ -131,14 +131,22 @@ final class AppViewMenu {
                         selectedApp.app.getAppName());
             });
         }
+        if (selectedApp.app.getControl() == NvApp.Control.NONE) {
+            addAppAction(sheet, selectedApp, selectedView, CHOOSE_PICTURE_ID, R.drawable.ic_picture, view.getString(R.string.picture_choose));
+        }
         if (!selectedApp.isRunning || selectedApp.isHidden) {
             addAppAction(sheet, selectedApp, selectedView, HIDE_APP_ID,
                     selectedApp.isHidden ? R.drawable.ic_visibility : R.drawable.ic_visibility_off,
                     view.getString(selectedApp.isHidden ? R.string.applist_menu_show_app : R.string.applist_menu_hide_app));
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (view.shortcutHelper != null && view.shortcutHelper.canPinGame(view.computer)) {
             addAppAction(sheet, selectedApp, selectedView, CREATE_SHORTCUT_ID,
                     R.drawable.ic_add, view.getString(R.string.applist_menu_scut));
+        }
+        if (selectedApp.app.getControl() == NvApp.Control.NONE
+                && com.limelight.utils.PlayLinks.offered(view, view.computer)) {
+            addAppAction(sheet, selectedApp, selectedView, COPY_LINK_ID, R.drawable.ic_link,
+                    view.getString(R.string.play_link_copy));
         }
         addAppAction(sheet, selectedApp, selectedView, OPEN_ON_START_ID, R.drawable.ic_play,
                 com.limelight.console.OpenPlay.menuLabel(view, view.computer.uuid, selectedApp.app.getAppId(),
@@ -221,24 +229,37 @@ final class AppViewMenu {
         boolean monitor = app.app.getRole() == NvApp.Role.REMOTE_MONITOR;
         String appUuid = AppStreamSettings.profileUuid(app.app);
         int appId = AppStreamSettings.profileId(app.app);
-        int own = AppStreamSettings.load(view, view.uuidString, appUuid, appId).count();
+        int own = AppStreamSettings.load(view, view.uuidString, appUuid, appId).count()
+                + (ControllerMapLayers.remaps(view, ControllerMapLayers.Scope.of(view.uuidString, app.app)) ? 1 : 0);
         sheet.addAction(R.drawable.ic_tune, view.getString(monitor ? R.string.console_detail_profile : R.string.game_settings_action), own == 0 ?
                 view.getString(R.string.game_settings_note_none) :
                 view.getResources().getQuantityString(R.plurals.game_settings_note_own, own, own)).setOnClickListener(v -> {
             sheet.dismiss();
-            HostStreamSettings.showGame(view, view.uuidString, view.getIntent().getStringExtra(AppView.NAME_EXTRA), appUuid, appId,
-                    monitor ? view.getString(R.string.stream_monitor_title) : app.app.getAppName());
+            showGameSettings(app, null);
         });
     }
 
-    /** Settings' Controller section, the controller editor: its settings hold for every game. */
-    private void addControllerEditorAction(ActionSheet sheet) {
-        sheet.addAction(R.drawable.ic_gamepad, view.getString(R.string.settings_section_controller),
-                view.getString(R.string.controller_editor_summary)).setOnClickListener(v -> {
+    /** This game's own values at their Controller rows; the note says whose controller settings it plays with. */
+    private void addControllerAction(ActionSheet sheet, AppView.AppObject app) {
+        String whose = StreamProfileSummary.of(view, view.computer, AppStreamSettings.profileUuid(app.app),
+                AppStreamSettings.profileStableId(app.app), AppStreamSettings.profileId(app.app)).controller;
+        sheet.addAction(R.drawable.ic_gamepad, view.getString(R.string.settings_section_controller), whose).setOnClickListener(v -> {
             sheet.dismiss();
-            com.limelight.preferences.StreamSettings.open(view,
-                    com.limelight.preferences.StreamSettings.CONTROLLER_SECTION, null);
+            showGameSettings(app, HostStreamSettings.CONTROLLER_ROW);
         });
+    }
+
+    private void showGameSettings(AppView.AppObject app, String focusKey) {
+        String host = view.getIntent().getStringExtra(AppView.NAME_EXTRA);
+        String uuid = AppStreamSettings.profileUuid(app.app);
+        String stableId = AppStreamSettings.profileStableId(app.app);
+        int id = AppStreamSettings.profileId(app.app);
+        if (uuid.isEmpty() && !stableId.isEmpty()) {
+            HostStreamSettings.showLibraryGame(view, view.uuidString, host, stableId, id, app.app.getAppName(), focusKey);
+        } else {
+            HostStreamSettings.showGame(view, view.uuidString, host, uuid, id,
+                    app.app.getRole() == NvApp.Role.REMOTE_MONITOR ? view.getString(R.string.stream_monitor_title) : app.app.getAppName(), focusKey);
+        }
     }
 
     /**
@@ -302,6 +323,10 @@ final class AppViewMenu {
                 // Display a confirmation dialog first
                 UiHelper.displayQuitConfirmationDialog(view, () -> {
                     if (!choice.ready(true)) return;
+                    if (!choice.shown.sameQuit(view.computer, choice.selected)) {
+                        GameAction.say(view, R.string.library_replace_changed);
+                        return;
+                    }
                     view.suspendGridUpdates = true;
                     ServerHelper.doQuit(view, view.computer, choice.selected, view.managerBinder, () -> {
                         // Trigger a poll immediately
@@ -312,10 +337,10 @@ final class AppViewMenu {
                 return true;
 
             case VIEW_DETAILS_ID:
-                Dialog.displayDialog(view, view.getString(R.string.title_details),
+                Dialog.displayInformation(view, view.getString(R.string.title_details),
                         view.getString(R.string.app_details, app.app.getAppName(),
                                 view.getString(app.app.isHdrSupported() ? R.string.yes : R.string.app_hdr_unknown),
-                                app.app.getAppId()), false);
+                                app.app.getAppId()));
                 return true;
 
             case HIDE_APP_ID:
@@ -337,8 +362,18 @@ final class AppViewMenu {
                 }
                 return true;
 
+            case CHOOSE_PICTURE_ID:
+                view.pictures.open(new com.limelight.console.PictureChoice(view.computer.uuid, app.app));
+                return true;
+
             case OPEN_ON_START_ID:
                 com.limelight.console.OpenPlay.toggle(view, view.computer.uuid, view.computer.displayName(), app.app.getAppId(), app.app.getAppUuid(), app.app.getAppName());
+                return true;
+
+            case COPY_LINK_ID:
+                com.limelight.utils.PlayLinks.copy(view, view.computer, app.app.getAppUuid() == null
+                        || app.app.getAppUuid().isEmpty() ? Integer.toString(app.app.getAppId()) : app.app.getAppUuid(),
+                        app.app.getAppName());
                 return true;
 
             case CREATE_SHORTCUT_ID:

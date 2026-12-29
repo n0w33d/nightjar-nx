@@ -21,6 +21,11 @@ pub struct HostEntry<'a> {
     pub paired: bool,
 }
 
+/// Whether two names are one, ignoring case in every alphabet.
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
 /// The saved PC with this unique id, or else the one with this name (its own or the one given
 /// on this device), ignoring case. Unknown, ambiguous and unpaired PCs are errors.
 pub fn find_host<'a>(
@@ -39,8 +44,7 @@ pub fn find_host<'a>(
             let named: Vec<&HostEntry> = hosts
                 .iter()
                 .filter(|h| {
-                    h.name.eq_ignore_ascii_case(wanted)
-                        || h.alias.is_some_and(|a| a.eq_ignore_ascii_case(wanted))
+                    same_name(h.name, wanted) || h.alias.is_some_and(|a| same_name(a, wanted))
                 })
                 .collect();
             match named.as_slice() {
@@ -80,7 +84,7 @@ pub fn find_app<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, String> {
                 .filter(|a| {
                     // A list read before the client stripped `legacy_ordering`'s prefix.
                     let bare = |s: &str| s.trim_start_matches(['\u{200b}', '\u{200c}']).to_owned();
-                    bare(&a.name).eq_ignore_ascii_case(&bare(wanted))
+                    same_name(&bare(&a.name), &bare(wanted))
                 })
                 .collect();
             match named.as_slice() {
@@ -175,6 +179,8 @@ pub enum Step {
     Wake(u64),
     /// Host, app, and whether to resume it.
     Launch(u64, i32, bool),
+    /// Host and app of a `--keep-open` start: Play in the window takes over from here.
+    Play(u64, i32),
     Fail(String),
     /// The user cancelled the start: close without an error.
     Close,
@@ -205,6 +211,10 @@ pub struct CliLaunch {
     cancelled: bool,
     /// Why the start failed; the process then exits with an error.
     pub failed: Option<String>,
+    /// Split screen (`--split-host`): the second side's PC and game, found as this launch's are.
+    pub split_second: Option<Box<CliLaunch>>,
+    /// Split screen: this launch's PC and game, found, waiting for the second side's.
+    pub split_first: Option<(u64, i32)>,
 }
 
 impl CliLaunch {
@@ -216,8 +226,26 @@ impl CliLaunch {
             alias: h.record.alias.as_deref().filter(|a| !a.is_empty()),
             paired: h.record.server_certificate.is_some(),
         });
-        let host = find_host(entries, &launch.host)?;
-        Ok(Self::resolved(launch, host))
+        let host = find_host(entries.clone(), &launch.host)?;
+        let second = match &launch.split {
+            Some(split) => {
+                let second = Launch {
+                    host: split.host.clone(),
+                    app: Some(split.app.clone()),
+                    quit_on_exit: false,
+                    keep_open: false,
+                    join: None,
+                    options: launch.options.clone(),
+                    split: None,
+                };
+                let id = find_host(entries, &second.host)?;
+                Some(Box::new(Self::resolved(second, id)))
+            }
+            None => None,
+        };
+        let mut cli = Self::resolved(launch, host);
+        cli.split_second = second;
+        Ok(cli)
     }
 
     pub(super) fn resolved(launch: Launch, host: u64) -> Self {
@@ -230,6 +258,8 @@ impl CliLaunch {
             started: Instant::now(),
             cancelled: false,
             failed: None,
+            split_second: None,
+            split_first: None,
         }
     }
 
@@ -336,6 +366,10 @@ impl CliLaunch {
                 self.in_time(Step::Wait)
             }
             AppsSeen::Failed(e) => Step::Fail(format!("could not load the apps: {e}")),
+            AppsSeen::Loaded(apps) if self.launch.keep_open => match find_app(apps, &wanted) {
+                Ok(app) => Step::Play(self.host, app.id),
+                Err(why) => Step::Fail(why),
+            },
             AppsSeen::Loaded(apps) => {
                 let found =
                     find_app(apps, &wanted).and_then(|app| Ok((app.id, resume(host, apps, app)?)));

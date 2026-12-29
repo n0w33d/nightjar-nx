@@ -7,18 +7,29 @@
 //! The capsule and the toast take no pointer and sit under the Control Center; the app decides
 //! when each shows and what it says.
 
+use std::sync::Arc;
+
 use egui::{
     Align2, Color32, Context, Id, Margin, Order, Rect, RichText, Shape, Stroke, StrokeKind, Ui,
     Vec2,
 };
 
+use super::design_tokens as t;
 use crate::strings::tr;
-use crate::theme::{obsidian_ruby as ob, regular, semibold, text};
+use crate::theme::{obsidian_ruby as ob, radius, regular, semibold, space, text};
+use nightjar_desktop_config::performance::Reading;
 
-/// The round of the statistics capsule and of a prompt.
-pub const CAPSULE_RADIUS: f32 = 12.0;
-/// The round of a toast.
-pub const TOAST_RADIUS: f32 = 18.0;
+/// The round of the statistics capsule.
+pub const CAPSULE_RADIUS: f32 = t::RADIUS_CONTROL;
+/// The round of a toast and of an agent's badge.
+pub const TOAST_RADIUS: f32 = t::RADIUS_CONTROL;
+/// The round of a prompt.
+const PROMPT_RADIUS: f32 = t::RADIUS_PANEL;
+/// How high Compact's and Micro's one line of words stands inside its capsule, in shares of its text.
+const LINE_H: f32 = 1.3;
+/// The widest a value of Statistics or Debug runs before it goes on in a second line, at full size and
+/// where the screen has the room.
+const VALUE_W: f32 = 400.0;
 
 /// The HUD's label ink and the quieter one of keys and notes. High contrast takes white for both.
 pub fn inks() -> (Color32, Color32) {
@@ -29,26 +40,31 @@ pub fn inks() -> (Color32, Color32) {
     }
 }
 
-/// The round of the Micro capsule: a pill at its height.
-pub const MICRO_RADIUS: f32 = 8.0;
+/// The round of the Micro capsule.
+pub const MICRO_RADIUS: f32 = t::RADIUS_TAB_INSET;
 
-/// The HUD surface at `rect`: Smoked Obsidian fill and 1 px hairline, nothing sampled or cast.
+/// The HUD surface at `rect`: a dark fill and a hairline, nothing sampled or cast.
 pub fn surface(rect: Rect, radius: f32) -> Shape {
-    surface_at(rect, radius, 1.0)
+    drawn_surface(rect, radius, ob::SURFACE_HUD_FILL, ob::SURFACE_HUD_RIM)
 }
 
-/// [`surface`] with its fill and rim at `alpha` (0 to 1) of their own: the overlay's opacity.
-/// High contrast keeps its solid black fill and 2 px rim at full opacity to preserve its >= 7:1
-/// contrast floor.
-pub fn surface_at(rect: Rect, radius: f32, alpha: f32) -> Shape {
+/// The statistics' surface: `look`'s panel is how opaque it is, so at 1 nothing shines through it.
+/// High contrast keeps its solid black fill and 2 px rim to preserve its >= 7:1 contrast floor.
+fn stats_surface(rect: Rect, radius: f32, look: StatsLook) -> Shape {
+    let [r, g, b, _] = ob::SURFACE_HUD_FILL.to_srgba_unmultiplied();
+    drawn_surface(
+        rect,
+        radius,
+        Color32::from_rgb(r, g, b).gamma_multiply(look.panel),
+        ob::SURFACE_HUD_RIM.gamma_multiply(look.rim),
+    )
+}
+
+fn drawn_surface(rect: Rect, radius: f32, fill: Color32, rim: Color32) -> Shape {
     let (fill, rim, width) = if crate::theme::high_contrast() {
         (ob::GLASS_SOLID_FILL, ob::GLASS_SOLID_RIM, 2.0)
     } else {
-        (
-            ob::SURFACE_HUD_FILL.gamma_multiply(alpha),
-            ob::SURFACE_HUD_RIM.gamma_multiply(alpha),
-            1.0,
-        )
+        (fill, rim, 1.0)
     };
     Shape::Vec(vec![
         Shape::rect_filled(rect, radius, fill),
@@ -58,22 +74,92 @@ pub fn surface_at(rect: Rect, radius: f32, alpha: f32) -> Shape {
 
 /// What `add` lays out on the HUD surface, painted under it once its size is known.
 pub fn capsule<R>(ui: &mut Ui, margin: Margin, radius: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    capsule_at(ui, margin, radius, 1.0, add)
+    capsule_on(ui, margin, |rect| surface(rect, radius), add)
 }
 
-/// [`capsule`] on a surface at `alpha` of its own.
-fn capsule_at<R>(
+/// [`capsule`] on the surface `on` paints.
+fn capsule_on<R>(
     ui: &mut Ui,
     margin: Margin,
-    radius: f32,
-    alpha: f32,
+    on: impl FnOnce(Rect) -> Shape,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let place = ui.painter().add(Shape::Noop);
     let frame = egui::Frame::new().inner_margin(margin).show(ui, add);
-    ui.painter()
-        .set(place, surface_at(frame.response.rect, radius, alpha));
+    ui.painter().set(place, on(frame.response.rect));
     frame.inner
+}
+
+/// How the statistics capsule is drawn: Overlay opacity and Overlay size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatsLook {
+    /// How opaque the panel, its rim and the words are, 0 to 1
+    /// (`nightjar_policy::overlay::{panel_alpha, rim_alpha, text_alpha}`).
+    panel: f32,
+    rim: f32,
+    text: f32,
+    /// The size of text and gaps beside what the pass itself draws at: the capsule keeps its size
+    /// while the Control Center is open at one of its own.
+    scale: f32,
+    /// A point of Interface scale in the pass's own points.
+    interface: f32,
+}
+
+impl StatsLook {
+    /// `scale` is 1 for the full text size at the pass's own zoom.
+    pub fn new(opacity_percent: u32, scale: f32) -> Self {
+        use nightjar_policy::overlay::{panel_alpha, rim_alpha, text_alpha};
+        // High contrast keeps full opacity on panel and text, so its >= 7:1 contrast floor holds
+        // even at the lowest overlay opacity.
+        let shown = if crate::theme::high_contrast() {
+            100
+        } else {
+            opacity_percent
+        };
+        Self {
+            panel: panel_alpha(shown),
+            rim: rim_alpha(shown),
+            text: text_alpha(shown),
+            scale: scale.clamp(0.1, 10.0),
+            interface: 1.0,
+        }
+    }
+
+    /// The look for `size` percent of Overlay size, 0 being Automatic, where `on` is.
+    pub fn sized(
+        opacity_percent: u32,
+        size: u32,
+        on: nightjar_policy::overlay::SizeOn,
+        ctx: &Context,
+    ) -> Self {
+        let pass = ctx.zoom_factor().max(0.1);
+        Self {
+            interface: on.interface / 100.0 / pass,
+            ..Self::new(opacity_percent, on.zoom_percent(size) / 100.0 / pass)
+        }
+    }
+
+    /// The capsule's distance to its corner in the pass's points. On the screen it is the same while
+    /// the Control Center is open at a size of its own.
+    pub fn corner_gap(self) -> f32 {
+        16.0 * self.interface
+    }
+
+    fn margin(self, x: f32, y: f32) -> Margin {
+        let whole = |points: f32| (points * self.scale).round() as i8;
+        Margin::symmetric(whole(x), whole(y))
+    }
+
+    fn font(self, mut font: egui::FontId) -> egui::FontId {
+        font.size *= self.scale;
+        font
+    }
+}
+
+impl Default for StatsLook {
+    fn default() -> Self {
+        Self::new(nightjar_policy::overlay::OPACITY_DEFAULT, 1.0)
+    }
 }
 
 /// What the statistics capsule shows.
@@ -86,7 +172,7 @@ pub enum Stats<'a> {
         text: &'a str,
         notice: Option<&'a str>,
     },
-    /// Compact's numbers without their labels: smaller, monospaced so the width holds as digits change.
+    /// Compact's numbers without their labels: smaller.
     Micro {
         mark: &'a str,
         health: [u8; 3],
@@ -94,164 +180,412 @@ pub enum Stats<'a> {
         notice: Option<&'a str>,
     },
     /// The stream's name over a grid of what is measured.
+    Debug {
+        title: &'a str,
+        lines: &'a [Reading],
+    },
     Lines {
         title: &'a str,
         lines: &'a [(String, String)],
     },
 }
 
-/// The statistics capsule in its corner. It takes no pointer and sits under the Control Center.
-pub fn stats(ctx: &Context, anchor: Align2, offset: Vec2, stats: Stats<'_>) -> Rect {
-    stats_at(ctx, anchor, offset, stats, 1.0, 1.0)
+/// `line` on one line with every digit in a place as wide as the widest, so it keeps its width while the
+/// numbers change.
+fn even_figures(
+    ui: &Ui,
+    line: &str,
+    font: &egui::FontId,
+    ink: Color32,
+    width_limit: f32,
+) -> Arc<egui::Galley> {
+    let width = |c: char| ui.ctx().fonts_mut(|fonts| fonts.glyph_width(font, c));
+    let place = ('0'..='9').map(width).fold(0.0, f32::max);
+    let mut job = egui::text::LayoutJob::default();
+    // What is left beside a digit goes half before it and half after.
+    let mut after = 0.0;
+    for c in line.chars() {
+        let side = if c.is_ascii_digit() {
+            (place - width(c)) / 2.0
+        } else {
+            0.0
+        };
+        job.append(
+            c.encode_utf8(&mut [0; 4]),
+            after + side,
+            egui::TextFormat::simple(font.clone(), ink),
+        );
+        after = side;
+    }
+    job.wrap.max_width = width_limit;
+    ui.painter().layout_job(job)
 }
 
-/// [`stats`] at the overlay's opacity: the surface at `panel_alpha` of its own, the inks at
-/// `text_alpha` (`nightjar_policy::overlay::{panel_alpha, text_alpha}`). High contrast keeps full
-/// opacity on both panel and text so its >= 7:1 contrast floor holds even at minimum overlay opacity.
-pub fn stats_at(
+/// One line of the statistics: the health `mark`, then the words, both centred on the middle of a
+/// digit.
+fn marked_line(
+    ui: &mut Ui,
+    look: StatsLook,
+    (mark, mark_ink): (&str, Color32),
+    (words, font, ink): (&str, egui::FontId, Color32),
+) {
+    let gap = 5.0 * look.scale;
+    let height = font.size * LINE_H;
+    let words = if words.is_empty() {
+        tr("Waiting for video")
+    } else {
+        words
+    };
+    let painter = ui.painter();
+    let digit = painter.layout_no_wrap("0".to_owned(), font.clone(), ink);
+    let mark = painter.layout_no_wrap(
+        mark.to_owned(),
+        look.font(semibold(text::CAPTION)),
+        mark_ink,
+    );
+    let room = (ui.available_width() - mark.size().x - gap).max(font.size);
+    let line = even_figures(ui, words, &font, ink, room);
+    let first = height;
+    let height = height.max(line.size().y);
+    let size = egui::vec2(mark.size().x + gap + line.size().x, height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let middle = rect.top() + first / 2.0;
+    let at = egui::pos2(rect.left() + mark.size().x / 2.0, middle);
+    let left = rect.left() + mark.size().x + gap;
+    let above = if digit.mesh_bounds.is_finite() {
+        digit.mesh_bounds.center().y
+    } else {
+        digit.size().y / 2.0
+    };
+    let painter = ui.painter();
+    painter.galley(crate::glyphs::centred_on_ink(&mark, at), mark, mark_ink);
+    painter.galley(egui::pos2(left, middle - above), line, ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
+}
+
+/// What the stream said, under its one line of statistics.
+fn stats_notice(ui: &mut Ui, look: StatsLook, notice: Option<&str>, ink: Color32) {
+    if let Some(notice) = notice {
+        let words = RichText::new(notice).font(look.font(regular(text::CAPTION)));
+        ui.add(egui::Label::new(words.color(ink)).wrap());
+    }
+}
+
+/// The statistics capsule in its corner. It takes no pointer and sits under the Control Center.
+pub fn stats(
     ctx: &Context,
     anchor: Align2,
     offset: Vec2,
     stats: Stats<'_>,
-    panel_alpha: f32,
-    text_alpha: f32,
+    look: StatsLook,
 ) -> Rect {
-    let (panel_alpha, text_alpha) = if crate::theme::high_contrast() {
-        (1.0, 1.0)
-    } else {
-        (panel_alpha, text_alpha)
-    };
-    let (ink, quiet) = inks();
-    let (ink, quiet) = (
-        ink.gamma_multiply(text_alpha),
-        quiet.gamma_multiply(text_alpha),
-    );
-    let micro = matches!(stats, Stats::Micro { .. });
-    let (margin, radius) = if micro {
-        (Margin::symmetric(7, 3), MICRO_RADIUS)
-    } else {
-        (Margin::symmetric(14, 10), CAPSULE_RADIUS)
-    };
-    egui::Area::new(Id::unique("overlay"))
-        .order(Order::Background)
-        .interactable(false)
-        .fade_in(false)
-        .anchor(anchor, offset)
+    stats_placed(ctx, None, anchor, offset, stats, look)
+}
+
+/// [`stats`] in a corner of `area` instead of the window's: a split screen side's half
+/// (`split_screen`), told apart by `side` so both sides' capsules show at once.
+pub fn stats_in(
+    ctx: &Context,
+    (area, side): (Rect, usize),
+    anchor: Align2,
+    offset: Vec2,
+    stats: Stats<'_>,
+    look: StatsLook,
+) -> Rect {
+    stats_placed(ctx, Some((area, side)), anchor, offset, stats, look)
+}
+
+/// Places an egui area at `anchor` plus `offset` of the window, or of `within`'s rectangle.
+fn placed(
+    area: egui::Area,
+    within: Option<(Rect, usize)>,
+    anchor: Align2,
+    offset: Vec2,
+) -> egui::Area {
+    match within {
+        None => area.anchor(anchor, offset),
+        Some((rect, _)) => area
+            .pivot(anchor)
+            .fixed_pos(anchor.pos_in_rect(&rect) + offset),
+    }
+}
+
+fn stats_placed(
+    ctx: &Context,
+    within: Option<(Rect, usize)>,
+    anchor: Align2,
+    offset: Vec2,
+    stats: Stats<'_>,
+    look: StatsLook,
+) -> Rect {
+    let area = egui::Area::new(match within {
+        None => Id::unique("overlay"),
+        Some((_, side)) => Id::unique(("overlay", side)),
+    })
+    .order(Order::Background)
+    .interactable(false)
+    .fade_in(false);
+    placed(area, within, anchor, offset)
         .show(ctx, |ui| {
-            capsule_at(ui, margin, radius, panel_alpha, |ui| match stats {
-                Stats::Micro {
-                    mark,
-                    health: [r, g, b],
-                    text: line,
-                    notice,
-                } => {
-                    let mono = egui::FontId::monospace(text::CAPTION - 1.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let mark_ink = Color32::from_rgb(r, g, b).gamma_multiply(text_alpha);
-                        ui.label(RichText::new(mark).font(mono.clone()).color(mark_ink));
-                        let line = if line.is_empty() {
-                            tr("Waiting for video")
-                        } else {
-                            line
-                        };
-                        ui.label(RichText::new(line).font(mono).color(ink));
-                    });
-                    if let Some(notice) = notice {
-                        ui.label(
-                            RichText::new(notice)
-                                .font(regular(text::CAPTION))
-                                .color(quiet),
-                        );
-                    }
-                }
-                Stats::Compact {
-                    mark,
-                    health: [r, g, b],
-                    text: line,
-                    notice,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(mark)
-                                .font(semibold(text::LABEL))
-                                .color(Color32::from_rgb(r, g, b).gamma_multiply(text_alpha)),
-                        );
-                        let line = if line.is_empty() {
-                            tr("Waiting for video")
-                        } else {
-                            line
-                        };
-                        ui.label(RichText::new(line).font(regular(text::LABEL)).color(ink));
-                    });
-                    if let Some(notice) = notice {
-                        ui.label(
-                            RichText::new(notice)
-                                .font(regular(text::CAPTION))
-                                .color(quiet),
-                        );
-                    }
-                }
-                Stats::Lines { title, lines } => {
-                    ui.label(
-                        RichText::new(title)
-                            .font(semibold(text::LABEL))
-                            .color(*crate::theme::ACCENT_TEXT),
-                    );
-                    let div_y = ui.cursor().top() + 3.0;
-                    let div_idx = ui.painter().add(Shape::Noop);
-                    ui.add_space(7.0);
-                    ui.spacing_mut().interact_size.y = 16.0;
-                    let grid_resp = egui::Grid::new("stats")
-                        .num_columns(2)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            if lines.is_empty() {
-                                ui.label(RichText::new(tr("Measuring…")).color(quiet));
-                                ui.end_row();
-                            }
-                            for (key, value) in lines {
-                                ui.label(
-                                    RichText::new(key).font(regular(text::CAPTION)).color(quiet),
-                                );
-                                ui.label(
-                                    RichText::new(value)
-                                        .font(semibold(text::CAPTION))
-                                        .color(ink),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                    let x_range = grid_resp.response.rect.x_range();
-                    let div_color = if crate::theme::high_contrast() {
-                        ob::HC_RIM
-                    } else {
-                        ob::SURFACE_HUD_RIM.gamma_multiply(panel_alpha)
-                    };
-                    ui.painter().set(
-                        div_idx,
-                        Shape::hline(x_range, div_y, Stroke::new(1.0, div_color)),
-                    );
-                }
-            });
+            // A capsule no wider than its room, also with a value of many words.
+            let room = within.map_or_else(|| ctx.content_rect(), |(area, _)| area);
+            ui.set_max_width((room.width() - 2.0 * offset.x.abs()).max(1.0));
+            stats_widget(ui, stats, look);
         })
         .response
         .rect
 }
 
+/// Both the live overlay and the inline settings sample use this capsule.
+fn stats_widget(ui: &mut Ui, stats: Stats<'_>, look: StatsLook) {
+    let (ink, quiet) = inks();
+    let (ink, quiet) = (
+        ink.gamma_multiply(look.text),
+        quiet.gamma_multiply(look.text),
+    );
+    let (margin, radius) = match stats {
+        Stats::Micro { .. } => (look.margin(7.0, 3.0), MICRO_RADIUS),
+        Stats::Compact { .. } => (look.margin(9.0, 4.0), CAPSULE_RADIUS),
+        Stats::Lines { .. } | Stats::Debug { .. } => (look.margin(10.0, 7.0), CAPSULE_RADIUS),
+    };
+    let radius = radius * look.scale.min(1.0);
+    let strong = look.font(semibold(text::CAPTION));
+    ui.spacing_mut().item_spacing.y = 1.0 * look.scale;
+    let on = |rect| stats_surface(rect, radius, look);
+    capsule_on(ui, margin, on, |ui| match stats {
+        Stats::Micro {
+            mark,
+            health: [r, g, b],
+            text: line,
+            notice,
+        } => {
+            let mark = (mark, Color32::from_rgb(r, g, b).gamma_multiply(look.text));
+            marked_line(ui, look, mark, (line, strong, ink));
+            stats_notice(ui, look, notice, quiet);
+        }
+        Stats::Compact {
+            mark,
+            health: [r, g, b],
+            text: line,
+            notice,
+        } => {
+            let mark = (mark, Color32::from_rgb(r, g, b).gamma_multiply(look.text));
+            let font = look.font(semibold(text::LABEL));
+            marked_line(ui, look, mark, (line, font, ink));
+            stats_notice(ui, look, notice, quiet);
+        }
+        Stats::Lines { title, lines } => {
+            let rows = lines
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()));
+            table(ui, title, rows, look, ink, quiet);
+        }
+        Stats::Debug { title, lines } => {
+            table(
+                ui,
+                title,
+                lines.iter().map(Reading::shown),
+                look,
+                ink,
+                quiet,
+            );
+        }
+    });
+}
+
+/// A long translation can wrap on either side. Measure each value only once
+/// and never let a previous grid width bleed into a narrower split-screen side.
+fn table<'a>(
+    ui: &mut Ui,
+    title: &str,
+    rows: impl ExactSizeIterator<Item = (&'a str, &'a str)> + Clone,
+    look: StatsLook,
+    ink: Color32,
+    quiet: Color32,
+) {
+    let caption = look.font(regular(text::CAPTION));
+    let strong = look.font(semibold(text::CAPTION));
+    ui.spacing_mut().interact_size.y = 0.0;
+    let title = RichText::new(title).font(strong.clone()).color(ink);
+    ui.add(egui::Label::new(title).wrap());
+    if rows.len() == 0 {
+        let words = RichText::new(tr("Measuring…")).font(caption).color(quiet);
+        ui.add(egui::Label::new(words).wrap());
+        return;
+    }
+    let gap = 10.0 * look.scale;
+    let room = (ui.available_width() - gap).max(1.0);
+    let names = rows
+        .clone()
+        .map(|(key, _)| {
+            ui.painter()
+                .layout_no_wrap(key.to_owned(), caption.clone(), quiet)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+        .min(room * 0.42);
+    let values = (VALUE_W * look.scale).min(room - names);
+    for (key, value) in rows {
+        let key = ui
+            .painter()
+            .layout(key.to_owned(), caption.clone(), quiet, names);
+        let value = ui
+            .painter()
+            .layout(value.to_owned(), strong.clone(), ink, values);
+        let size = egui::vec2(
+            names + gap + value.size().x,
+            key.size().y.max(value.size().y),
+        );
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.painter().galley(rect.min, key, quiet);
+        ui.painter()
+            .galley(rect.min + egui::vec2(names + gap, 0.0), value, ink);
+    }
+}
+
+fn preview_look(ctx: &Context, settings: &crate::config::Settings, ui_zoom: u32) -> StatsLook {
+    StatsLook::sized(
+        settings.overlay_panel_opacity,
+        settings.overlay_size,
+        super::viewport_scale::preview_size(ctx, ui_zoom),
+        ctx,
+    )
+}
+
+/// A short sample at the size and opacity the player will see in the stream.
+pub(super) fn preview(ui: &mut Ui, settings: &crate::config::Settings, ui_zoom: u32) {
+    use crate::config::OverlayMode;
+    use crate::strings::trf;
+    use nightjar_desktop_config::performance::Readings;
+    let look = preview_look(ui.ctx(), settings, ui_zoom);
+    let title = "3840 × 2160 120 fps, AV1";
+    ui.scope(|ui| {
+        ui.label(tr("Overlay preview"));
+        let draw = |ui: &mut Ui, stats| stats_widget(ui, stats, look);
+        let mark = "●";
+        let health = [0x69, 0xdb, 0x7c];
+        match settings.overlay_mode {
+            OverlayMode::Micro => draw(
+                ui,
+                Stats::Micro {
+                    mark,
+                    health,
+                    text: "120 · 8ms · 0%",
+                    notice: None,
+                },
+            ),
+            OverlayMode::Compact => {
+                let mut text = format!(
+                    "119.9 fps · {} · {}",
+                    trf("{} ms RTT", &[&8]),
+                    trf("{}% loss", &[&"0.0"])
+                );
+                if settings.compact_overlay_device_info {
+                    text.push_str(" · 71% · 18:30");
+                }
+                draw(
+                    ui,
+                    Stats::Compact {
+                        mark,
+                        health,
+                        text: &text,
+                        notice: None,
+                    },
+                );
+            }
+            OverlayMode::Statistics => {
+                let lines = [
+                    (
+                        "fps".to_owned(),
+                        trf("{0} shown · {1} received", &[&"119.9", &"120.0"]),
+                    ),
+                    (tr("Video").to_owned(), trf("{} Mbps", &[&"45.0"])),
+                    (
+                        tr("Network:").trim_end_matches([':', ' ']).to_owned(),
+                        trf("{0} ms ±{1} · {2}% loss", &[&8, &1, &"0.00"]),
+                    ),
+                ];
+                draw(
+                    ui,
+                    Stats::Lines {
+                        title,
+                        lines: &lines,
+                    },
+                );
+            }
+            OverlayMode::Debug => {
+                let mut lines = Readings::new(Vec::new(), true);
+                lines.plain(crate::strings::en("Decoder"), "AV1".to_owned());
+                lines.frames(120.0, 120.0, 119.9);
+                lines.plain(crate::strings::en("Host processing"), "3.2 ms".to_owned());
+                lines.host_to_network(9.5, 2.4);
+                draw(
+                    ui,
+                    Stats::Debug {
+                        title,
+                        lines: &lines.rows,
+                    },
+                );
+            }
+        }
+    });
+}
+
 /// A toast over the lower middle of the picture, above everything else.
 pub fn toast(ctx: &Context, text_: &str) -> Rect {
-    egui::Area::new(Id::unique("toast"))
+    toast_placed(ctx, None, text_)
+}
+
+/// [`toast`] over the lower middle of `area`: a split screen side's half, told apart by `side`.
+pub fn toast_in(ctx: &Context, area: Rect, side: usize, text_: &str) -> Rect {
+    toast_placed(ctx, Some((area, side)), text_)
+}
+
+/// A toast with a one-click button labelled `action`; true when the button was clicked.
+pub fn toast_with_action(ctx: &Context, text_: &str, action: &str) -> bool {
+    let mut clicked = false;
+    let width = ctx.content_rect().width();
+    let area = egui::Area::new(Id::unique("toast"))
         .order(Order::Foreground)
-        .interactable(false)
-        .fade_in(false)
-        .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0))
-        .show(ctx, |ui| {
-            ui.set_max_width((ctx.content_rect().width() - 64.0).clamp(160.0, 720.0));
-            capsule(ui, Margin::symmetric(18, 10), TOAST_RADIUS, |ui| {
+        .fade_in(false);
+    placed(area, None, Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0)).show(ctx, |ui| {
+        ui.set_max_width((width - 64.0).clamp(200.0, 760.0));
+        capsule(ui, Margin::symmetric(16, 12), TOAST_RADIUS, |ui| {
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(text_)
-                        .font(regular(text::LABEL))
+                        .font(semibold(text::LABEL))
+                        .color(inks().0),
+                );
+                if ui
+                    .button(RichText::new(action).font(semibold(text::LABEL)))
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            });
+        });
+    });
+    clicked
+}
+
+fn toast_placed(ctx: &Context, within: Option<(Rect, usize)>, text_: &str) -> Rect {
+    let width = within.map_or_else(|| ctx.content_rect().width(), |(r, _)| r.width());
+    let area = egui::Area::new(match within {
+        None => Id::unique("toast"),
+        Some((_, side)) => Id::unique(("toast", side)),
+    })
+    .order(Order::Foreground)
+    .interactable(false)
+    .fade_in(false);
+    placed(area, within, Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0))
+        .show(ctx, |ui| {
+            ui.set_max_width((width - 64.0).clamp(160.0, 720.0));
+            capsule(ui, Margin::symmetric(16, 12), TOAST_RADIUS, |ui| {
+                ui.label(
+                    RichText::new(text_)
+                        .font(semibold(text::LABEL))
                         .color(inks().0),
                 );
             });
@@ -270,17 +604,17 @@ pub fn prompt<R>(ctx: &Context, id: &'static str, add: impl FnOnce(&mut Ui) -> R
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_max_width((ctx.content_rect().width() - 64.0).clamp(160.0, 560.0));
-            capsule(ui, PROMPT_MARGIN, CAPSULE_RADIUS, add)
+            capsule(ui, PROMPT_MARGIN, PROMPT_RADIUS, add)
         })
         .inner
 }
 
-/// A prompt's heading, in ruby text accent.
+/// A prompt's heading.
 pub fn heading(ui: &mut Ui, text_: &str) {
     ui.label(
         RichText::new(text_)
-            .font(semibold(text::TITLE))
-            .color(*crate::theme::ACCENT_TEXT),
+            .font(crate::theme::bold(text::TITLE))
+            .color(inks().0),
     );
 }
 
@@ -289,7 +623,7 @@ pub fn line(ui: &mut Ui, text_: &str) {
     ui.label(
         RichText::new(text_)
             .font(regular(text::BODY))
-            .color(inks().0),
+            .color(inks().1),
     );
 }
 
@@ -339,13 +673,13 @@ fn agent_hud_palette(paused: bool) -> (Color32, Color32, Color32, Color32) {
     }
 }
 
-/// Persistent zero-blur badge shown when decoding fell back to software during this stream.
+/// Zero-blur badge that decoding fell back to software; the stream shows it for a few seconds.
 pub fn sw_decode_badge(ctx: &Context, notice: &str) -> Rect {
-    let (_, fill, rim, ink) = agent_hud_palette(true);
+    let (_, _, warn, _) = agent_hud_palette(true);
     let label = if notice.is_empty() {
-        tr("Software decoding active").to_owned()
+        tr("Software decoding active")
     } else {
-        notice.to_owned()
+        notice
     };
     egui::Area::new(Id::unique("sw-decode-badge"))
         .order(Order::Foreground)
@@ -354,40 +688,17 @@ pub fn sw_decode_badge(ctx: &Context, notice: &str) -> Rect {
         .anchor(Align2::LEFT_BOTTOM, egui::vec2(16.0, -16.0))
         .show(ctx, |ui| {
             ui.set_max_width((ctx.content_rect().width() - 32.0).clamp(160.0, 560.0));
-            let place = ui.painter().add(Shape::Noop);
-            let frame = egui::Frame::new()
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        let (dot_r, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 3.5, rim);
-                        ui.label(
-                            RichText::new(label)
-                                .font(semibold(text::CAPTION))
-                                .color(ink),
-                        );
-                    });
+            capsule(ui, Margin::symmetric(12, 7), CAPSULE_RADIUS, |ui| {
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, warn);
+                    let words = RichText::new(label).font(semibold(text::LABEL));
+                    ui.add(egui::Label::new(words.color(inks().0)).wrap());
                 });
-            let stroke_w = if crate::theme::high_contrast() {
-                2.0
-            } else {
-                1.0
-            };
-            ui.painter().set(
-                place,
-                Shape::Vec(vec![
-                    Shape::rect_filled(frame.response.rect, MICRO_RADIUS, fill),
-                    Shape::rect_stroke(
-                        frame.response.rect,
-                        MICRO_RADIUS,
-                        Stroke::new(stroke_w, rim),
-                        StrokeKind::Inside,
-                    ),
-                ]),
-            );
-            frame.response.rect
+            });
         })
         .response
         .rect
@@ -452,7 +763,6 @@ pub fn agent_banner_with_rect_scoped(
     if !hud.active && !hud.paused {
         return (None, None);
     }
-    let screen = ctx.content_rect();
     let (border_color, badge_fill, badge_rim, badge_ink) = agent_hud_palette(hud.paused);
     let label = if hud.paused {
         let secs = format!("{:.1}", hud.cooldown_remaining_ms as f32 / 1000.0);
@@ -464,25 +774,111 @@ pub fn agent_banner_with_rect_scoped(
         )
     };
 
-    // Unmistakable zero-blur 2 px inset perimeter border, non-interactable, foreground order.
+    let mut action = None;
+    let rect = agent_badge(ctx, y_offset, (border_color, badge_fill, badge_rim), |ui| {
+        ui.spacing_mut().item_spacing.y = space::S;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            agent_words(ui, &label, border_color, badge_ink);
+            if hud.active
+                && agent_pill_button(
+                    ui,
+                    Id::unique("agent-banner-pause"),
+                    tr("Pause"),
+                    badge_ink,
+                    badge_rim,
+                )
+                .clicked()
+            {
+                action = Some(AgentBannerAction::PauseAgent);
+            }
+            if agent_pill_button(
+                ui,
+                Id::unique("agent-banner-takeover"),
+                tr("Take over"),
+                badge_ink,
+                border_color,
+            )
+            .clicked()
+            {
+                action = Some(AgentBannerAction::TakeOver);
+            }
+            let toggle_label = if *feed_open {
+                tr("Hide actions ▴")
+            } else {
+                tr("Actions ▾")
+            };
+            if agent_pill_button(
+                ui,
+                agent_banner_button_id("agent-banner-feed-toggle", origin_scope),
+                toggle_label,
+                badge_ink,
+                badge_rim,
+            )
+            .clicked()
+            {
+                *feed_open = !*feed_open;
+                action = Some(AgentBannerAction::ToggleFeed);
+            }
+        });
+        if *feed_open {
+            agent_feed(ui, &hud.recent_actions, badge_ink);
+        }
+    });
+    (action, Some(rect))
+}
+
+/// The last five things the agent did, newest first.
+fn agent_feed(
+    ui: &mut Ui,
+    recent: &[rubylight_native_api::mcp_ipc::AgentActionEntry],
+    badge_ink: Color32,
+) {
+    if recent.is_empty() {
+        ui.label(
+            RichText::new(tr("No recent agent actions."))
+                .font(regular(text::LABEL))
+                .color(badge_ink),
+        );
+    } else {
+        let start = recent.len().saturating_sub(5);
+        for entry in recent[start..].iter().rev() {
+            let secs = entry.timestamp_ms / 1000;
+            let outcome = match entry.outcome {
+                rubylight_native_api::mcp_ipc::AgentActionOutcome::Allowed => tr("ok"),
+                rubylight_native_api::mcp_ipc::AgentActionOutcome::Denied => tr("denied"),
+                rubylight_native_api::mcp_ipc::AgentActionOutcome::Preempted => tr("preempted"),
+                rubylight_native_api::mcp_ipc::AgentActionOutcome::RateLimited => {
+                    tr("rate-limited")
+                }
+                rubylight_native_api::mcp_ipc::AgentActionOutcome::Error => tr("error"),
+            };
+            let line = format!("{secs}s · {} — {} [{outcome}]", entry.tool, entry.summary);
+            ui.label(
+                RichText::new(line)
+                    .font(regular(text::CAPTION))
+                    .color(badge_ink),
+            );
+        }
+    }
+}
+
+/// The edge around the picture while an agent has a say, 2 px and through to the pointer, and its badge
+/// at the top in the middle: `add` lays out its words and buttons. `colors` are the edge, the badge's
+/// fill and its rim. Answers the badge's place.
+fn agent_badge(
+    ctx: &Context,
+    y_offset: f32,
+    (edge, fill, rim): (Color32, Color32, Color32),
+    add: impl FnOnce(&mut Ui),
+) -> Rect {
+    let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         Order::Foreground,
         Id::unique("agent-perimeter-border"),
     ));
-    painter.rect_stroke(
-        screen,
-        0.0,
-        Stroke::new(2.0, border_color),
-        StrokeKind::Inside,
-    );
-
-    let mut action = None;
-    let stroke_w = if crate::theme::high_contrast() {
-        2.0
-    } else {
-        1.5
-    };
-    let rect = egui::Area::new(Id::unique("agent-banner"))
+    painter.rect_stroke(screen, 0.0, Stroke::new(2.0, edge), StrokeKind::Inside);
+    egui::Area::new(Id::unique("agent-banner"))
         .order(Order::Foreground)
         .interactable(true)
         .fade_in(false)
@@ -490,134 +886,33 @@ pub fn agent_banner_with_rect_scoped(
         .show(ctx, |ui| {
             ui.set_max_width((screen.width() - 32.0).clamp(260.0, 760.0));
             let place = ui.painter().add(Shape::Noop);
-            let mut feed_div: Option<(egui::layers::ShapeIdx, f32)> = None;
             let frame = egui::Frame::new()
-                .inner_margin(Margin::symmetric(14, 7))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let (dot_r, _) = ui.allocate_exact_size(
-                                egui::vec2(10.0, 20.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().circle_filled(dot_r.center(), 4.0, border_color);
-                            ui.label(
-                                RichText::new(label)
-                                    .font(semibold(text::LABEL))
-                                    .color(badge_ink),
-                            );
-                            if hud.active
-                                && agent_pill_button(
-                                    ui,
-                                    Id::unique("agent-banner-pause"),
-                                    tr("Pause"),
-                                    badge_ink,
-                                    badge_rim,
-                                )
-                                .clicked()
-                            {
-                                action = Some(AgentBannerAction::PauseAgent);
-                            }
-                            if agent_pill_button(
-                                ui,
-                                Id::unique("agent-banner-takeover"),
-                                tr("Take over"),
-                                badge_ink,
-                                border_color,
-                            )
-                            .clicked()
-                            {
-                                action = Some(AgentBannerAction::TakeOver);
-                            }
-                            let toggle_label = if *feed_open {
-                                tr("Hide actions ▴")
-                            } else {
-                                tr("Actions ▾")
-                            };
-                            if agent_pill_button(
-                                ui,
-                                agent_banner_button_id("agent-banner-feed-toggle", origin_scope),
-                                toggle_label,
-                                badge_ink,
-                                badge_rim,
-                            )
-                            .clicked()
-                            {
-                                *feed_open = !*feed_open;
-                                action = Some(AgentBannerAction::ToggleFeed);
-                            }
-                        });
-                        if *feed_open {
-                            // Draw a custom hairline across actual content width instead of
-                            // `ui.separator()` so the banner stays compact and never overlaps
-                            // the top-left Stats HUD at 1280 px.
-                            let div_y = ui.cursor().top() + 2.0;
-                            feed_div = Some((ui.painter().add(Shape::Noop), div_y));
-                            ui.add_space(5.0);
-                            let recent = &hud.recent_actions;
-                            if recent.is_empty() {
-                                ui.label(
-                                    RichText::new(tr("No recent agent actions."))
-                                        .font(regular(text::CAPTION))
-                                        .color(badge_ink),
-                                );
-                            } else {
-                                let start = recent.len().saturating_sub(5);
-                                for entry in recent[start..].iter().rev() {
-                                    let secs = entry.timestamp_ms / 1000;
-                                    let outcome = match entry.outcome {
-                                        rubylight_native_api::mcp_ipc::AgentActionOutcome::Allowed => tr("ok"),
-                                        rubylight_native_api::mcp_ipc::AgentActionOutcome::Denied => tr("denied"),
-                                        rubylight_native_api::mcp_ipc::AgentActionOutcome::Preempted => tr("preempted"),
-                                        rubylight_native_api::mcp_ipc::AgentActionOutcome::RateLimited => tr("rate-limited"),
-                                        rubylight_native_api::mcp_ipc::AgentActionOutcome::Error => tr("error"),
-                                    };
-                                    let line = format!(
-                                        "{secs}s · {} — {} [{outcome}]",
-                                        entry.tool, entry.summary
-                                    );
-                                    ui.label(
-                                        RichText::new(line)
-                                            .font(regular(text::CAPTION))
-                                            .color(badge_ink),
-                                    );
-                                }
-                            }
-                        }
-                    });
-                });
-            if let Some((div_idx, div_y)) = feed_div {
-                let div_color = if crate::theme::high_contrast() {
-                    badge_rim
-                } else {
-                    badge_rim.gamma_multiply(0.45)
-                };
-                ui.painter().set(
-                    div_idx,
-                    Shape::hline(
-                        (frame.response.rect.left() + 14.0)..=(frame.response.rect.right() - 14.0),
-                        div_y,
-                        Stroke::new(1.0, div_color),
-                    ),
-                );
-            }
-            let bg = Shape::Vec(vec![
-                Shape::rect_filled(frame.response.rect, TOAST_RADIUS, badge_fill),
-                Shape::rect_stroke(
-                    frame.response.rect,
-                    TOAST_RADIUS,
-                    Stroke::new(stroke_w, badge_rim),
-                    StrokeKind::Inside,
-                ),
-            ]);
-            ui.painter().set(place, bg);
-            frame.response.rect
+                .inner_margin(Margin {
+                    left: 14,
+                    right: 8,
+                    top: 8,
+                    bottom: 8,
+                })
+                .show(ui, |ui| ui.vertical(add));
+            let rect = frame.response.rect;
+            let stroke = Stroke::new(2.0, rim);
+            ui.painter().set(
+                place,
+                Shape::Vec(vec![
+                    Shape::rect_filled(rect, PROMPT_RADIUS, fill),
+                    Shape::rect_stroke(rect, PROMPT_RADIUS, stroke, StrokeKind::Inside),
+                ]),
+            );
         })
         .response
-        .rect;
-    (action, Some(rect))
+        .rect
+}
+
+/// A badge's words after a dot in the edge's colour, as high as the buttons beside them.
+fn agent_words(ui: &mut Ui, words: &str, dot: Color32, ink: Color32) {
+    let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, AGENT_BUTTON_H), egui::Sense::hover());
+    ui.painter().circle_filled(at.center(), 4.0, dot);
+    ui.label(RichText::new(words).font(semibold(text::LABEL)).color(ink));
 }
 
 fn agent_approval_banner(
@@ -625,95 +920,34 @@ fn agent_approval_banner(
     y_offset: f32,
     origin_scope: Option<Id>,
 ) -> (Option<AgentBannerAction>, Option<Rect>) {
-    let screen = ctx.content_rect();
-    let (border_color, badge_fill, badge_rim, badge_ink) = if crate::theme::high_contrast() {
-        (
-            ob::HC_AGENT_PAUSED_BORDER,
-            Color32::BLACK,
-            ob::HC_AGENT_PAUSED_RIM,
-            Color32::WHITE,
-        )
-    } else {
-        (
-            ob::HC_AGENT_PAUSED_BORDER,
-            Color32::from_rgb(0x1C, 0x13, 0x02),
-            ob::AGENT_PAUSED_RIM,
-            Color32::WHITE,
-        )
-    };
-    let approve_rim = ob::HC_AGENT_ACTIVE_BORDER;
-
-    // Non-interactable 2 px perimeter border so pointer events pass through outside the banner.
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        Order::Foreground,
-        Id::unique("agent-perimeter-border"),
-    ));
-    painter.rect_stroke(
-        screen,
-        0.0,
-        Stroke::new(2.0, border_color),
-        StrokeKind::Inside,
-    );
-
+    let (edge, fill, rim, ink) = agent_hud_palette(true);
+    let (_, _, allow, _) = agent_hud_palette(false);
     let mut action = None;
-    let rect = egui::Area::new(Id::unique("agent-banner"))
-        .order(Order::Foreground)
-        .interactable(true)
-        .fade_in(false)
-        .anchor(Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
-        .show(ctx, |ui| {
-            ui.set_max_width((screen.width() - 32.0).clamp(260.0, 760.0));
-            let place = ui.painter().add(Shape::Noop);
-            let frame = egui::Frame::new()
-                .inner_margin(Margin::symmetric(16, 9))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            ui.label(
-                                RichText::new(tr("AI AGENT REQUESTING CONTROL"))
-                                    .font(semibold(text::LABEL))
-                                    .color(badge_ink),
-                            );
-                            if agent_pill_button(
-                                ui,
-                                agent_banner_button_id("agent-banner-approve", origin_scope),
-                                tr("Approve session"),
-                                badge_ink,
-                                approve_rim,
-                            )
-                            .clicked()
-                            {
-                                action = Some(AgentBannerAction::Approve);
-                            }
-                            if agent_pill_button(
-                                ui,
-                                agent_banner_button_id("agent-banner-deny", origin_scope),
-                                tr("Deny"),
-                                badge_ink,
-                                border_color,
-                            )
-                            .clicked()
-                            {
-                                action = Some(AgentBannerAction::Deny);
-                            }
-                        });
-                    });
-                });
-            let bg = Shape::Vec(vec![
-                Shape::rect_filled(frame.response.rect, TOAST_RADIUS, badge_fill),
-                Shape::rect_stroke(
-                    frame.response.rect,
-                    TOAST_RADIUS,
-                    Stroke::new(2.0, badge_rim),
-                    StrokeKind::Inside,
+    let rect = agent_badge(ctx, y_offset, (edge, fill, rim), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(space::S);
+            agent_words(ui, tr("AI AGENT REQUESTING CONTROL"), edge, ink);
+            for (id, label, color, asked) in [
+                (
+                    "agent-banner-approve",
+                    tr("Approve session"),
+                    allow,
+                    AgentBannerAction::Approve,
                 ),
-            ]);
-            ui.painter().set(place, bg);
-            frame.response.rect
-        })
-        .response
-        .rect;
+                (
+                    "agent-banner-deny",
+                    tr("Deny"),
+                    rim,
+                    AgentBannerAction::Deny,
+                ),
+            ] {
+                let id = agent_banner_button_id(id, origin_scope);
+                if agent_pill_button(ui, id, label, ink, color).clicked() {
+                    action = Some(asked);
+                }
+            }
+        });
+    });
     (action, Some(rect))
 }
 
@@ -722,85 +956,30 @@ fn agent_killed_banner(
     y_offset: f32,
     origin_scope: Option<Id>,
 ) -> (Option<AgentBannerAction>, Option<Rect>) {
-    let screen = ctx.content_rect();
-    let (border_color, badge_fill, badge_rim, badge_ink) = if crate::theme::high_contrast() {
-        (
-            Color32::from_rgb(0xFC, 0xA5, 0xA5),
-            Color32::BLACK,
-            Color32::from_rgb(0xFC, 0xA5, 0xA5),
-            Color32::WHITE,
-        )
+    let (edge, ink) = (*crate::theme::ERROR, inks().0);
+    let fill = if crate::theme::high_contrast() {
+        ob::GLASS_SOLID_FILL
     } else {
-        (
-            Color32::from_rgb(0xF8, 0x71, 0x71),
-            Color32::from_rgb(0x1F, 0x0A, 0x0A),
-            Color32::from_rgb(0xF8, 0x71, 0x71),
-            Color32::WHITE,
-        )
+        *crate::theme::ERROR_CONTAINER
     };
-
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        Order::Foreground,
-        Id::unique("agent-perimeter-border"),
-    ));
-    painter.rect_stroke(
-        screen,
-        0.0,
-        Stroke::new(2.0, border_color),
-        StrokeKind::Inside,
-    );
-
     let mut action = None;
-    let rect = egui::Area::new(Id::unique("agent-banner"))
-        .order(Order::Foreground)
-        .interactable(true)
-        .fade_in(false)
-        .anchor(Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
-        .show(ctx, |ui| {
-            ui.set_max_width((screen.width() - 32.0).clamp(260.0, 760.0));
-            let place = ui.painter().add(Shape::Noop);
-            let frame = egui::Frame::new()
-                .inner_margin(Margin::symmetric(16, 9))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            ui.label(
-                                RichText::new(tr("AI AGENT STOPPED — Kill switch active"))
-                                    .font(semibold(text::LABEL))
-                                    .color(badge_ink),
-                            );
-                            if agent_pill_button(
-                                ui,
-                                agent_banner_button_id("agent-banner-reset", origin_scope),
-                                tr("Reset / Allow new request"),
-                                badge_ink,
-                                badge_rim,
-                            )
-                            .clicked()
-                            {
-                                action = Some(AgentBannerAction::Reset);
-                            }
-                        });
-                    });
-                });
-            let bg = Shape::Vec(vec![
-                Shape::rect_filled(frame.response.rect, TOAST_RADIUS, badge_fill),
-                Shape::rect_stroke(
-                    frame.response.rect,
-                    TOAST_RADIUS,
-                    Stroke::new(2.0, badge_rim),
-                    StrokeKind::Inside,
-                ),
-            ]);
-            ui.painter().set(place, bg);
-            frame.response.rect
-        })
-        .response
-        .rect;
+    let rect = agent_badge(ctx, y_offset, (edge, fill, edge), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(space::S);
+            agent_words(ui, tr("AI AGENT STOPPED — Kill switch active"), edge, ink);
+            let id = agent_banner_button_id("agent-banner-reset", origin_scope);
+            if agent_pill_button(ui, id, tr("Reset / Allow new request"), ink, edge).clicked() {
+                action = Some(AgentBannerAction::Reset);
+            }
+        });
+    });
     (action, Some(rect))
 }
 
+/// How high a badge's button is drawn; it takes a press a little past that.
+const AGENT_BUTTON_H: f32 = 40.0;
+
+/// A button on a badge: a tint of the badge's own colour, an edge in high contrast.
 fn agent_pill_button(
     ui: &mut Ui,
     id: Id,
@@ -810,23 +989,32 @@ fn agent_pill_button(
 ) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), semibold(text::CAPTION), ink);
-    let size = egui::vec2(galley.size().x + 16.0, (galley.size().y + 8.0).max(24.0));
-    let (_, rect) = ui.allocate_space(size);
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let fill = if response.is_pointer_button_down_on() {
-        rim.gamma_multiply(0.32)
+        .layout_no_wrap(label.to_owned(), semibold(text::LABEL), ink);
+    let (_, rect) = ui.allocate_space(egui::vec2(galley.size().x + 28.0, AGENT_BUTTON_H));
+    let hit = rect.expand2(egui::vec2(
+        0.0,
+        (t::LAYOUT_TOUCH_MIN - AGENT_BUTTON_H) / 2.0,
+    ));
+    let response = ui
+        .interact(hit, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let tint = if response.is_pointer_button_down_on() {
+        0.42
     } else if response.hovered() {
-        rim.gamma_multiply(0.18)
+        0.32
     } else {
-        Color32::TRANSPARENT
+        0.2
     };
-    let r = rect.height() / 2.0;
-    ui.painter().rect_filled(rect, r, fill);
     ui.painter()
-        .rect_stroke(rect, r, Stroke::new(1.0, rim), StrokeKind::Inside);
+        .rect_filled(rect, radius::CONTROL, rim.gamma_multiply(tint));
+    if crate::theme::high_contrast() {
+        let stroke = Stroke::new(2.0, rim);
+        ui.painter()
+            .rect_stroke(rect, radius::CONTROL, stroke, StrokeKind::Inside);
+    }
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, ink);
+    super::focus_ring(ui, rect, &response, radius::CONTROL);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     response
 }
@@ -1188,39 +1376,24 @@ pub fn floating_orb(ctx: &Context, state: &mut FloatingOrbState) -> FloatingButt
             let radius = FLOATING_ORB_DIAMETER / 2.0;
             let center = btn_rect.center();
             let high = crate::theme::high_contrast();
-            let (fill, rim, glyph_ink) = if high {
-                (ob::GLASS_SOLID_FILL, Color32::WHITE, Color32::WHITE)
-            } else {
-                let fill_alpha = if hovered { 0.94 } else { 0.76 };
-                let rim_alpha = if hovered { 0.96 } else { 0.78 };
-                (
-                    crate::theme::MOON.gamma_multiply(fill_alpha),
-                    Color32::WHITE.gamma_multiply(rim_alpha),
-                    Color32::WHITE.gamma_multiply(if hovered { 1.0 } else { 0.95 }),
-                )
-            };
             let painter = ui.painter();
-            if !high {
-                // Subtle dark outer separation hairline keeps the orb legible over bright skies.
-                painter.circle_stroke(
-                    center,
-                    radius + 0.5,
-                    Stroke::new(1.0, Color32::from_black_alpha(120)),
-                );
-            }
-            painter.circle_filled(center, radius, fill);
-            painter.circle_stroke(center, radius - 0.75, Stroke::new(1.5, rim));
-            // Three crisp horizontal menu bars inside the ruby orb.
-            let bar_w = 14.0;
-            let bar_stroke = Stroke::new(2.0, glyph_ink);
-            for dy in [-4.5f32, 0.0, 4.5] {
-                painter.line_segment(
-                    [
-                        egui::pos2(center.x - bar_w / 2.0, center.y + dy),
-                        egui::pos2(center.x + bar_w / 2.0, center.y + dy),
-                    ],
-                    bar_stroke,
-                );
+            let ink = if high {
+                painter.circle_filled(center, radius, ob::GLASS_SOLID_FILL);
+                let rim = Stroke::new(2.0, ob::GLASS_SOLID_RIM);
+                painter.circle_stroke(center, radius - 1.0, rim);
+                ob::HC_ON_SURFACE
+            } else {
+                // A dark hairline keeps it apart from a bright or a red picture.
+                let edge = Stroke::new(1.0, ob::SURFACE_HUD_FILL.gamma_multiply(0.6));
+                painter.circle_stroke(center, radius + 0.5, edge);
+                let alpha = if hovered { 1.0 } else { 0.86 };
+                painter.circle_filled(center, radius, ob::RUBY_FILL.gamma_multiply(alpha));
+                ob::RUBY_ON_FILL
+            };
+            for dy in [-5.0f32, 0.0, 5.0] {
+                let half = egui::vec2(7.0, 0.0);
+                let middle = center + egui::vec2(0.0, dy);
+                painter.line_segment([middle - half, middle + half], Stroke::new(1.75, ink));
             }
             response.on_hover_text(tr("Control Center"));
         });
@@ -1229,9 +1402,39 @@ pub fn floating_orb(ctx: &Context, state: &mut FloatingOrbState) -> FloatingButt
 }
 
 #[cfg(test)]
+mod shots;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::{self, Look};
+
+    /// The capsule keeps its width while the numbers change, and says them whole.
+    #[test]
+    fn the_statistics_keep_their_width_while_the_numbers_change() {
+        theme::own_palette();
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        let mut widths = Vec::new();
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let font = semibold(text::CAPTION);
+                widths = ["111 · 1ms · 1%", "120 · 4ms · 0%", "888 · 8ms · 8%"]
+                    .map(|line| {
+                        let galley = even_figures(ui, line, &font, Color32::WHITE, f32::INFINITY);
+                        assert_eq!((galley.text(), galley.rows.len()), (line, 1));
+                        galley.size().x
+                    })
+                    .to_vec();
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(
+            widths.iter().all(|w| (w - widths[0]).abs() <= 1.0),
+            "{widths:?}"
+        );
+    }
 
     /// The stream's HUD over a white frame, as the app draws it: the capsule, a toast and a prompt.
     fn frame(
@@ -1243,7 +1446,10 @@ mod tests {
         theme::apply(&ctx);
         theme::set_over_video(&ctx, true);
         let lines = vec![
-            ("Video".to_owned(), "2560x1440 · 120 FPS · HEVC".to_owned()),
+            (
+                "Video".to_owned(),
+                "2560 × 1440 · 120 fps · HEVC".to_owned(),
+            ),
             ("Video encoder".to_owned(), "62%".to_owned()),
         ];
         let mut rects = [Rect::NOTHING; 3];
@@ -1264,7 +1470,7 @@ mod tests {
                     Stats::Compact {
                         mark: "●",
                         health: [0x69, 0xdb, 0x7c],
-                        text: "120 FPS · 4 ms",
+                        text: "120 fps · 4 ms",
                         notice: Some("The PC lowered the bitrate"),
                     }
                 } else {
@@ -1273,8 +1479,9 @@ mod tests {
                         lines: &lines,
                     }
                 };
-                rects[0] = stats(&ctx, Align2::LEFT_TOP, egui::vec2(16.0, 16.0), what);
-                rects[1] = toast(&ctx, "The game started at 1920×1080.");
+                let look = StatsLook::default();
+                rects[0] = stats(&ctx, Align2::LEFT_TOP, egui::vec2(16.0, 16.0), what, look);
+                rects[1] = toast(&ctx, "The game started at 1920 × 1080.");
                 prompt(&ctx, "prompt-test", |ui| {
                     heading(ui, "Remote Input connected");
                     line(ui, "Keyboard, mouse and controllers control the PC.");
@@ -1369,10 +1576,7 @@ mod tests {
     fn every_hud_surface_is_solid_black_with_a_rim_in_high_contrast() {
         let (inks, canvas, rects) = frame(Look::HighContrast, false);
         assert!(
-            inks.iter()
-                .filter(|(text, _)| text != "Open World · Living Room PC"
-                    && text != "Remote Input connected")
-                .all(|(_, ink)| *ink == Color32::WHITE),
+            inks.iter().all(|(_, ink)| *ink == Color32::WHITE),
             "{inks:?}"
         );
         for (name, rect) in ["capsule", "toast", "prompt"].into_iter().zip(rects) {
@@ -1409,15 +1613,13 @@ mod tests {
     /// floor over a white frame even when overlay opacity is turned down to 20%.
     #[test]
     fn high_contrast_hud_preserves_contrast_floor_at_minimum_opacity() {
-        let min_panel =
-            nightjar_policy::overlay::panel_alpha(*nightjar_policy::overlay::OPACITY.start());
-        let min_text =
-            nightjar_policy::overlay::text_alpha(*nightjar_policy::overlay::OPACITY.start());
+        let lowest = *nightjar_policy::overlay::OPACITY.start();
 
         // Non-high-contrast does fade when overlay opacity is lowered.
         theme::own_look(Look::Night);
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120.0, 32.0));
-        let Shape::Vec(night_shapes) = surface_at(rect, CAPSULE_RADIUS, min_panel) else {
+        let faded = StatsLook::new(lowest, 1.0);
+        let Shape::Vec(night_shapes) = stats_surface(rect, CAPSULE_RADIUS, faded) else {
             panic!("fill and rim")
         };
         let Shape::Rect(night_fill) = &night_shapes[0] else {
@@ -1428,9 +1630,10 @@ mod tests {
             "Night HUD fades at minimum opacity"
         );
 
-        // High contrast stays opaque on surface_at directly and through stats_at for Micro/Compact/Lines.
+        // High contrast stays opaque on the surface itself and through stats for Micro/Compact/Lines.
         theme::own_look(Look::HighContrast);
-        let Shape::Vec(hc_shapes) = surface_at(rect, CAPSULE_RADIUS, min_panel) else {
+        let look = StatsLook::new(lowest, 1.0);
+        let Shape::Vec(hc_shapes) = stats_surface(rect, CAPSULE_RADIUS, look) else {
             panic!("fill and rim")
         };
         let Shape::Rect(hc_fill) = &hc_shapes[0] else {
@@ -1450,7 +1653,7 @@ mod tests {
             "High Contrast rim ignores opacity reduction"
         );
 
-        let lines = vec![("Video".to_owned(), "2560x1440 · 120 FPS".to_owned())];
+        let lines = vec![("Video".to_owned(), "2560 × 1440 · 120 fps".to_owned())];
         for kind in 0..3 {
             let ctx = Context::default();
             theme::apply(&ctx);
@@ -1479,7 +1682,7 @@ mod tests {
                         1 => Stats::Compact {
                             mark: "●",
                             health: [0x69, 0xdb, 0x7c],
-                            text: "120 FPS · 8 ms RTT · 0% loss",
+                            text: "120 fps · 8 ms RTT · 0% loss",
                             notice: None,
                         },
                         _ => Stats::Lines {
@@ -1487,14 +1690,8 @@ mod tests {
                             lines: &lines,
                         },
                     };
-                    capsule_rect = stats_at(
-                        &ctx,
-                        Align2::LEFT_TOP,
-                        egui::vec2(16.0, 16.0),
-                        what,
-                        min_panel,
-                        min_text,
-                    );
+                    let corner = egui::vec2(16.0, 16.0);
+                    capsule_rect = stats(&ctx, Align2::LEFT_TOP, corner, what, look);
                 });
                 textures.append(output.textures_delta);
                 shapes = output.shapes;
@@ -1546,7 +1743,7 @@ mod tests {
                 "mode {kind} keeps its 2 px rim: {rim:?}"
             );
             for (text, ink) in &inks {
-                if text == "●" || text == "Stream" {
+                if text == "●" {
                     continue;
                 }
                 assert_eq!(
@@ -1561,6 +1758,243 @@ mod tests {
             }
         }
         theme::own_palette();
+    }
+
+    /// Up to 8.1.1 the game shone through at 100 % too, because the panel's own colour is 80 % solid.
+    /// Now 100 % is solid, and 80 % is the look it had.
+    #[test]
+    fn a_hundred_percent_lets_nothing_shine_through() {
+        theme::own_look(Look::Night);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120.0, 32.0));
+        let fill = |opacity| {
+            let look = StatsLook::new(opacity, 1.0);
+            let Shape::Vec(shapes) = stats_surface(rect, CAPSULE_RADIUS, look) else {
+                panic!("a fill and a rim")
+            };
+            let Shape::Rect(fill) = &shapes[0] else {
+                panic!("the fill")
+            };
+            fill.fill
+        };
+        assert_eq!(fill(100).a(), 255);
+        assert_eq!(
+            fill(100),
+            Color32::from_rgb(0x13, 0x12, 0x17),
+            "the panel's own colour"
+        );
+        let (usual, eighty) = (ob::SURFACE_HUD_FILL.to_array(), fill(80).to_array());
+        assert!(
+            usual.iter().zip(eighty).all(|(a, b)| a.abs_diff(b) <= 1),
+            "80 % looks as the overlay did: {eighty:?} / {usual:?}"
+        );
+        assert_eq!(fill(20).a(), 51);
+        theme::own_palette();
+    }
+
+    fn check_preview(ctx: &Context, screen: crate::ui::viewport_scale::Screen, expected: f32) {
+        use crate::ui::viewport_scale::{overlay_size_on, zoom_percent};
+        let settings = crate::config::Settings::default();
+        let interface =
+            zoom_percent(settings.ui_zoom, screen.height_points, screen.os_scale) as f32;
+        let live = overlay_size_on(interface, &screen);
+        let zoom = interface / 100.0;
+        ctx.set_zoom_factor(zoom);
+        let mut pixels = 0.0;
+        for _ in 0..2 {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.native_pixels_per_point = Some(screen.pixels_per_point);
+            viewport.monitor_size = screen.height_points.map(|h| egui::vec2(h * 16.0 / 9.0, h));
+            ctx.run_ui(input, |ui| {
+                pixels = preview_look(ui.ctx(), &settings, settings.ui_zoom).scale
+                    * 12.0
+                    * ui.ctx().pixels_per_point();
+            })
+            .textures_delta
+            .clear();
+        }
+        let streamed =
+            live.zoom_percent(settings.overlay_size) / 100.0 * 12.0 * screen.pixels_per_point;
+        assert!((streamed - expected).abs() < 0.01, "live {streamed}");
+        assert!(
+            (pixels - streamed).abs() < 0.01,
+            "preview {pixels}, live {streamed}"
+        );
+    }
+
+    #[test]
+    fn overlay_preview_follows_each_settings_page_and_display_change() {
+        use crate::ui::Screen as Page;
+        use crate::ui::viewport_scale::{Screen, sync_settings_display};
+        let deck = Screen {
+            touch: true,
+            game_mode: true,
+            ..Screen::new(Some(1080.0), 1.0)
+        };
+        let monitor = Screen::new(Some(2160.0), 1.0);
+        for page in [
+            Page::Settings,
+            Page::HostSettings(1),
+            Page::AppSettings(2),
+            Page::ProfileSettings(3),
+        ] {
+            let ctx = Context::default();
+            let mut visiting = false;
+            let mut visit = |page, changed, screen: Option<Screen>| {
+                sync_settings_display(&ctx, page, &mut visiting, changed, || {
+                    Some(screen.expect("unexpected display probe"))
+                })
+            };
+            assert!(visit(page, false, Some(deck)), "direct entry to {page:?}");
+            check_preview(&ctx, deck, 12.0);
+            assert!(!visit(page, false, None));
+            assert!(visit(page, true, Some(monitor)));
+            check_preview(&ctx, monitor, 18.0);
+            assert!(!visit(Page::Home, false, None));
+            assert!(!visit(Page::Home, true, None));
+            let small = Screen {
+                height_points: Some(800.0),
+                ..deck
+            };
+            assert!(visit(page, false, Some(small)));
+            check_preview(&ctx, small, 12.0);
+        }
+    }
+
+    #[test]
+    fn overlay_preview_refreshes_when_a_pc_moves_after_main_settings() {
+        use crate::ui::Screen as Page;
+        use crate::ui::viewport_scale::{Screen, sync_settings_display};
+        let ctx = Context::default();
+        let mut visiting = false;
+        let desk = Screen::new(Some(1080.0), 1.0);
+        let monitor = Screen::new(Some(2160.0), 1.0);
+        sync_settings_display(&ctx, Page::Settings, &mut visiting, false, || Some(desk));
+        sync_settings_display(&ctx, Page::HostSettings(1), &mut visiting, true, || {
+            Some(monitor)
+        });
+        check_preview(&ctx, monitor, 18.0);
+    }
+
+    /// One capsule at `zoom` on a screen of `points` pixels to a point, in pixels.
+    fn drawn(points: f32, zoom: f32, what: Stats<'_>, size: u32) -> Rect {
+        use nightjar_policy::overlay::{SizeOn, Viewed};
+        let on = SizeOn {
+            interface: 100.0,
+            screen: 100.0,
+            pixels_per_point: points,
+            viewed: Viewed::Desk,
+            many_strokes: false,
+        };
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        ctx.set_zoom_factor(zoom);
+        let mut rect = Rect::NOTHING;
+        for _ in 0..3 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0) / zoom,
+                )),
+                ..Default::default()
+            };
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.native_pixels_per_point = Some(points);
+            ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                let look = StatsLook::sized(80, size, on, &ctx);
+                rect = stats(&ctx, Align2::LEFT_TOP, Vec2::ZERO, what, look);
+            })
+            .textures_delta
+            .clear();
+        }
+        rect * (points * zoom)
+    }
+
+    /// A long value goes on in a second line before it leaves a small window or a split screen's side.
+    #[test]
+    fn a_long_value_stays_in_a_narrow_window() {
+        theme::own_palette();
+        // One line where there is room for it.
+        let value = "Host lowered the bitrate to 20 Mbps: network";
+        let lines = [("Notice".to_owned(), value.to_owned())];
+        let mut one_line = None;
+        for width in [1920.0, 300.0, 220.0] {
+            let ctx = Context::default();
+            theme::apply(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+            let mut rect = Rect::NOTHING;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    let look = StatsLook::sized(
+                        80,
+                        100,
+                        crate::ui::viewport_scale::overlay_size_here(&ctx, false),
+                        &ctx,
+                    );
+                    let title = "Statistics";
+                    let what = Stats::Lines {
+                        title,
+                        lines: &lines,
+                    };
+                    rect = stats(&ctx, Align2::LEFT_TOP, Vec2::splat(8.0), what, look);
+                })
+                .textures_delta
+                .clear();
+            }
+            assert!(rect.right() <= width - 7.0, "{width}: {rect:?}");
+            let one_line = *one_line.get_or_insert(rect.height());
+            let wrapped = rect.height() > one_line + 8.0;
+            assert_eq!(wrapped, width < 1000.0, "{width}: {rect:?}, {one_line}");
+        }
+    }
+
+    /// Opening the Control Center at a size of its own changes the pass's zoom, not the overlay.
+    #[test]
+    fn the_overlay_keeps_its_size_at_any_zoom_of_the_pass_and_follows_its_setting() {
+        theme::own_palette();
+        let lines = [
+            ("fps".to_owned(), "119.9 shown · 120.0 received".to_owned()),
+            ("Network".to_owned(), "1 ms ±0 · 0.00% loss".to_owned()),
+        ];
+        let compact = Stats::Compact {
+            mark: "●",
+            health: [0x69, 0xdb, 0x7c],
+            text: "119.9 fps · 1 ms RTT · 0.0% loss",
+            notice: None,
+        };
+        let statistics = Stats::Lines {
+            title: "3840 × 2160 120 fps, AV1",
+            lines: &lines,
+        };
+        for what in [compact, statistics] {
+            let closed = drawn(2.0, 1.0, what, 0);
+            for zoom in [0.75, 1.5] {
+                let open = drawn(2.0, zoom, what, 0);
+                let off = (open.size() - closed.size()).abs();
+                // A margin is whole points: one more or less on each side.
+                assert!(
+                    off.x <= 8.0 && off.y <= 8.0,
+                    "{zoom}: {open:?} / {closed:?}"
+                );
+            }
+            let full = drawn(2.0, 1.0, what, 100);
+            let (across, down) = (
+                closed.width() / full.width(),
+                closed.height() / full.height(),
+            );
+            assert!(
+                (0.70..0.80).contains(&across),
+                "Automatic's width: {across}"
+            );
+            assert!((0.68..0.82).contains(&down), "Automatic's height: {down}");
+            assert!(drawn(2.0, 1.0, what, 150).width() > full.width() * 1.4);
+        }
     }
 
     /// The HUD is shapes only: nothing samples the picture and nothing is cast around it.

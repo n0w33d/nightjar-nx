@@ -327,7 +327,8 @@ public class GameRecoveryTest {
             game.stageFailed("Game", 0, 503);
             assertNull(game.pendingRecovery);
             assertNotNull(game.streamMenu);
-            assertTrue(game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString()
+            game.streamMenu.findViewById(R.id.conn_error_details).performClick();
+            assertTrue(game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_detail_text).getText().toString()
                     .contains(game.getString(R.string.stream_recovery_stopped)));
         } finally {
             cleanupRecovery(game);
@@ -355,7 +356,106 @@ public class GameRecoveryTest {
         }
     }
 
-    /** Video that could not start on this device may start with other settings, or with another try. */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aLocalVideoCrashRestartsOnceWithoutEffectsOrLaunchingAnotherGame() throws Exception {
+        for (int code : new int[]{MoonBridge.CLIENT_ERROR_DECODER, MoonBridge.CLIENT_ERROR_VULKAN_RENDERER}) {
+            Game first = establishedGame();
+            Game next = establishedGame();
+            first.conn = new MuteConnection();
+            first.sessionManualBitrate = 16_000;
+            first.prefConfig.width = 1920;
+            first.prefConfig.height = 1080;
+            first.prefConfig.resolutionFollowsScreen = true;
+            try {
+                first.connectionTerminated(code);
+                Intent retry = awaitRecoveryLaunch(first, 1);
+                startStream(next, retry);
+                assertTrue(next.streamRecovery.isResumeOnlyStream());
+                assertEquals(73, retry.getIntExtra(Game.EXTRA_APP_ID, 0));
+                assertTrue(retry.getBooleanExtra(Game.EXTRA_RECOVERY_MEDIA_FAILURE, false));
+                next.prefConfig.resolutionFollowsScreen = true;
+                next.prefConfig.videoFormat = PreferenceConfiguration.FormatOption.FORCE_HEVC;
+                next.prefConfig.vulkanRender = next.prefConfig.enableHdr = next.prefConfig.frameWarp = true;
+                GameVideoRecovery.apply(next, next.tombstonePrefs);
+                next.streamRecovery.restoreSessionBitrate();
+                assertFalse(next.prefConfig.vulkanRender || next.prefConfig.enableHdr || next.prefConfig.frameWarp);
+                assertEquals(1280, next.prefConfig.width);
+                assertEquals(720, next.prefConfig.height);
+                assertEquals(16_000, next.prefConfig.bitrate);
+                assertEquals(PreferenceConfiguration.FormatOption.FORCE_HEVC, next.prefConfig.videoFormat);
+                assertFalse("a second local failure is terminal", next.streamRecovery.tryVideoRecovery());
+            } finally {
+                cleanupRecovery(first);
+                cleanupRecovery(next);
+            }
+        }
+    }
+
+    @Test
+    public void aRateKeptOrChosenForThisStreamIsNeverAnAutomaticTrial() {
+        Game game = recoveryGame();
+        game.conn = null;
+        game.prefConfig.bitrate = 40_000;
+        assertEquals(40_000, GameStreamTips.trialBitrate(game));
+        game.prefConfig.keepBitrate = true;
+        assertEquals(0, GameStreamTips.trialBitrate(game));
+        game.prefConfig.keepBitrate = false;
+        game.sessionManualBitrate = 40_000;
+        assertEquals(0, GameStreamTips.trialBitrate(game));
+        game.sessionManualBitrate = 0;
+        game.healthTrialBitrate = 10_000;
+        assertEquals(0, GameStreamTips.trialBitrate(game));
+    }
+
+    @Test
+    public void afterProcessDeathOnlyTheAffectedPcGetsSimplerPlaybackWithItsFixedSettings() {
+        Game game = recoveryGame();
+        android.content.SharedPreferences crashes = game.getSharedPreferences("recovery-test", 0);
+        crashes.edit().putInt("CrashCount", 3).putString("CrashHostUuid", "failed").commit();
+        PreferenceConfiguration config = game.prefConfig;
+        config.width = 2560;
+        config.height = 1440;
+        config.fps = 120;
+        config.bitrate = 40_000;
+        config.videoFormat = PreferenceConfiguration.FormatOption.FORCE_HEVC;
+        config.vrrRequested = config.vrr = true;
+        config.vulkanRender = config.frameWarp = true;
+        try {
+            game.setIntent(new Intent().putExtra(Game.EXTRA_PC_UUID, "other"));
+            GameVideoRecovery.apply(game, crashes);
+            assertTrue(config.vulkanRender && config.frameWarp);
+            game.setIntent(new Intent().putExtra(Game.EXTRA_PC_UUID, "failed"));
+            GameVideoRecovery.apply(game, crashes);
+            assertFalse(config.vrr || config.vrrRequested || config.vulkanRender || config.frameWarp);
+            assertEquals(2560, config.width);
+            assertEquals(1440, config.height);
+            assertEquals(120, config.fps);
+            assertEquals(40_000, config.bitrate);
+            assertEquals(PreferenceConfiguration.FormatOption.FORCE_HEVC, config.videoFormat);
+        } finally {
+            crashes.edit().clear().commit();
+            cleanupRecovery(game);
+        }
+    }
+
+    @Test
+    public void localVideoRecoveryRespectsExplicitChoicesAndNeverRejoinsAsAGuest() {
+        Game game = recoveryGame();
+        game.prefConfig.autoReconnect = false;
+        assertNull(GameVideoRecovery.plan(game, false));
+        game.prefConfig.autoReconnect = true;
+        assertNull(GameVideoRecovery.plan(game, true));
+        game.prefConfig.videoFormat = PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
+        assertNull(GameVideoRecovery.plan(game, false));
+        game.prefConfig.videoFormat = PreferenceConfiguration.FormatOption.AUTO;
+        game.prefConfig.width = 3840;
+        game.prefConfig.height = 2160;
+        game.prefConfig.fps = 120;
+        assertArrayEquals("fixed picture and refresh stay fixed", new int[3], GameVideoRecovery.plan(game, false));
+    }
+
+    /** A generic video-stage failure without a local decoder record is not proof of a crash. */
     @Test
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void aVideoStartFailureOffersAnotherTryAndTheSettings() {
@@ -401,8 +501,7 @@ public class GameRecoveryTest {
                 assertEquals(0, RecoveryBridge.connectivityTests);
                 android.app.Dialog dialog = game.streamMenu;
                 assertNotNull(dialog);
-                assertEquals(game.getString(reason),
-                        dialog.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString());
+                assertRecoveryMessage(dialog, game.getString(reason));
                 assertEquals("Desk", dialog.<android.widget.TextView>findViewById(R.id.conn_error_what).getText().toString());
                 assertEquals(reason == R.string.startup_permission_denied || reason == R.string.guest_denied
                                 ? android.view.View.VISIBLE : android.view.View.GONE,
@@ -415,6 +514,31 @@ public class GameRecoveryTest {
                 assertTrue(game.isFinishing());
                 assertNull(game.pendingRecovery);
                 assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
+            } finally {
+                cleanupRecovery(game);
+            }
+        }
+    }
+
+    /** The PC answered, so nothing is wrong with the connection: a heading of its own, and no network test. */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void anotherAccountAtThePcReadsAsWhatHappenedNotAsAFault() {
+        for (boolean exhausted : new boolean[] {true, false}) {
+            Game game = recoveryGame();
+            game.conn = new MuteConnection() {
+                @Override public int getStartupFailureMessage() { return R.string.startup_other_account; }
+            };
+            try {
+                game.streamRecovery.showStartupFailure(game.getString(R.string.startup_other_account), false, exhausted);
+                android.app.Dialog dialog = game.streamMenu;
+                assertEquals(game.getString(R.string.startup_other_account_title),
+                        dialog.<android.widget.TextView>findViewById(R.id.conn_error_title).getText().toString());
+                assertEquals(android.view.View.VISIBLE, dialog.findViewById(R.id.conn_retry).getVisibility());
+                assertEquals(game.getString(R.string.pair_try_again),
+                        dialog.<android.widget.TextView>findViewById(R.id.conn_retry).getText().toString());
+                assertEquals(android.view.View.GONE, dialog.findViewById(R.id.conn_test).getVisibility());
+                assertEquals(android.view.View.GONE, dialog.findViewById(R.id.conn_settings).getVisibility());
             } finally {
                 cleanupRecovery(game);
             }
@@ -510,6 +634,67 @@ public class GameRecoveryTest {
                 cleanupRecovery(returned);
             }
         }
+    }
+
+    /**
+     * The PC moved to another Windows session, which ended the game: every attempt may start it again until one
+     * shows video. After that the leave is used up: Home and back, another drop or an output change only resumes.
+     */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aSessionSwitchMayStartTheGameAgainOnlyUntilTheStreamIsBack() throws Exception {
+        Game dropped = establishedGame();
+        ReflectionHelpers.setField(dropped, "conn", new MuteConnection());
+        Game early = establishedGame();
+        ReflectionHelpers.setField(ReflectionHelpers.getField(early, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+        Game back = establishedGame();
+        try {
+            dropped.connectionTerminated(MoonBridge.CLIENT_ERROR_SESSION_SWITCH);
+            startStream(early, awaitRecoveryLaunch(dropped, 1));
+            assertFalse("the reconnect may start the game", early.streamRecovery.isResumeOnlyStream());
+
+            assertTrue(early.streamRecovery.tryAutomaticRecovery(false));
+            startStream(back, awaitRecoveryLaunch(early, 5));
+            assertFalse("so may the next attempt when no video came", back.streamRecovery.isResumeOnlyStream());
+
+            assertTrue("an output change", resumesOnly(back.streamRecovery, true));
+            Game returned = leaveAndReturn(back, 5000);
+            try {
+                assertTrue("Home and back", returned.streamRecovery.isResumeOnlyStream());
+                assertTrue(returned.streamRecovery.tryAutomaticRecovery(false));
+                Game later = Robolectric.buildActivity(Game.class).get();
+                startStream(later, awaitRecoveryLaunch(returned, 5));
+                assertTrue("a later drop", later.streamRecovery.isResumeOnlyStream());
+            } finally {
+                cleanupRecovery(returned);
+            }
+        } finally {
+            cleanupRecovery(dropped);
+            cleanupRecovery(early);
+            cleanupRecovery(back);
+        }
+    }
+
+    @Test
+    public void pauseAndPlayIsNeverReplayedOrConvertedToAnOrdinaryLaunch() {
+        Game first = Robolectric.buildActivity(Game.class).get();
+        first.setIntent(new Intent().putExtra(Game.EXTRA_PAUSE_AND_PLAY, "single press"));
+        assertFalse(first.streamRecovery.isResumeOnlyStream());
+        Intent retry = ReflectionHelpers.callInstanceMethod(first.streamRecovery, "createReconnectIntent");
+        assertFalse(retry.hasExtra(Game.EXTRA_PAUSE_AND_PLAY));
+        Game next = Robolectric.buildActivity(Game.class).get();
+        next.setIntent(retry.putExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH, true));
+        assertTrue(next.streamRecovery.isResumeOnlyStream());
+        assertTrue(resumesOnly(next.streamRecovery, false));
+    }
+
+    /** Whether the stream that {@code recovery}'s own reconnect starts may only resume. */
+    private static boolean resumesOnly(GameRecovery recovery, boolean outputChange) {
+        Intent retry = ReflectionHelpers.callInstanceMethod(recovery, "createReconnectIntent",
+                ReflectionHelpers.ClassParameter.from(boolean.class, outputChange));
+        Game next = Robolectric.buildActivity(Game.class).get();
+        next.setIntent(retry);
+        return next.streamRecovery.isResumeOnlyStream();
     }
 
     @Test
@@ -635,9 +820,9 @@ public class GameRecoveryTest {
             java.util.concurrent.CountDownLatch quitting = new java.util.concurrent.CountDownLatch(1);
             java.util.concurrent.CountDownLatch answered = new java.util.concurrent.CountDownLatch(1);
             ReflectionHelpers.setField(game, "conn", new MuteConnection() {
-                @Override public void quitApp() {
+                @Override public void closeGame() {
                     quitting.countDown();
-                    // The host tears the stream down before /cancel answers.
+                    // The host tears the stream down before Quit game answers.
                     try { answered.await(HANG_GUARD_MS, java.util.concurrent.TimeUnit.MILLISECONDS); }
                     catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 }
@@ -669,7 +854,7 @@ public class GameRecoveryTest {
         prefs.autoReconnect = false;
         java.util.concurrent.CountDownLatch refused = new java.util.concurrent.CountDownLatch(1);
         ReflectionHelpers.setField(game, "conn", new MuteConnection() {
-            @Override public void quitApp() throws java.io.IOException {
+            @Override public void closeGame() throws java.io.IOException {
                 refused.countDown();
                 throw new java.io.IOException("The host did not quit the app.");
             }
@@ -702,7 +887,7 @@ public class GameRecoveryTest {
                 java.util.concurrent.CountDownLatch failed = new java.util.concurrent.CountDownLatch(1);
                 ReflectionHelpers.setField(game, "conn", new MuteConnection() {
                     // The host ended the session and dropped the stream, then the reply was lost.
-                    @Override public void quitApp() throws java.io.IOException {
+                    @Override public void closeGame() throws java.io.IOException {
                         failed.countDown();
                         throw new java.net.SocketException("Connection reset");
                     }
@@ -738,6 +923,8 @@ public class GameRecoveryTest {
         assertTrue(Game.terminationDescription(-1).startsWith("-1 ("));
         assertTrue(Game.terminationDescription(0x80030042).contains("reported by the PC"));
         assertTrue(Game.terminationDescription(MoonBridge.CLIENT_ERROR_VULKAN_RENDERER).contains("Vulkan"));
+        assertEquals("-111 (the PC switched to another Windows session)",
+                Game.terminationDescription(MoonBridge.CLIENT_ERROR_SESSION_SWITCH));
     }
 
     @Test
@@ -885,7 +1072,8 @@ public class GameRecoveryTest {
             assertTrue(dialog.isShowing());
             assertEquals(game.getString(R.string.stream_reconnect),
                     dialog.<android.widget.Button>findViewById(R.id.conn_retry).getText().toString());
-            String message = dialog.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString();
+            dialog.findViewById(R.id.conn_error_details).performClick();
+            String message = dialog.<android.widget.TextView>findViewById(R.id.conn_error_detail_text).getText().toString();
             assertTrue(message, message.contains(game.getString(R.string.stream_recovery_stopped)));
             dialog.onBackPressed();
             assertTrue(game.isFinishing());
@@ -909,7 +1097,8 @@ public class GameRecoveryTest {
             game.connectionTerminated(-1);
             assertFalse(game.isFinishing());
             assertNotNull(ReflectionHelpers.getField(game, "streamMenu"));
-            String reason = game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString();
+            game.streamMenu.findViewById(R.id.conn_error_details).performClick();
+            String reason = game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_detail_text).getText().toString();
             assertTrue(reason, reason.contains(game.getString(R.string.network_grace_gave_up, 30)));
         } finally {
             cleanupRecovery(game);

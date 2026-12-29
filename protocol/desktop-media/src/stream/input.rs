@@ -1,36 +1,12 @@
 //! Keyboard, mouse, touch and controller events while streaming.
 
 use super::*;
-use nightjar_core::input::queue::{InputKind, LATE_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyInput {
     pub(super) code: u16,
     pub(super) modifiers: u8,
     pub(super) flags: u8,
-}
-
-/// What a player did with an event, and its age, when it waited long enough to be felt: for the
-/// log a problem report carries. An event without a time of its own has none.
-pub(super) fn late_event(
-    kind: SDL_EventType,
-    at_ns: u64,
-    now_ns: u64,
-) -> Option<(InputKind, Duration)> {
-    let kind = match kind {
-        SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => InputKind::Key,
-        SDL_EVENT_TEXT_INPUT => InputKind::Text,
-        SDL_EVENT_MOUSE_MOTION => InputKind::MouseMove,
-        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => InputKind::MouseButton,
-        SDL_EVENT_MOUSE_WHEEL => InputKind::Wheel,
-        SDL_EVENT_GAMEPAD_AXIS_MOTION
-        | SDL_EVENT_GAMEPAD_BUTTON_DOWN
-        | SDL_EVENT_GAMEPAD_BUTTON_UP => InputKind::Controller,
-        SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_MOTION => InputKind::Touch,
-        _ => return None,
-    };
-    let age = Duration::from_nanos(now_ns.saturating_sub(at_ns));
-    (at_ns != 0 && age >= LATE_INPUT).then_some((kind, age))
 }
 
 /// Swaps macOS Command (`LGUI`/`RGUI`) and Option (`LALT`/`RALT`) scancodes and held modifier
@@ -63,9 +39,34 @@ pub(crate) fn swap_macos_modifier_key(
     (swapped_scancode, SDL_Keymod(mods))
 }
 
+/// Whether SDL made this finger of a device with a path of its own: a pen the PC takes as a
+/// pen, and on iPhone and iPad the mouse. Sent too, one stroke reaches the PC twice.
+pub(super) fn synthetic_finger(touch: SDL_TouchID, native_pen: bool) -> bool {
+    (cfg!(target_os = "ios") && touch == SDL_MOUSE_TOUCHID)
+        || (native_pen && touch == SDL_PEN_TOUCHID)
+}
+
 /// The event filter and the main loop must agree on keys reserved for Nightjar.
 pub(super) fn remote_key(apple_tv: bool, which: SDL_KeyboardID) -> bool {
     apple_tv && which == SDL_KeyboardID(0)
+}
+
+/// tvOS synthesizes these pointer events from indirect touch, even with touch input off.
+/// Keep them available to local UI and leave real SDL mouse IDs alone.
+pub(super) fn remote_touch_mouse_event(apple_tv: bool, event: &SDL_Event) -> bool {
+    if !apple_tv {
+        return false;
+    }
+    // SAFETY: union fields read by event type.
+    unsafe {
+        match SDL_EventType(event.r#type) {
+            SDL_EVENT_MOUSE_MOTION => event.motion.which == SDL_TOUCH_MOUSEID,
+            SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                event.button.which == SDL_TOUCH_MOUSEID
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What a key sends to the PC, or None for a key without a Windows code.
@@ -127,10 +128,10 @@ pub(super) fn mouse_button_code(button: u8, nav_buttons: bool) -> Option<u8> {
 /// Whether pointer motion and the wheel go to the PC: captured and in front. A stream that opened
 /// behind another window is captured before it is focused (`capture_on_focus`), and a pointer
 /// passing over it then must not move or scroll the PC.
-/// The events a microphone-only session acts on: closing the window ends it, and the window's
+/// The events an audio-only session acts on: closing the window ends it, and the window's
 /// focus and the audio devices (a headset's microphone) still count. Keys, pointers and
 /// controllers stay on this device.
-pub(super) fn mic_only_handles(kind: SDL_EventType) -> bool {
+pub(super) fn audio_only_handles(kind: SDL_EventType) -> bool {
     matches!(
         kind,
         SDL_EVENT_QUIT
@@ -142,15 +143,18 @@ pub(super) fn mic_only_handles(kind: SDL_EventType) -> bool {
             | SDL_EVENT_AUDIO_DEVICE_ADDED
             | SDL_EVENT_AUDIO_DEVICE_REMOVED
             | SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED
-            // For Nightjar's own chords only (mic_only_chord); no key goes to the PC.
+            // Controllers still stay on this device, but their shared list must follow hotplug.
+            | SDL_EVENT_GAMEPAD_ADDED
+            | SDL_EVENT_GAMEPAD_REMOVED
+            // For Nightjar's own chords only (audio_only_chord); no key goes to the PC.
             | SDL_EVENT_KEY_DOWN
             | SDL_EVENT_KEY_UP
     )
 }
 
-/// The chords Microphone only keeps: disconnect, full screen and minimize. The rest are about
+/// The chords an audio-only session keeps: disconnect, full screen and minimize. The rest are about
 /// input, the picture or the clipboard, which it does not have.
-pub(super) fn mic_only_chord(action: Option<crate::shortcuts::Action>) -> bool {
+pub(super) fn audio_only_chord(action: Option<crate::shortcuts::Action>) -> bool {
     use crate::shortcuts::Action;
     matches!(
         action,
@@ -208,9 +212,21 @@ pub(super) fn key_goes_out(captured: bool, focused: bool, down: bool, was_down: 
 }
 
 /// A wheel turn as the PC's high-resolution scroll. SDL gives a trackpad's turn in fractions of a
-/// notch; the queue carries the fraction to the next turn.
-pub(super) fn send_wheel(w: &SDL_MouseWheelEvent, q: &mut nightjar_core::input::InputQueue) {
-    let (x, y) = crate::sdl::wheel_turn(w);
+/// notch; the queue carries the fraction to the next turn. `shift_wheel_vertical` is the setting
+/// that keeps a Mac's wheel vertical while Shift is held ([`crate::sdl::wheel_turn_under_shift`]).
+pub(super) fn send_wheel(
+    w: &SDL_MouseWheelEvent,
+    shift_wheel_vertical: bool,
+    q: &mut nightjar_core::input::InputQueue,
+) {
+    let turn = crate::sdl::wheel_turn(w);
+    // SAFETY: SDL's modifier state, readable from any thread.
+    let shift = || unsafe { SDL_GetModState() } & SDL_KMOD_SHIFT != 0;
+    let (x, y) = if cfg!(target_os = "macos") && shift_wheel_vertical && shift() {
+        crate::sdl::wheel_turn_under_shift(turn)
+    } else {
+        turn
+    };
     let _ = q.send_wheel_turn(f64::from(x), f64::from(y));
 }
 
@@ -231,10 +247,12 @@ impl Streaming {
         let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
         let pads_focused = crate::handheld::overlay::controllers_here(focused);
         // A microphone-only session sends the PC no input at all.
+        let held = self.split_input_held();
         let ours = self.captured
             && self.focused
             && !self.menu_visible
-            && !self.plan.mic_only
+            && !held
+            && !self.audio_only()
             && !self.agent_approval_holds_cursor;
         direct_motion::Rules {
             keys: ours.then_some(direct_motion::KeyRules {
@@ -248,22 +266,31 @@ impl Streaming {
                 self.direct_pointer(window)
                     .map(|map| direct_motion::ClickRules {
                         nav_buttons: self.settings.mouse_nav_buttons,
+                        shift_wheel_vertical: self.settings.shift_wheel_vertical,
                         pointer: Some(map),
                     })
             } else {
                 Some(direct_motion::ClickRules {
                     nav_buttons: self.settings.mouse_nav_buttons,
+                    shift_wheel_vertical: self.settings.shift_wheel_vertical,
                     pointer: None,
                 })
             },
             // The launch curtain's A and B are the main loop's (`curtain_press`).
-            pads: !self.menu_visible
+            pads: (!self.menu_visible || self.split_pads_play())
+                && !held
                 && !self.curtain_down()
                 && self.facts.role != AppRole::RemoteMonitor
                 && self.settings.controllers
-                && !self.plan.mic_only
+                && !self.audio_only()
                 && (pads_focused || self.settings.background_controllers),
             pads_local_actions: local_controller_action_allowed(pads_focused),
+            stick_points: self.stick_may_point(),
+            right_drag: self.camera_drag_enabled()
+                && self.mouse_auto.as_ref().is_some_and(|auto| {
+                    auto.policy.locked().is_none()
+                        && (self.absolute || auto.camera != mouse_mode::CameraDrag::Idle)
+                }),
         }
     }
 
@@ -275,15 +302,17 @@ impl Streaming {
         let ours_under_it = self.curtain_down()
             || self.interactive_hud_visible()
             || self.radial_wheel_visible
-            || self.floating_button_enabled();
+            || self.floating_button_enabled()
+            || self.lens_reads_texture();
         let auto_acts = self.mouse_auto.as_ref().is_some_and(|auto| {
-            auto.warp_echo.is_some() || auto.policy.awaiting_relative(recovery::now_ms())
+            auto.camera != mouse_mode::CameraDrag::Idle
+                || auto.policy.awaiting_relative(recovery::now_ms())
         });
         // iOS reads clicks for its text fields as well.
         if cfg!(target_os = "ios")
             || ours_under_it
             || auto_acts
-            || !self.direct_motion.sc26_pending_warps().is_empty()
+            || self.direct_motion.pending_warps().expected(Instant::now())
         {
             return None;
         }
@@ -296,6 +325,7 @@ impl Streaming {
     /// starts the hidraw reader on Steam Deck announce independently of motion settings,
     /// and flushes any pending back-grip/pad-click button transitions.
     pub fn sync_deck_imu(&self, window: *mut SDL_Window, pads: &mut Gamepads) {
+        pads.set_feedback_allowed(self.rumble_allowed());
         let sending = self.direct_rules(window).pads && !self.quick_suspend.paused();
         pads.set_deck_imu_sending(sending);
         if sending {
@@ -317,9 +347,17 @@ impl Streaming {
         self.shared.background_muted.store(muted, Ordering::Relaxed);
     }
 
+    /// The computer was locked or unlocked: the microphone and the sound are muted meanwhile, and
+    /// then as they were before.
+    pub fn follow_session_lock(&mut self, locked: bool, focused: bool, pads: &mut Gamepads) {
+        let muted = lock_mutes(&mut self.muted_before_lock, locked, self.microphone_muted);
+        self.mute_microphone(muted, pads);
+        self.set_session_locked(locked, focused);
+    }
+
     /// Updates session-lock mute state independently of `mute_on_focus_loss`, and re-evaluates
     /// playback mute against the current window focus.
-    pub fn set_session_locked(&mut self, locked: bool, focused: bool) {
+    fn set_session_locked(&mut self, locked: bool, focused: bool) {
         self.session_locked = locked;
         self.audio_follows_focus(focused);
     }
@@ -332,16 +370,21 @@ impl Streaming {
         renderer: *mut SDL_Renderer,
         pads: &mut Gamepads,
     ) {
-        // SAFETY: every event starts with its type and timestamp, on SDL's clock.
-        let (kind, at, now) = unsafe {
-            (
-                SDL_EventType(event.r#type),
-                event.common.timestamp,
-                SDL_GetTicksNS(),
-            )
-        };
-        if let Some((kind, age)) = late_event(kind, at, now) {
-            self.session.input(|q| q.note_arrival(kind, age));
+        if self.handle_remote_pointer_event(event, window, renderer)
+            || remote_touch_mouse_event(cfg!(target_os = "tvos"), event)
+        {
+            return;
+        }
+        // SAFETY: every event starts with its type; SDL is up.
+        let (kind, now) = unsafe { (SDL_EventType(event.r#type), SDL_GetTicksNS()) };
+        let pointer = pointer_goes_out(self.captured, self.focused) && !self.menu_visible;
+        let pads_out = !self.menu_visible
+            && (self.pads_focused() || self.settings.background_controllers)
+            && self.sends_controllers();
+        if late_input::waited_for_the_pc(kind, direct_motion::sent(event), pointer, pads_out)
+            && let Some((kind, waited)) = self.lateness.late(event, now)
+        {
+            self.session.input(|q| q.note_arrival(kind, waited));
         }
         self.handle_event(event, window, renderer, pads);
         // Automatic mouse mode: motion queued behind this click as relative input started.
@@ -367,25 +410,25 @@ impl Streaming {
             if self.touchpad_swallows(event) {
                 return;
             }
-            // macOS: hiding or minimizing gives the Mac's shortcuts back even when Microphone
-            // only drops the event below.
+            // macOS: hiding or minimizing gives the Mac's shortcuts back even when an audio-only
+            // session drops the event below.
             #[cfg(target_os = "macos")]
-            if self.plan.mic_only
+            if self.audio_only()
                 && matches!(kind, SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN)
             {
                 self.direct_motion.set_mac_system_keys(window, false);
             }
-            if self.plan.mic_only && !mic_only_handles(kind) {
+            if self.audio_only() && !audio_only_handles(kind) {
                 return;
             }
             match kind {
-                // Closing Microphone only's window goes back to the PCs; quitting still quits.
-                SDL_EVENT_WINDOW_CLOSE_REQUESTED if self.plan.mic_only => {
+                // Closing an audio-only window goes back to the PCs; quitting still quits.
+                SDL_EVENT_WINDOW_CLOSE_REQUESTED if self.audio_only() => {
                     #[cfg(target_os = "macos")]
                     self.direct_motion.set_mac_system_keys(window, false);
                     self.exit = Some(Exit::User);
                 }
-                SDL_EVENT_QUIT if self.plan.mic_only => {
+                SDL_EVENT_QUIT if self.audio_only() => {
                     #[cfg(target_os = "macos")]
                     self.direct_motion.set_mac_system_keys(window, false);
                     self.exit.get_or_insert(Exit::CloseWindow);
@@ -441,20 +484,40 @@ impl Streaming {
                     #[cfg(target_os = "macos")]
                     self.direct_motion.set_mac_system_keys(window, false);
                     self.focused = false;
-                    self.audio_follows_focus(false);
-                    self.raise_all_keys_with_pad_mask(pads.active_mask());
-                    self.controllers_lost(pads);
-                    if self.captured {
-                        self.set_capture(window, false);
-                        self.captured = true; // recapture on focus
+                    self.close_remote_pointer();
+                    if system_keys::masks_release(
+                        !self.system_keys(),
+                        self.lone_modifier,
+                        false,
+                        self.focus_gained_at,
+                    ) {
+                        self.mask_lone_modifier();
                     }
+                    self.audio_follows_focus(false);
+                    automatic_mouse::release_on_focus_loss(
+                        self.mouse_auto.as_ref().map(|auto| auto.camera),
+                        || {
+                            self.raise_all_keys_with_pad_mask(pads.active_mask());
+                            self.controllers_lost(pads);
+                            if self.captured {
+                                self.set_capture(window, false);
+                                self.captured = true; // recapture on focus
+                            }
+                        },
+                    );
                 }
-                #[cfg(target_os = "macos")]
-                SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN => {
+                SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN
+                    if cfg!(any(target_os = "macos", target_os = "tvos")) =>
+                {
+                    self.close_remote_pointer();
+                    #[cfg(target_os = "macos")]
                     self.direct_motion.set_mac_system_keys(window, false);
                 }
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;
+                    self.focus_gained_at = event.window.timestamp;
+                    // The player may come from the system's touch settings.
+                    self.taps_kept = finger_taps::system_keeps_taps();
                     self.audio_follows_focus(true);
                     if self.captured
                         && !self.overlay_capture.any_open()
@@ -465,6 +528,7 @@ impl Streaming {
                 }
                 SDL_EVENT_MOUSE_MOTION => {
                     let m = event.motion;
+                    self.direct_motion.track_unfiltered_motion(m);
                     if (self.facts.touch || cfg!(target_os = "ios"))
                         && self.captured
                         && matches!(m.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID)
@@ -475,23 +539,38 @@ impl Streaming {
                         SDL_ShowCursor();
                     }
                     // The filter sent a marked one (`direct_motion`): its position is out already.
-                    if !pointer_goes_out(self.captured, self.focused) || direct_motion::sent(event)
+                    if direct_motion::sent(event) {
+                        return;
+                    }
+                    let to_pc = pointer_goes_out(self.captured, self.focused);
+                    if to_pc {
+                        self.direct_motion.note_human_motion();
+                        if self.absolute {
+                            if self.start_camera_drag(window, &m) {
+                                return;
+                            }
+                            if self.motion_switches_to_relative(m.which) {
+                                self.switch_on_motion(window, (m.xrel, m.yrel));
+                                return;
+                            }
+                        }
+                    }
+                    // Replay a saved movement only at its turn. A shortcut can
+                    // read the pointer before an earlier click. After release,
+                    // the move stays local and only in this focused window.
+                    if direct_motion::preserved_motion(&m)
+                        && self.absolute
+                        && self.focused
+                        && !self.menu_visible
+                        && !self.agent_approval_holds_cursor
+                        && (self.captured || SDL_GetMouseFocus() == window)
                     {
+                        self.warp_pointer(window, m.x, m.y);
+                    }
+                    if !to_pc {
                         return;
                     }
                     if self.absolute {
-                        // Automatic mouse mode: a warp's own motion is never sent.
-                        if self.drop_warp_echo(m.x, m.y) {
-                            return;
-                        }
-                        self.direct_motion.note_human_motion();
-                        // The PC hid, locked or keeps re-centring its cursor: relative input
-                        // starts before this motion goes, and it goes as relative motion, with
-                        // what SDL had queued (relative mode flushes that).
-                        if self.motion_switches_to_relative(m.which) {
-                            self.switch_on_motion(window, (m.xrel, m.yrel));
-                            return;
-                        }
                         let map = self.pointer_map(window, renderer);
                         #[cfg(target_os = "ios")]
                         if self.follows_pointer() {
@@ -499,7 +578,6 @@ impl Streaming {
                         }
                         self.send_absolute_position(map.reference(m.x, m.y));
                     } else {
-                        self.direct_motion.note_human_motion();
                         self.direct_motion
                             .send(m.xrel, m.yrel, self.settings.mouse_speed);
                     }
@@ -529,6 +607,10 @@ impl Streaming {
                                 b.down,
                                 self.direct_motion.is_sent_button_down(button),
                             );
+                            if cfg!(target_os = "tvos") && button == mouse_button::LEFT {
+                                self.physical_left_in_mouse_down =
+                                    self.mouse_down.contains(&button);
+                            }
                             self.mouse_buttons_changed(window);
                         }
                         return;
@@ -602,11 +684,33 @@ impl Streaming {
                         self.mouse_down.insert(button);
                     } else {
                         self.mouse_down.remove(&button);
-                        self.direct_motion.clear_sent_button(button);
+                        if !cfg!(target_os = "tvos") || button != mouse_button::LEFT {
+                            self.direct_motion.clear_sent_button(button);
+                        }
                     }
-                    self.session.input(|q| {
-                        let _ = q.send_mouse_button(button, b.down);
-                    });
+                    if cfg!(target_os = "tvos") && button == mouse_button::LEFT {
+                        self.physical_left_in_mouse_down = b.down;
+                        self.direct_motion.physical_click(button, b.down);
+                    } else {
+                        self.session.input(|q| {
+                            let _ = q.send_mouse_button(button, b.down);
+                        });
+                    }
+                    if button == mouse_button::RIGHT
+                        && !matches!(b.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID)
+                        && self.camera_drag_enabled()
+                    {
+                        if b.down {
+                            if let Some(auto) = self.mouse_auto.as_mut() {
+                                auto.press_right(mouse_mode::CameraPress {
+                                    window: b.windowID.0,
+                                    origin: (b.x, b.y),
+                                });
+                            }
+                        } else {
+                            self.end_camera_drag(window);
+                        }
+                    }
                     // The release reaches the PC before any switch it allows.
                     self.mouse_buttons_changed(window);
                 }
@@ -616,22 +720,21 @@ impl Streaming {
                         return;
                     }
                     self.direct_motion.note_human_input();
-                    self.session.input(|q| send_wheel(&event.wheel, q));
+                    let vertical = self.settings.shift_wheel_vertical;
+                    self.session
+                        .input(|q| send_wheel(&event.wheel, vertical, q));
                 }
                 SDL_EVENT_FINGER_DOWN
                 | SDL_EVENT_FINGER_MOTION
                 | SDL_EVENT_FINGER_UP
                 | SDL_EVENT_FINGER_CANCELED => {
-                    if !self.captured || !self.focused || self.plan.mic_only {
+                    // A tap opens the Control Center also where nothing goes to the PC.
+                    let goes_out = self.captured || self.touches_beside_keyboard();
+                    if !self.focused || self.audio_only() || !(goes_out || finger_taps::OFFERED) {
                         return;
                     }
                     let f = event.tfinger;
-                    #[cfg(target_os = "ios")]
-                    // The native mouse and supported pens have their own input
-                    // paths. SDL's synthetic copies would generate a second click.
-                    if f.touchID == SDL_MOUSE_TOUCHID
-                        || (f.touchID == SDL_PEN_TOUCHID && self.facts.touch)
-                    {
+                    if synthetic_finger(f.touchID, self.facts.touch) {
                         return;
                     }
                     let mut fallback = None;
@@ -683,7 +786,8 @@ impl Streaming {
                                 (logical_w, logical_h),
                                 safe,
                             );
-                            let scale = (self.settings.osc_scale as f32 / 100.0).clamp(0.6, 1.6);
+                            let scale =
+                                nightjar_policy::onscreen_pad::pad_scale(self.settings.osc_scale);
                             let fid = f.fingerID.0;
                             let deadzone = self.settings.deadzone.max(8);
                             let swap_face = self.settings.swap_face_buttons;
@@ -727,10 +831,7 @@ impl Streaming {
                         }
 
                         // 2. Mobile 6-mode touch engine (Trackpad, Touchpad, Direct, LocalCursor, MultiTouch, Off).
-                        let touch_cfg = super::mobile_runtime::MobileRuntime::touch_config(
-                            &self.settings,
-                            self.facts.touch,
-                        );
+                        let touch_cfg = self.mobile.touch_config(&self.settings, self.facts.touch);
                         if self.mobile.last_video_rect.is_none() {
                             let mut area = (0, 0);
                             SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
@@ -744,7 +845,7 @@ impl Streaming {
                             fallback = Some((rect, area));
                         }
                         let vp = self.mobile.video_viewport(fallback, (win_w, win_h));
-                        if self.settings.flip_screen {
+                        if self.flips_picture() {
                             flipped_touch = Some(self.mobile.flipped_touch(vp, f.x, f.y));
                         }
                         let (fx, fy) = flipped_touch.unwrap_or((f.x, f.y));
@@ -814,7 +915,24 @@ impl Streaming {
                             return;
                         }
                     }
-                    if !self.facts.touch {
+                    let followed;
+                    let event = if finger_taps::OFFERED && !self.curtain_down() {
+                        let mut size = (0, 0);
+                        SDL_GetWindowSize(window, &mut size.0, &mut size.1);
+                        let tap;
+                        (followed, tap) = self.touch.follow_taps(
+                            event,
+                            (size.0 as f32, size.1 as f32),
+                            finger_taps::actions(&self.settings),
+                        );
+                        if let Some(tap) = tap {
+                            self.finger_tapped(tap, goes_out);
+                        }
+                        &followed
+                    } else {
+                        event
+                    };
+                    if !goes_out || !self.facts.touch {
                         return;
                     }
                     if kind == SDL_EVENT_FINGER_DOWN {
@@ -885,8 +1003,11 @@ impl Streaming {
                         );
                         (rect, area)
                     });
+                    let mut surface = (0, 0);
+                    SDL_GetCurrentRenderOutputSize(renderer, &mut surface.0, &mut surface.1);
+                    let (rect, area) = self.mobile.picture_on_surface((rect, area), surface);
                     let mut flipped;
-                    let event = if self.settings.flip_screen
+                    let event = if self.flips_picture()
                         && cfg!(target_os = "ios")
                         && kind != SDL_EVENT_PEN_PROXIMITY_OUT
                     {
@@ -946,6 +1067,9 @@ impl Streaming {
                     if let Err(why) = pads.added(event.gdevice.which) {
                         self.show_toast(why.message());
                     }
+                    if self.audio_only() {
+                        return;
+                    }
                     if self.controller_audio_available() {
                         pads.auto_audio();
                     }
@@ -961,8 +1085,10 @@ impl Streaming {
                 SDL_EVENT_GAMEPAD_REMOVED => {
                     // Release simulated mouse/touchpad state under the input lock, then close the
                     // gamepad outside it so joining the Deck IMU worker cannot deadlock on `input`.
-                    self.session
-                        .input(|q| pads.release_mouse(event.gdevice.which, q));
+                    if !self.audio_only() {
+                        self.session
+                            .input(|q| pads.release_mouse(event.gdevice.which, q));
+                    }
                     let removed = pads.removed(event.gdevice.which);
                     if let Some(index) = removed
                         && self.sends_controllers()
@@ -1058,6 +1184,7 @@ impl Streaming {
                         Some(Action::Mouse(active)) => {
                             self.show_toast(menu_extras::mouse_toast(pads, active, true))
                         }
+                        Some(Action::Shortcut(combo)) => self.send_pad_shortcut(pads, combo),
                         None => {}
                     }
                 }
@@ -1128,14 +1255,57 @@ impl Streaming {
         self.send_absolute_position(self.pointer_map(window, renderer).reference(x, y));
     }
 
-    fn send_absolute_position(&mut self, sent: (i16, i16, i16, i16)) {
+    /// Whether a finger beside the PC keyboard goes to the PC: the keyboard holds the mouse and the
+    /// controller, but there is room for a finger next to it.
+    fn touches_beside_keyboard(&self) -> bool {
+        finger_taps::OFFERED
+            && self.virtual_keyboard_visible
+            && !self.menu_visible
+            && self.overlay_capture.pre_overlay_capture() == Some(true)
+    }
+
+    /// Leaves a finished tap to the app's next pass, after the PC took its touches back.
+    fn finger_tapped(&mut self, tap: nightjar_policy::finger_taps::Tap, goes_out: bool) {
+        use nightjar_policy::touch_modes::FingerTapAction;
+        // Whatever the system's setting says: it let this one through.
+        self.taps_kept = false;
+        let sends = matches!(
+            tap.action,
+            FingerTapAction::RightClick | FingerTapAction::Escape
+        );
+        if goes_out || !sends {
+            self.mobile.tapped_at = Some(tap.at);
+            self.mobile.pending_gestures.push(tap.action);
+        }
+    }
+
+    /// The right click of a finger tap or an Apple Pencil: where the fingers were, when a touch
+    /// screen says so and the PC's pointer follows positions.
+    pub fn right_click(&mut self, window: *mut SDL_Window, renderer: *mut SDL_Renderer) {
+        if let Some((x, y)) = self.mobile.tapped_at.take()
+            && self.absolute
+        {
+            self.absolute_position(x, y, window, renderer);
+        }
+        self.session.input(|q| {
+            for down in [true, false] {
+                let _ = q.send_mouse_button(mouse_button::RIGHT, down);
+            }
+        });
+    }
+
+    pub(super) fn send_absolute_position(&mut self, sent: (i16, i16, i16, i16)) {
         self.note_filter_positions();
         let (rx, ry, sw, sh) = sent;
         let queued = self
             .session
             .input(|q| q.send_mouse_position(rx, ry, sw, sh).is_ok());
-        if let Some(auto) = self.mouse_auto.as_mut().filter(|_| queued) {
-            let (x_norm, y_norm) = mouse_mode::sent_norm(sent);
+        if !queued {
+            return;
+        }
+        let (x_norm, y_norm) = mouse_mode::sent_norm(sent);
+        self.direct_motion.stick_goes_on_from((x_norm, y_norm));
+        if let Some(auto) = self.mouse_auto.as_mut() {
             auto.policy.note_sent(x_norm, y_norm);
         }
     }
@@ -1190,16 +1360,18 @@ impl Streaming {
                 code,
                 k.down,
                 self.direct_motion.is_sent_key_down(code),
-            ) && self.captured
-                && self.focused
-            {
+            ) {
+                self.lone_modifier = system_keys::lone_after_press(code, k.timestamp);
+                if !self.captured || !self.focused {
+                    return;
+                }
                 self.text_field.key_down(text_field::types(k.key, k.r#mod));
             }
             return;
         }
-        if self.plan.mic_only
+        if self.audio_only()
             && !(k.down
-                && mic_only_chord(crate::shortcuts_runtime::key_action(
+                && audio_only_chord(crate::shortcuts_runtime::key_action(
                     crate::shortcuts::Scope::Stream,
                     k.scancode,
                     k.r#mod,
@@ -1272,6 +1444,7 @@ impl Streaming {
                     }
                     // Where it cannot, as it always has.
                     self.absolute = !self.absolute;
+                    self.pointer_starts_at_pc();
                     let on = self.captured;
                     self.set_capture(window, false);
                     self.set_capture(window, on);
@@ -1280,6 +1453,10 @@ impl Streaming {
                     } else {
                         tr("Mouse: captured for games")
                     });
+                    return;
+                }
+                Some(Action::SystemKeys) if self.system_keys_offered() => {
+                    self.toggle_system_keys(window);
                     return;
                 }
                 // While automatic mouse mode runs: its mode locked, or automatic again. Otherwise
@@ -1382,7 +1559,20 @@ impl Streaming {
         ) {
             return;
         }
+        if !k.down
+            && system_keys::lone_after_press(code, 0).is_some()
+            // SAFETY: a live window.
+            && system_keys::masks_release(
+                !self.system_keys(),
+                self.lone_modifier,
+                unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 },
+                self.focus_gained_at,
+            )
+        {
+            self.mask_lone_modifier();
+        }
         if k.down {
+            self.lone_modifier = system_keys::lone_after_press(code, k.timestamp);
             self.keys_down.insert(code);
             self.text_field.key_down(text_field::types(k.key, k.r#mod));
         } else {
@@ -1410,6 +1600,24 @@ impl Streaming {
     }
 }
 
+/// Whether the microphone is muted as the computer is locked or unlocked, or as a stream begins
+/// during either. `before`: whether it was (`muted`) as the lock began, however often a stream
+/// hears of the same lock.
+pub(super) fn lock_mutes(before: &mut Option<bool>, locked: bool, muted: bool) -> bool {
+    if locked {
+        before.get_or_insert(muted);
+        true
+    } else {
+        before.take().unwrap_or(muted)
+    }
+}
+
+/// Whether the player has the microphone muted: what a reconnect starts with. During a lock that
+/// is what was `before` it, not the lock's own mute (`muted`).
+pub(super) fn muted_by_player(before: Option<bool>, muted: bool) -> bool {
+    before.unwrap_or(muted)
+}
+
 /// Whether audio output should be muted: a locked OS session always mutes (regardless of
 /// `mute_on_focus_loss`), while focus loss only mutes when `mute_on_focus_loss` is enabled.
 fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
@@ -1426,12 +1634,13 @@ fn only_the_apple_tv_remote_keeps_global_keyboard_events_local() {
 #[cfg(test)]
 mod mic_only_tests {
     use super::*;
+    use nightjar_core::input::packets::KEYPAD_ENTER;
 
     #[test]
-    fn microphone_only_keeps_only_the_chords_that_are_not_about_input() {
+    fn audio_only_keeps_only_the_chords_that_are_not_about_input() {
         use crate::shortcuts::Action;
         for kept in [Action::Disconnect, Action::Fullscreen, Action::Minimize] {
-            assert!(mic_only_chord(Some(kept)), "{kept:?}");
+            assert!(audio_only_chord(Some(kept)), "{kept:?}");
         }
         for dropped in [
             Action::Capture,
@@ -1440,10 +1649,36 @@ mod mic_only_tests {
             Action::SendClipboard,
             Action::StreamControls,
         ] {
-            assert!(!mic_only_chord(Some(dropped)), "{dropped:?}");
+            assert!(!audio_only_chord(Some(dropped)), "{dropped:?}");
         }
-        assert!(!mic_only_chord(None), "an ordinary key never goes");
-        assert!(mic_only_handles(SDL_EVENT_KEY_DOWN) && !mic_only_handles(SDL_EVENT_MOUSE_MOTION));
+        assert!(!audio_only_chord(None), "an ordinary key never goes");
+        assert!(
+            audio_only_handles(SDL_EVENT_KEY_DOWN) && !audio_only_handles(SDL_EVENT_MOUSE_MOTION)
+        );
+        assert!(
+            audio_only_handles(SDL_EVENT_GAMEPAD_ADDED)
+                && audio_only_handles(SDL_EVENT_GAMEPAD_REMOVED)
+                && audio_only_handles(SDL_EVENT_AUDIO_DEVICE_ADDED)
+                && audio_only_handles(SDL_EVENT_AUDIO_DEVICE_REMOVED),
+            "hotplug keeps the local controller list and audio routing current"
+        );
+    }
+
+    #[test]
+    fn audio_only_sends_no_controller_input_or_feedback_to_the_pc() {
+        let settings = crate::config::Settings {
+            controllers: true,
+            controller_audio: true,
+            ..Default::default()
+        };
+        for role in [AppRole::Stream, AppRole::InputOnly] {
+            assert!(!super::super::controls::sends_controllers_to_host(
+                true, &settings, role
+            ));
+            assert!(super::super::controls::sends_controllers_to_host(
+                false, &settings, role
+            ));
+        }
     }
 
     #[test]
@@ -1551,6 +1786,26 @@ mod mic_only_tests {
         let both = SDL_Keymod(SDL_KMOD_LGUI.0 | SDL_KMOD_LALT.0 | SDL_KMOD_RCTRL.0);
         let (a_scan, a_mod) = swap_macos_modifier_key(SDL_SCANCODE_A, both);
         assert_eq!((a_scan.0, a_mod.0), (SDL_SCANCODE_A.0, both.0));
+    }
+
+    #[test]
+    fn a_pen_the_pc_takes_as_a_pen_is_no_finger_too() {
+        assert!(synthetic_finger(SDL_PEN_TOUCHID, true));
+        assert!(
+            !synthetic_finger(SDL_PEN_TOUCHID, false),
+            "no pen on this PC: the finger stands in"
+        );
+        assert!(
+            !synthetic_finger(SDL_TouchID(7), true),
+            "a real finger beside the pen"
+        );
+    }
+
+    #[test]
+    fn keypad_enter_is_a_key_of_its_own() {
+        let key = |scancode| key_input(scancode, SDL_KMOD_NONE, false, false, false).unwrap();
+        assert_eq!(key(SDL_SCANCODE_RETURN).code, 0x0D);
+        assert_eq!(key(SDL_SCANCODE_KP_ENTER).code, KEYPAD_ENTER);
     }
 
     #[test]
@@ -1695,6 +1950,39 @@ mod mic_only_tests {
                 flags: 0
             })
         );
+    }
+
+    #[test]
+    fn a_lock_mutes_the_microphone_and_an_unlock_leaves_it_as_it_was() {
+        for was in [false, true] {
+            let mut before = None;
+            assert!(lock_mutes(&mut before, true, was));
+            // Told again, as split screen's other side starts during the lock.
+            assert!(lock_mutes(&mut before, true, true));
+            assert_eq!(lock_mutes(&mut before, false, true), was);
+            assert_eq!(before, None, "for the next lock");
+            // An unlock it was not locked for, as the lock ended just before the stream began.
+            assert_eq!(lock_mutes(&mut before, false, was), was);
+        }
+    }
+
+    /// A stream that drops during a lock and comes back during it: silent, and after the unlock as
+    /// the player had it, however often it drops.
+    #[test]
+    fn a_reconnect_during_a_lock_stays_muted_and_unlocks_as_the_player_had_it() {
+        for was in [false, true] {
+            let mut before = None;
+            let mut muted = lock_mutes(&mut before, true, was);
+            for _ in 0..2 {
+                let plan = muted_by_player(before.take(), muted);
+                assert_eq!(plan, was, "the lock's mute is not the player's");
+                muted = lock_mutes(&mut before, true, plan);
+                assert!(muted, "the microphone stays closed");
+            }
+            assert_eq!(lock_mutes(&mut before, false, muted), was);
+        }
+        assert!(muted_by_player(None, true));
+        assert!(!muted_by_player(None, false));
     }
 
     #[test]

@@ -4,9 +4,9 @@
 use std::ops::RangeInclusive;
 
 /// Total Android settings rows documented in `settings.toml`.
-pub const ANDROID_SETTING_COUNT: usize = 220;
+pub const ANDROID_SETTING_COUNT: usize = 235;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
-pub const DESKTOP_SETTING_COUNT: usize = 178;
+pub const DESKTOP_SETTING_COUNT: usize = 203;
 
 /// Default Hold Guide to open the Control Center duration in milliseconds.
 pub const DEFAULT_GUIDE_MENU_HOLD_MS: u32 = 1000;
@@ -29,9 +29,17 @@ pub const DISPLAY_SCALES: [u32; 13] = [
     500,
 ];
 /// Desktop launcher UI zoom steps in percent (0 is Auto).
-pub const UI_ZOOM_STEPS: [u32; 7] = [85, 100, 115, 130, 150, 200, 250];
+pub const UI_ZOOM_STEPS: [u32; 9] = [85, 100, 115, 130, 150, 200, 250, 300, 400];
 /// Control Center scale steps in percent (0 is Auto / follows UI scale).
-pub const CONTROL_CENTER_SCALE_STEPS: [u32; 6] = [75, 85, 100, 115, 130, 150];
+pub const CONTROL_CENTER_SCALE_STEPS: [u32; 7] = [65, 75, 85, 100, 115, 130, 150];
+/// What Auto's Control Center is on a computer, in percent of Interface scale.
+pub const CONTROL_CENTER_AUTOMATIC: u32 = 80;
+/// Overlay size steps in percent of the performance overlay's full text size (0 is Automatic).
+pub const OVERLAY_SIZE_STEPS: [u32; 8] = [50, 65, 75, 85, 100, 115, 130, 150];
+/// What Automatic's Overlay size is, in percent.
+pub const OVERLAY_SIZE_AUTOMATIC: u32 = 85;
+/// The same on a computer's screen that draws small text finely, such as 4K at 200 %.
+pub const OVERLAY_SIZE_AUTOMATIC_DENSE: u32 = 75;
 /// Fixed video FEC percentages offered in settings.
 pub const ERROR_CORRECTION_PERCENTAGES: [u8; 4] = [10, 20, 30, 50];
 /// Default decode unit queue bound in frames.
@@ -74,6 +82,7 @@ pub struct SharedSetting {
 /// Retired Android preference keys.
 pub const ANDROID_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "checkbox_gl_render", replacement: "checkbox_vulkan_render" },
+    RetiredKey { key: "performance_overlay_opacity", replacement: "performance_overlay_panel_opacity" },
     RetiredKey { key: "checkbox_auto_bitrate", replacement: "adaptive_bitrate" },
     RetiredKey { key: "adaptive_bitrate", replacement: "lower_bitrate" },
     RetiredKey { key: "checkbox_rate_change_bitrate", replacement: "lower_bitrate" },
@@ -104,6 +113,7 @@ pub const ANDROID_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "checkbox_enable_post_stream_toast", replacement: "" },
     RetiredKey { key: "checkbox_drop_late_frames", replacement: "" },
     RetiredKey { key: "checkbox_host_frame_times", replacement: "" },
+    RetiredKey { key: "checkbox_vulkan_front_buffer", replacement: "list_direct_to_screen" },
     RetiredKey { key: "checkbox_immediate_release", replacement: "list_low_latency_release_mode" },
     RetiredKey { key: "checkbox_fast_vsync", replacement: "list_low_latency_release_mode" },
     RetiredKey { key: "checkbox_real_vrr", replacement: "checkbox_vrr" },
@@ -129,6 +139,7 @@ pub const DESKTOP_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "adaptive_bitrate", replacement: "lower_bitrate" },
     RetiredKey { key: "client_hint_bitrate", replacement: "lower_bitrate" },
     RetiredKey { key: "keep_bitrate", replacement: "lower_bitrate" },
+    RetiredKey { key: "native_decoders", replacement: "native_decoding" },
     RetiredKey { key: "software_slices", replacement: "" },
     RetiredKey { key: "pyrowave_async_compute", replacement: "" },
     RetiredKey { key: "link_probe", replacement: "" },
@@ -157,10 +168,12 @@ pub const DESKTOP_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "real_vrr_default_on", replacement: "" },
     RetiredKey { key: "kept_settings_checked", replacement: "" },
     RetiredKey { key: "ui_zoom_auto_migrated", replacement: "settings_version" },
+    RetiredKey { key: "overlay_opacity", replacement: "overlay_panel_opacity" },
 ];
 
 /// Renamed Android preference keys `(old, new)`.
 pub const ANDROID_RENAMED_KEYS: &[(&str, &str)] = &[
+    ("performance_overlay_opacity", "performance_overlay_panel_opacity"),
     ("checkbox_auto_bitrate", "adaptive_bitrate"),
 ];
 
@@ -185,12 +198,6 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "global",
     },
     SharedSetting {
-        android_key: "checkbox_console_home",
-        desktop_key: "console_home",
-        tier: "main",
-        scope: "global",
-    },
-    SharedSetting {
         android_key: "list_resolution",
         desktop_key: "width",
         tier: "main",
@@ -204,12 +211,6 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "layer",
     },
     SharedSetting {
-        android_key: "lower_bitrate",
-        desktop_key: "lower_bitrate",
-        tier: "more",
-        scope: "global",
-    },
-    SharedSetting {
         android_key: "list_mobile_bitrate_kbps",
         desktop_key: "mobile_bitrate_kbps",
         tier: "more",
@@ -218,7 +219,7 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "video_format",
         desktop_key: "codec",
-        tier: "more",
+        tier: "main",
         scope: "layer",
     },
     SharedSetting {
@@ -249,13 +250,13 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         android_key: "checkbox_enable_sdr_10bit",
         desktop_key: "sdr_10bit",
         tier: "more",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "checkbox_frame_warp",
         desktop_key: "frame_warp",
         tier: "more",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "checkbox_motion_cover",
@@ -264,22 +265,28 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "global",
     },
     SharedSetting {
+        android_key: "list_frame_generation",
+        desktop_key: "frame_generation",
+        tier: "more",
+        scope: "layer",
+    },
+    SharedSetting {
         android_key: "list_rtx_hdr",
         desktop_key: "rtx_hdr",
         tier: "more",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "list_rtx_video",
         desktop_key: "rtx_video",
         tier: "more",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "adaptive_quality_mode",
         desktop_key: "adaptive_quality",
         tier: "more",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "adaptive_quality_min_resolution",
@@ -370,7 +377,7 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         android_key: "touch_mode",
         desktop_key: "touch_mode",
         tier: "main",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "checkbox_absolute_mouse_mode",
@@ -388,7 +395,7 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         android_key: "checkbox_show_onscreen_controls",
         desktop_key: "show_onscreen_controls",
         tier: "main",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "checkbox_keyboard_follows_text_fields",
@@ -417,7 +424,7 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "seekbar_deadzone",
         desktop_key: "deadzone",
-        tier: "main",
+        tier: "more",
         scope: "global",
     },
     SharedSetting {
@@ -429,7 +436,7 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "seekbar_trigger_deadzone",
         desktop_key: "trigger_deadzone",
-        tier: "main",
+        tier: "more",
         scope: "global",
     },
     SharedSetting {
@@ -441,6 +448,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_gamepad_motion_fallback",
         desktop_key: "gamepad_motion_fallback",
+        tier: "more",
+        scope: "layer",
+    },
+    SharedSetting {
+        android_key: "list_gyro_button",
+        desktop_key: "gyro_button",
         tier: "more",
         scope: "global",
     },
@@ -465,6 +478,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "gamepad_radial_wheel",
         desktop_key: "gamepad_radial_wheel",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "radial_wheel_places",
+        desktop_key: "radial_wheel_slots",
         tier: "more",
         scope: "global",
     },
@@ -577,6 +596,24 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "global",
     },
     SharedSetting {
+        android_key: "checkbox_pc_keyboard_function_keys",
+        desktop_key: "pc_keyboard_function_keys",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "checkbox_pc_keyboard_number_row",
+        desktop_key: "pc_keyboard_number_row",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "checkbox_pc_keyboard_navigation_keys",
+        desktop_key: "pc_keyboard_navigation_keys",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
         android_key: "list_osc_stick_mode",
         desktop_key: "osc_stick_mode",
         tier: "more",
@@ -619,8 +656,20 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "global",
     },
     SharedSetting {
+        android_key: "checkbox_usb_auto_forwarding",
+        desktop_key: "usb_auto_forwarding",
+        tier: "more",
+        scope: "layer",
+    },
+    SharedSetting {
         android_key: "list_audio_config",
         desktop_key: "audio",
+        tier: "main",
+        scope: "layer",
+    },
+    SharedSetting {
+        android_key: "checkbox_spatial_sound",
+        desktop_key: "spatial_sound",
         tier: "main",
         scope: "global",
     },
@@ -676,7 +725,7 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         android_key: "checkbox_mute_audio",
         desktop_key: "mute_audio",
         tier: "more",
-        scope: "global",
+        scope: "layer",
     },
     SharedSetting {
         android_key: "checkbox_mute_on_focus_loss",
@@ -687,6 +736,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_audio_passthrough",
         desktop_key: "audio_passthrough",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "list_sound_buffer",
+        desktop_key: "sound_buffer",
         tier: "more",
         scope: "global",
     },
@@ -723,13 +778,19 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "performance_overlay_position",
         desktop_key: "overlay_position",
-        tier: "main",
+        tier: "more",
         scope: "global",
     },
     SharedSetting {
-        android_key: "performance_overlay_opacity",
-        desktop_key: "overlay_opacity",
-        tier: "main",
+        android_key: "performance_overlay_size",
+        desktop_key: "overlay_size",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "performance_overlay_panel_opacity",
+        desktop_key: "overlay_panel_opacity",
+        tier: "more",
         scope: "global",
     },
     SharedSetting {
@@ -765,6 +826,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_internet_play",
         desktop_key: "internet_play",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "checkbox_wake_relay",
+        desktop_key: "wake_relay",
         tier: "more",
         scope: "global",
     },
@@ -830,6 +897,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         scope: "global",
     },
     SharedSetting {
+        android_key: "checkbox_games_outside",
+        desktop_key: "games_outside",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
         android_key: "checkbox_check_updates",
         desktop_key: "check_updates",
         tier: "more",
@@ -844,6 +917,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_home_artwork",
         desktop_key: "home_artwork",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "stream_tips",
+        desktop_key: "stream_tips",
         tier: "more",
         scope: "global",
     },
@@ -877,6 +956,341 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
         tier: "main",
         scope: "global",
     },
+];
+
+/// Words a settings search ignores as long as another word is left.
+pub const SEARCH_FILLER: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "are",
+    "at",
+    "be",
+    "can",
+    "change",
+    "do",
+    "does",
+    "for",
+    "from",
+    "get",
+    "how",
+    "i",
+    "in",
+    "into",
+    "is",
+    "it",
+    "make",
+    "me",
+    "my",
+    "no",
+    "not",
+    "of",
+    "off",
+    "on",
+    "or",
+    "please",
+    "set",
+    "setting",
+    "settings",
+    "so",
+    "that",
+    "the",
+    "to",
+    "too",
+    "turn",
+    "use",
+    "when",
+    "why",
+    "with",
+    "without",
+];
+
+/// What people type for an Android setting, by preference key.
+pub const ANDROID_SEARCH_WORDS: &[(&str, &[&str])] = &[
+    ("simple_smoothness", &["stutter", "judder", "input lag", "latency", "vsync"]),
+    ("simple_picture", &["blurry", "blocky picture", "compression"]),
+    ("list_resolution", &["4k", "1440p", "1080p", "ultrawide", "wrong resolution", "aspect ratio"]),
+    ("list_fps", &["120 fps", "60 fps", "120 hz", "144 hz"]),
+    (
+        "seekbar_bitrate_kbps",
+        &["blocky picture", "blurry", "bandwidth", "mbps", "automatic bitrate", "adaptive bitrate"],
+    ),
+    ("list_mobile_bitrate_kbps", &["data usage", "5g", "lte", "cellular", "roaming"]),
+    ("video_format", &["h265", "h264", "hevc", "av1", "pyrowave"]),
+    (
+        "hdr_calibration",
+        &["hdr too dark", "washed out colors", "nits", "brightness", "tone mapping"],
+    ),
+    ("checkbox_hdr_max_brightness", &["hdr too dark", "dim screen"]),
+    ("sharp_color", &["blurry text", "chroma", "yuv444", "remote desktop", "text clarity"]),
+    ("checkbox_enable_sdr_10bit", &["banding", "gradient", "stripes in the sky", "10 bit"]),
+    ("list_frame_generation", &["frame gen", "interpolation", "fluid motion", "generated frames"]),
+    ("checkbox_thermal_protection", &["overheating", "hot phone", "throttling"]),
+    (
+        "video_scaling",
+        &["black bars", "stretch", "letterbox", "crop", "aspect ratio", "fill screen"],
+    ),
+    ("stream_orientation", &["portrait", "landscape", "rotate screen"]),
+    ("checkbox_vrr", &["gsync", "freesync", "screen tearing", "adaptive sync"]),
+    (
+        "frame_pacing",
+        &["vsync", "input lag", "stutter", "screen tearing", "judder", "lowest latency"],
+    ),
+    ("checkbox_reduce_refresh_rate", &["battery life", "power saving", "60 hz"]),
+    ("upscaling_mode", &["fsr", "sharpen image", "super resolution", "sgsr"]),
+    ("upscaling_sharpness", &["sharpen image", "cas", "soft picture"]),
+    (
+        "checkbox_full_range",
+        &["washed out colors", "crushed blacks", "grey blacks", "limited range"],
+    ),
+    (
+        "host_display_location",
+        &[
+            "turn off monitor",
+            "black screen on pc",
+            "virtual display",
+            "headless",
+            "dummy plug",
+            "privacy",
+        ],
+    ),
+    ("seekbar_virtual_display_scale", &["supersampling", "downscaling", "render scale"]),
+    ("list_virtual_display_dpi", &["small text", "dpi", "windows scaling", "text size"]),
+    ("touch_mode", &["touchscreen", "direct touch", "trackpad"]),
+    (
+        "checkbox_absolute_mouse_mode",
+        &["relative mouse", "captured mouse", "mouse stuck", "camera spins", "remote desktop"],
+    ),
+    ("controllers", &["gamepad", "multiplayer", "second player", "local coop"]),
+    ("controller_button_mapping", &["remap", "rebind", "back buttons", "paddles", "swap buttons"]),
+    ("controller_test", &["controller not working", "button test"]),
+    (
+        "checkbox_show_onscreen_controls",
+        &["virtual gamepad", "touch controls", "virtual controller", "onscreen buttons"],
+    ),
+    ("checkbox_keyboard_follows_text_fields", &["soft keyboard", "virtual keyboard", "typing"]),
+    ("checkbox_clipboard_sync", &["copy paste", "shared clipboard", "ctrl v"]),
+    (
+        "checkbox_flip_face_buttons",
+        &["swap a and b", "wrong buttons", "xy swapped", "switch controller"],
+    ),
+    (
+        "list_gamepad_quit_combo",
+        &["quit stream", "leave game", "disconnect", "close stream", "button combo"],
+    ),
+    ("seekbar_deadzone", &["stick drift", "deadzone", "joystick"]),
+    ("controller_stick_calibration", &["stick drift", "joystick"]),
+    ("checkbox_gamepad_motion_sensors", &["gyro", "motion aim", "gyroscope", "tilt"]),
+    ("checkbox_gamepad_motion_fallback", &["phone gyro", "tilt", "motion aim", "gyroscope"]),
+    ("gyro_mapping_profiles", &["gyro", "motion aim"]),
+    ("list_rumble_feel", &["rumble", "haptics", "force feedback"]),
+    ("checkbox_mouse_emulation", &["controller as mouse", "mouse with stick", "virtual mouse"]),
+    ("checkbox_gamepad_touchpad_as_mouse", &["controller as mouse", "ps5 touchpad"]),
+    (
+        "list_emulated_controller",
+        &["ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"],
+    ),
+    ("list_gamepad_menu_combo", &["button combo"]),
+    ("controller_shortcut_combos", &["button combo", "key combo", "windows key"]),
+    ("list_guide_menu_hold", &["button combo", "ps button"]),
+    ("seekbar_mouse_speed", &["mouse sensitivity", "cursor speed", "pointer speed", "dpi"]),
+    ("checkbox_local_mouse_cursor", &["mouse lag", "invisible cursor", "two cursors"]),
+    ("checkbox_pinch_to_zoom", &["magnify", "small text", "zoom in"]),
+    ("stream_hotkeys", &["quit stream", "shortcuts", "key combo"]),
+    ("checkbox_capture_system_keys", &["alt tab", "windows key", "super key", "keyboard grab"]),
+    ("list_work_shortcut_mode", &["alt tab", "ctrl c"]),
+    ("checkbox_usb_dualsense", &["ps5 controller", "adaptive triggers", "wired controller"]),
+    (
+        "checkbox_usb_dualsense_haptics",
+        &["ps5 controller", "adaptive triggers", "controller speaker"],
+    ),
+    (
+        "checkbox_usb_forwarding",
+        &["steering wheel", "racing wheel", "flight stick", "usb passthrough"],
+    ),
+    ("checkbox_usb_auto_forwarding", &["auto attach"]),
+    ("list_audio_config", &["surround sound", "5.1", "7.1", "stereo", "home theater"]),
+    (
+        "checkbox_spatial_sound",
+        &["3d sound", "3d audio", "head tracking", "virtual surround", "airpods", "galaxy buds"],
+    ),
+    ("checkbox_host_audio", &["no sound on pc", "mute pc", "pc speakers", "sound on both"]),
+    ("checkbox_enable_mic", &["voice chat", "headset", "discord", "talk"]),
+    ("checkbox_sound_as_media", &["bluetooth", "earbuds", "sound quality", "le audio"]),
+    ("list_mic_echo_cancel", &["hear myself", "feedback"]),
+    ("checkbox_mic_noise_suppression", &["background noise", "fan noise", "keyboard noise"]),
+    ("audio_output_device", &["headphones", "speakers", "wrong speaker", "bluetooth audio"]),
+    ("checkbox_audio_passthrough", &["dolby", "dts", "atmos", "av receiver", "soundbar"]),
+    ("list_sound_buffer", &["sound buffer", "crackle", "stutter", "audio delay"]),
+    ("checkbox_enable_perf_overlay", &["fps counter", "ping", "stats", "latency", "frame time"]),
+    ("performance_overlay_size", &["smaller overlay", "overlay too large", "text size"]),
+    (
+        "performance_overlay_panel_opacity",
+        &["solid overlay", "transparent overlay", "game shines through"],
+    ),
+    ("checkbox_auto_reconnect", &["wifi drops", "connection lost", "disconnects"]),
+    ("network_tests", &["speed test", "wifi speed", "ping", "lag"]),
+    ("checkbox_client_roaming", &["mesh wifi", "switch wifi", "access point"]),
+    ("list_network_grace", &["wifi drops", "connection lost", "disconnects"]),
+    ("jumbo_frames", &["mtu", "packet size"]),
+    ("checkbox_wifi_keepawake", &["wifi drops", "lag spikes", "power saving"]),
+    (
+        "checkbox_internet_play",
+        &["away from home", "remote access", "vpn", "port forwarding", "outside network"],
+    ),
+    ("private_networks", &["tailscale", "zerotier", "vpn", "subnet routes"]),
+    ("checkbox_wake_relay", &["relay", "wake from away"]),
+    (
+        "checkbox_wake_on_lan",
+        &["wake up pc", "turn on pc", "magic packet", "start computer", "sleeping pc"],
+    ),
+    (
+        "checkbox_dual_screen",
+        &["second monitor", "multi monitor", "two displays", "extended desktop"],
+    ),
+    ("checkbox_enable_pip", &["small window", "pip", "multitasking"]),
+    ("checkbox_input_only_any_host", &["controller only", "no video", "remote control"]),
+    ("theme", &["dark mode", "light mode", "oled black", "colors"]),
+    ("list_open_on_start", &["autostart", "skip home", "open game directly", "console mode"]),
+    ("pin_lock", &["password", "parental control", "kids", "child lock"]),
+    ("backup_and_sync", &["export settings", "new phone", "import"]),
+    ("list_ui_scale", &["small text", "font size", "text size", "bigger"]),
+    ("list_reduce_motion", &["animations", "motion sickness"]),
+    ("gpu_driver", &["turnip", "adreno", "mesa"]),
+    ("list_direct_to_screen", &["front buffer", "tearing"]),
+    ("list_fec_choice", &["packet loss", "glitches", "artifacts", "lost packets"]),
+    ("latency_benchmark", &["input lag", "measure delay"]),
+];
+
+/// What people type for a desktop row, by its first key or action name.
+pub const DESKTOP_SEARCH_WORDS: &[(&str, &[&str])] = &[
+    ("width", &["4k", "1440p", "1080p", "ultrawide", "wrong resolution", "aspect ratio"]),
+    ("fps", &["120 fps", "60 fps", "120 hz", "144 hz"]),
+    (
+        "bitrate_kbps",
+        &["blocky picture", "blurry", "bandwidth", "mbps", "automatic bitrate", "adaptive bitrate"],
+    ),
+    ("codec", &["h265", "h264", "hevc", "av1", "pyrowave"]),
+    ("prefer_yuv444", &["blurry text", "chroma", "yuv444", "remote desktop", "text clarity"]),
+    ("sdr_10bit", &["banding", "gradient", "stripes in the sky", "10 bit"]),
+    ("audio", &["surround sound", "5.1", "7.1", "stereo", "home theater"]),
+    ("audio_output_device", &["headphones", "speakers", "wrong speaker", "bluetooth audio"]),
+    (
+        "spatial_sound",
+        &["3d sound", "3d audio", "head tracking", "virtual surround", "airpods", "galaxy buds"],
+    ),
+    ("play_audio_on_host", &["no sound on pc", "mute pc", "pc speakers", "sound on both"]),
+    ("audio_passthrough", &["dolby", "dts", "atmos", "av receiver", "soundbar"]),
+    ("sound_buffer", &["sound buffer", "crackle", "stutter", "audio delay"]),
+    ("window_mode", &["full screen", "borderless", "exclusive fullscreen", "windowed"]),
+    (
+        "video_scaling",
+        &["black bars", "stretch", "letterbox", "crop", "aspect ratio", "fill screen"],
+    ),
+    ("vrr", &["gsync", "freesync", "screen tearing", "adaptive sync"]),
+    ("vsync", &["vsync", "screen tearing", "input lag", "torn picture"]),
+    ("frame_pacing", &["input lag", "stutter", "judder", "lowest latency"]),
+    ("overlay", &["fps counter", "ping", "stats", "latency", "frame time"]),
+    ("overlay_size", &["smaller overlay", "overlay too large", "text size"]),
+    ("overlay_panel_opacity", &["solid overlay", "transparent overlay", "game shines through"]),
+    (
+        "mouse_mode",
+        &["relative mouse", "captured mouse", "mouse stuck", "camera spins", "remote desktop"],
+    ),
+    ("right_drag_camera", &["right click", "relative mouse", "camera"]),
+    ("mouse_speed", &["mouse sensitivity", "cursor speed", "pointer speed", "dpi"]),
+    ("exclusive_trackpad", &["trackpad", "mission control", "swipe"]),
+    ("swap_macos_modifiers", &["cmd key", "command key"]),
+    ("shift_wheel_vertical", &["shift scroll", "horizontal scroll", "scroll wheel"]),
+    ("raw_mouse", &["pointer acceleration", "mouse acceleration", "raw mouse", "raw input"]),
+    ("capture_system_keys", &["alt tab", "windows key", "super key", "keyboard grab"]),
+    ("controllers", &["gamepad", "multiplayer", "second player", "local coop"]),
+    (
+        "emulated_controller",
+        &["ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"],
+    ),
+    ("siri_remote_pointer", &["siri remote", "remote mouse", "apple tv remote", "trackpad"]),
+    ("swap_face_buttons", &["swap a and b", "wrong buttons", "xy swapped", "switch controller"]),
+    ("controller_motion", &["gyro", "motion aim", "gyroscope", "tilt"]),
+    ("controller_audio", &["ps5 controller", "adaptive triggers", "controller speaker"]),
+    ("guide_hold_ms", &["button combo", "ps button"]),
+    (
+        "gamepad_quit_combo",
+        &["quit stream", "leave game", "disconnect", "close stream", "button combo"],
+    ),
+    ("gamepad_menu_combo", &["button combo"]),
+    ("controller_mouse", &["controller as mouse", "mouse with stick", "virtual mouse"]),
+    ("gamepad_touchpad_as_mouse", &["controller as mouse", "ps5 touchpad"]),
+    ("deadzone", &["stick drift", "deadzone", "joystick"]),
+    ("rumble_feel", &["rumble", "haptics", "force feedback"]),
+    ("background_controllers", &["alt tab", "unfocused window"]),
+    ("decoder", &["hardware decoding", "software decoding", "gpu decoding"]),
+    ("renderer", &["vulkan", "directx", "d3d11", "metal"]),
+    ("graphics_card", &["gpu", "integrated graphics", "dedicated gpu", "laptop graphics"]),
+    ("amd_low_latency_decode", &["amd", "battery", "power", "lowlatencydec", "vcn"]),
+    ("microphone", &["voice chat", "headset", "discord", "talk"]),
+    ("mic_echo_cancel", &["hear myself", "feedback"]),
+    ("mic_noise_suppression", &["background noise", "fan noise", "keyboard noise"]),
+    ("cursor_shapes", &["mouse lag", "invisible cursor", "two cursors"]),
+    ("network_grace_ms", &["wifi drops", "connection lost", "disconnects"]),
+    ("client_command_start", &["start command", "run before launch"]),
+    ("client_command_end", &["end command", "run after stream"]),
+    ("client_command_wait", &["wait for command"]),
+    ("client_roaming", &["mesh wifi", "switch wifi", "access point"]),
+    ("jumbo_frames", &["mtu", "packet size"]),
+    ("wifi_keepawake", &["wifi drops", "lag spikes", "power saving"]),
+    (
+        "internet_play",
+        &["away from home", "remote access", "vpn", "port forwarding", "outside network"],
+    ),
+    ("wake_on_lan", &["wake up pc", "turn on pc", "magic packet", "start computer", "sleeping pc"]),
+    ("usb_forwarding", &["steering wheel", "racing wheel", "flight stick", "usb passthrough"]),
+    ("usb_auto_forwarding", &["auto attach"]),
+    ("clipboard_sync", &["copy paste", "shared clipboard", "ctrl v"]),
+    ("keyboard_follows_text_fields", &["soft keyboard", "virtual keyboard", "typing"]),
+    ("dual_screen", &["second monitor", "multi monitor", "two displays", "extended desktop"]),
+    ("auto_reconnect", &["wifi drops", "connection lost", "disconnects"]),
+    ("virtual_display_scale", &["supersampling", "downscaling", "render scale"]),
+    ("virtual_display_dpi", &["small text", "dpi", "windows scaling", "text size"]),
+    (
+        "host_display",
+        &[
+            "turn off monitor",
+            "black screen on pc",
+            "virtual display",
+            "headless",
+            "dummy plug",
+            "privacy",
+        ],
+    ),
+    ("error_correction", &["packet loss", "glitches", "artifacts", "lost packets"]),
+    ("full_range", &["washed out colors", "crushed blacks", "grey blacks", "limited range"]),
+    ("upscaling", &["fsr", "sharpen image", "super resolution", "sgsr"]),
+    ("upscale_sharpness", &["sharpen image", "cas", "soft picture"]),
+    ("frame_generation", &["frame gen", "interpolation", "fluid motion", "generated frames"]),
+    ("open_on_start", &["autostart", "skip home", "open game directly", "console mode"]),
+    ("simple_smoothness", &["stutter", "judder", "input lag", "latency", "vsync"]),
+    ("simple_picture", &["blurry", "blocky picture", "compression"]),
+    ("input_only_any_host", &["controller only", "no video", "remote control"]),
+    ("ui_zoom", &["small text", "font size", "text size", "bigger"]),
+    ("theme", &["dark mode", "light mode", "oled black", "colors"]),
+    ("reduce_motion", &["animations", "motion sickness"]),
+    ("wake_relay", &["relay", "wake from away"]),
+    ("minimize_to_tray", &["background", "close to tray"]),
+    ("pointer_region_lock", &["mouse leaves window", "second monitor", "confine cursor"]),
+    ("touch_mode", &["touchscreen", "direct touch", "trackpad"]),
+    ("pinch_to_zoom", &["magnify", "small text", "zoom in"]),
+    (
+        "show_onscreen_controls",
+        &["virtual gamepad", "touch controls", "virtual controller", "onscreen buttons"],
+    ),
+    ("stream_orientation", &["portrait", "landscape", "rotate screen"]),
+    ("mobile_bitrate_kbps", &["data usage", "5g", "lte", "cellular", "roaming"]),
+    ("hdr_max_brightness", &["hdr too dark", "dim screen"]),
+    ("gamepad_motion_fallback", &["phone gyro", "tilt", "motion aim", "gyroscope"]),
+    ("work_shortcut_mode", &["alt tab", "ctrl c"]),
+    ("mcp_computer_use_enabled", &["ai agent", "claude"]),
+    ("sign_in", &["start with windows", "autostart", "startup", "run at boot"]),
 ];
 
 /// Returns whether `key` is a retired Android preference key.

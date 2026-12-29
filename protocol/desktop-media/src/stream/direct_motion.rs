@@ -32,18 +32,25 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
+use nightjar_core::input::packets::mouse_button;
 use nightjar_core::input::queue::{FAST_MOUSE_FLOOR, InputQueue};
 use nightjar_core::session::InputHandle;
+use nightjar_policy::controller::pad_shortcut::Combo;
+use nightjar_policy::stick_pointer::StickPointer;
 use sdl3_sys::everything::*;
 
 #[cfg(any(target_os = "linux", test))]
 mod input_thread;
+#[cfg(target_os = "macos")]
+mod raw_mouse;
 mod waits;
 
 use super::input::{KeyInput, key_input, mouse_button_code, send_wheel};
 use super::mouse_mode::PointerMap;
 use crate::gamepad::{Action, Gamepads};
-pub(super) use waits::{delay_ns, reads_input};
+pub(super) use waits::delay_ns;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+pub(super) use waits::reads_input;
 
 /// Marks a click or wheel event that motion waits behind until the main loop has sent it.
 const ORDERED: u32 = 0x4E4A_4D4F;
@@ -56,6 +63,17 @@ const QUEUED_PAD: u32 = 0x4E4A_5150;
 /// Marks a window focus/visibility barrier (focus lost, minimized, hidden): holds both motion
 /// (`ordered`) and keys/clicks/controllers (`queued`) until the main loop processes it.
 const BARRIER: u32 = 0x4E4A_4252;
+/// SDL motion already waiting at a camera-mode switch. It predates both
+/// raw activation and any pointer warp made by that switch.
+pub(super) const PRESERVED_MOTION: u32 = 0x4E4A_4243;
+/// The same ordering guarantee for motion originally recorded in relative
+/// mode. Another release in this batch needs to apply its deltas again.
+pub(super) const REBASED_MOTION: u32 = 0x4E4A_524D;
+
+pub(super) fn preserved_motion(m: &SDL_MouseMotionEvent) -> bool {
+    matches!(m.reserved, PRESERVED_MOTION | REBASED_MOTION)
+}
+
 /// Marks a key, click, wheel turn or pointer position the filter sent: the main loop keeps its
 /// state, sends nothing.
 const SENT: u32 = 0x4E4A_534E;
@@ -69,11 +87,18 @@ const ACTED: u32 = 0x4E4A_4100;
 /// Positions kept for automatic mouse mode between two passes of the main loop: more than any mouse
 /// moves in one present.
 const SENT_POSITIONS: usize = 256;
-const ACTIONS: [Action; 4] = [
+const ACTIONS: [Action; 4 + Combo::ALL.len()] = [
     Action::Quit,
     Action::Menu,
     Action::Mouse(false),
     Action::Mouse(true),
+    Action::Shortcut(Combo::X),
+    Action::Shortcut(Combo::B),
+    Action::Shortcut(Combo::A),
+    Action::Shortcut(Combo::Up),
+    Action::Shortcut(Combo::Down),
+    Action::Shortcut(Combo::Left),
+    Action::Shortcut(Combo::Right),
 ];
 /// How often controllers are read while the main loop waits in the present: 1 ms (1000 Hz) while
 /// the controller is actively producing input or held, relaxing to 4 ms (250 Hz) once idle for a second.
@@ -348,6 +373,10 @@ pub struct Rules {
     pub pads: bool,
     /// Window owns input focus: local controller chords and Start-hold mouse toggle may act.
     pub pads_local_actions: bool,
+    /// A controller's stick may move this device's pointer (`Streaming::stick_may_point`).
+    pub stick_points: bool,
+    /// Keep a camera drag's edges and the motion behind each on the main loop.
+    pub right_drag: bool,
 }
 
 /// The settings that map a key.
@@ -362,6 +391,8 @@ pub struct KeyRules {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClickRules {
     pub nav_buttons: bool,
+    /// A Mac's wheel stays vertical while Shift is held (the setting of that name).
+    pub shift_wheel_vertical: bool,
     /// Desktop pointer mode: where the picture is, so the pointer's positions leave from the
     /// filter as well. None with a relative pointer, whose motion always does.
     pub(super) pointer: Option<PointerMap>,
@@ -381,6 +412,8 @@ struct Frozen {
 struct SentDown {
     keys: HashSet<u16>,
     buttons: HashSet<u8>,
+    physical_left: bool,
+    remote_left: bool,
 }
 
 /// The main loop's controllers on loan.
@@ -396,29 +429,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// How close a queued `SDL_EVENT_MOUSE_MOTION` must land to an SC26 `SDL_WarpMouseInWindow`
-/// target (in window coordinates) to be consumed as its own warp echo (`nightjar#418`).
-pub const SC26_WARP_ECHO_SLOP: f32 = 1.5;
+/// How close a queued `SDL_EVENT_MOUSE_MOTION` must land to an `SDL_WarpMouseInWindow` target (in
+/// window coordinates) to be consumed as its own warp echo (`nightjar#418`).
+pub const WARP_ECHO_SLOP: f32 = 1.5;
 
-/// Maximum time a recorded SC26 warp waits for an SDL motion echo before expiring cleanly on
-/// platforms that do not synthesize `SDL_EVENT_MOUSE_MOTION` for `SDL_WarpMouseInWindow`.
-pub const SC26_WARP_ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Maximum time a recorded warp waits for its motion echo before expiring cleanly on platforms
+/// that do not synthesize `SDL_EVENT_MOUSE_MOTION` for `SDL_WarpMouseInWindow`.
+pub const WARP_ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Maximum number of in-flight SC26 warp targets tracked simultaneously before evicting the oldest.
-pub const SC26_MAX_PENDING_WARPS: usize = 8;
+/// Maximum number of in-flight warp targets tracked simultaneously before evicting the oldest:
+/// the controller mouse warps once a picture, and a Wayland compositor's echoes come later.
+pub const MAX_PENDING_WARPS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Sc26PendingWarpRing {
-    entries: [Option<(f32, f32, std::time::Instant)>; SC26_MAX_PENDING_WARPS],
+struct PendingWarpRing {
+    /// The target of the warp SDL is inside of ([`PendingWarps::warp`]).
+    warping: Option<(f32, f32)>,
+    entries: [Option<(f32, f32, std::time::Instant)>; MAX_PENDING_WARPS],
     len: usize,
 }
 
-impl Sc26PendingWarpRing {
+impl PendingWarpRing {
     fn prune(&mut self, now: std::time::Instant) {
         let mut write = 0;
         for read in 0..self.len {
             if let Some(entry @ (_, _, at)) = self.entries[read]
-                && now.saturating_duration_since(at) <= SC26_WARP_ECHO_TTL
+                && now.saturating_duration_since(at) <= WARP_ECHO_TTL
             {
                 self.entries[write] = Some(entry);
                 write += 1;
@@ -431,20 +467,21 @@ impl Sc26PendingWarpRing {
     }
 }
 
-/// Thread-safe bounded ring of recent in-stream SC26 `SDL_WarpMouseInWindow` targets shared
-/// between [`DirectMotion`]'s SDL event filter and the main loop so delayed warp echoes are
-/// dropped exactly once before reaching the remote PC or local overlays — even across relative
-/// capture restoration (`nightjar#418`).
+/// Thread-safe bounded ring of recent in-stream `SDL_WarpMouseInWindow` targets shared between
+/// [`DirectMotion`]'s SDL event filter and the main loop so delayed warp echoes are dropped
+/// exactly once before reaching the remote PC or local overlays — even across relative capture
+/// restoration (`nightjar#418`). They are dropped before anything reads their time: KWin stamps
+/// them with the last real motion's, minutes ago.
 ///
 /// The fast path checks a single `AtomicBool` so normal 1000+ Hz gameplay mouse motion pays zero
-/// mutex or clock overhead when no SC26 warp is pending.
+/// mutex or clock overhead when no warp is pending.
 #[derive(Default)]
-pub struct Sc26PendingWarps {
+pub struct PendingWarps {
     has_pending: AtomicBool,
-    ring: Mutex<Sc26PendingWarpRing>,
+    ring: Mutex<PendingWarpRing>,
 }
 
-impl Sc26PendingWarps {
+impl PendingWarps {
     pub fn new() -> Self {
         Self::default()
     }
@@ -453,9 +490,20 @@ impl Sc26PendingWarps {
         !self.has_pending.load(Ordering::Acquire)
     }
 
+    /// Whether a warp's own motion may still come.
+    pub fn expected(&self, now: std::time::Instant) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let mut ring = lock(&self.ring);
+        ring.prune(now);
+        self.has_pending.store(ring.len > 0, Ordering::Release);
+        ring.len > 0
+    }
+
     pub fn clear(&self) {
         let mut ring = lock(&self.ring);
-        *ring = Sc26PendingWarpRing::default();
+        *ring = PendingWarpRing::default();
         self.has_pending.store(false, Ordering::Release);
     }
 
@@ -466,8 +514,8 @@ impl Sc26PendingWarps {
         let mut guard = lock(&self.ring);
         let ring = &mut *guard;
         ring.prune(now);
-        if ring.len == SC26_MAX_PENDING_WARPS {
-            ring.entries.copy_within(1..SC26_MAX_PENDING_WARPS, 0);
+        if ring.len == MAX_PENDING_WARPS {
+            ring.entries.copy_within(1..MAX_PENDING_WARPS, 0);
             ring.len -= 1;
             ring.entries[ring.len] = None;
         }
@@ -476,7 +524,19 @@ impl Sc26PendingWarps {
         self.has_pending.store(true, Ordering::Release);
     }
 
-    /// Consumes a matching pending SC26 warp target (and any older targets ahead of it) for a
+    /// Runs `warp`, which moves the pointer to `(x, y)`. On Wayland SDL reports the move itself,
+    /// inside the call, and the compositor reports it once more later: the first is dropped here
+    /// without using up the target, so the second still finds it. Dropping only one of the two
+    /// would send the other to the PC, as an old position while the pointer has moved on.
+    pub fn warp<R>(&self, x: f32, y: f32, now: std::time::Instant, warp: impl FnOnce() -> R) -> R {
+        self.record(x, y, now);
+        lock(&self.ring).warping = Some((x, y));
+        let result = warp();
+        lock(&self.ring).warping = None;
+        result
+    }
+
+    /// Consumes a matching pending warp target (and any older targets ahead of it) for a
     /// non-touch/non-pen mouse motion at `(x, y)`. Invokes `now` only when at least one warp is
     /// pending.
     pub fn consume_motion_echo(
@@ -494,14 +554,19 @@ impl Sc26PendingWarps {
             return false;
         }
         let now = now();
+        let near = |(wx, wy): (f32, f32)| {
+            (x - wx).abs() <= WARP_ECHO_SLOP && (y - wy).abs() <= WARP_ECHO_SLOP
+        };
         let mut guard = lock(&self.ring);
         let ring = &mut *guard;
+        if ring.warping.is_some_and(near) {
+            return true;
+        }
         ring.prune(now);
-        if let Some(idx) = ring.entries[..ring.len].iter().position(|entry| {
-            entry.is_some_and(|(wx, wy, _)| {
-                (x - wx).abs() <= SC26_WARP_ECHO_SLOP && (y - wy).abs() <= SC26_WARP_ECHO_SLOP
-            })
-        }) {
+        if let Some(idx) = ring.entries[..ring.len]
+            .iter()
+            .position(|entry| entry.is_some_and(|(wx, wy, _)| near((wx, wy))))
+        {
             let remaining = ring.len - (idx + 1);
             if remaining > 0 {
                 ring.entries.copy_within((idx + 1)..ring.len, 0);
@@ -518,7 +583,7 @@ impl Sc26PendingWarps {
     }
 
     /// Returns `true` when `event` is a non-touch/non-pen `SDL_EVENT_MOUSE_MOTION` matching a
-    /// pending SC26 warp target, consuming it once.
+    /// pending warp target, consuming it once.
     pub fn consume_event_echo(&self, event: &SDL_Event, now: std::time::Instant) -> bool {
         // SAFETY: `event.r#type` is always readable; `event.motion` is read only when matched.
         unsafe {
@@ -526,7 +591,7 @@ impl Sc26PendingWarps {
                 return false;
             }
             let m = event.motion;
-            self.consume_motion_echo(m.which, m.x, m.y, || now)
+            !preserved_motion(&m) && self.consume_motion_echo(m.which, m.x, m.y, || now)
         }
     }
 }
@@ -545,6 +610,8 @@ struct Shared<I = InputHandle> {
     input: I,
     /// Captured, relative, focused: motion may leave from the filter.
     active: AtomicBool,
+    /// Relative movement belongs to an opt-in right drag until the main loop releases it.
+    camera_drag: AtomicBool,
     speed: AtomicU32,
     /// Touch and pen arrive as mouse events too; with touch on they are not mouse motion.
     touch: bool,
@@ -561,6 +628,16 @@ struct Shared<I = InputHandle> {
     /// all other gamepad buttons/sticks still stream at full DirectMotion rate.
     withhold_start_for_radial: AtomicBool,
     remainder: Mutex<(f32, f32)>,
+    /// The setting that sends the mouse's own motion (macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    raw_wanted: bool,
+    /// A mouse reports its own motion and the setting is on: that goes to the PC, and SDL's, which
+    /// macOS has scaled by its tracking speed and pointer acceleration, does not.
+    raw: AtomicBool,
+    /// The mouse's own motion that waits behind a click or wheel turn the main loop has not sent.
+    raw_pending: Mutex<(f32, f32)>,
+    /// SDL's motion since the mouse last reported its own, see [`OtherPointer`].
+    other_pointer: Mutex<OtherPointer>,
     /// Clicks and wheel turns the main loop has not sent yet.
     ordered: AtomicU32,
     /// Pointer motion waits in SDL's queue for the main loop: in desktop pointer mode no position
@@ -575,6 +652,8 @@ struct Shared<I = InputHandle> {
     /// Gamepad/joystick events the main loop has not handled yet (cleared on SDL gamepad flush).
     queued_pads: Arc<AtomicU32>,
     frozen: Arc<Mutex<Frozen>>,
+    /// While deciding and sending a shared left-button edge, take this before the input queue.
+    /// The queue's callbacks do not read or mutate this lock.
     sent_down: Mutex<SentDown>,
     sent_direct: AtomicU64,
     sent_queued: AtomicU64,
@@ -583,6 +662,8 @@ struct Shared<I = InputHandle> {
     /// Monotonic session timestamp (µs) of the most recent active controller input seen by the filter,
     /// or of the main loop finding a controller held ([`Shared::keep_pads_in_use`]).
     last_pad_activity_us: Arc<AtomicU64>,
+    /// Last check, including one that found every pad at rest.
+    last_pad_check_us: AtomicU64,
     /// Lock-free epoch bumped with `Release` ordering whenever real physical human input arrives.
     human_input_epoch: AtomicU64,
     /// The part of `human_input_epoch` that wasn't mouse movement, counted before it.
@@ -590,11 +671,121 @@ struct Shared<I = InputHandle> {
     /// Latch set when the human presses the physical `Ctrl+Alt+Esc` panic kill-switch chord.
     panic_kill_triggered: AtomicBool,
     pad_activity: Mutex<PadActivity>,
-    /// Pending SC26 `SDL_WarpMouseInWindow` targets shared with the main loop (`nightjar#418`).
-    sc26_pending_warps: Arc<Sc26PendingWarps>,
+    /// Pending `SDL_WarpMouseInWindow` targets shared with the main loop (`nightjar#418`).
+    pending_warps: Arc<PendingWarps>,
+    /// tvOS absolute position from physical mouse events and our warps, independent of SDL touch.
+    tracked_pointer: Mutex<Option<(f32, f32)>>,
+    /// The pointer a controller's stick moves on this device while the PC's cursor is drawn here
+    /// (`automatic_mouse.rs` seats and removes it). Locked last, after `frozen` and the input queue.
+    stick: Mutex<Option<StickPointer>>,
+    /// Split screen: this stream takes the keyboard and mouse, and every controller no other
+    /// stream holds ([`DirectMotion::set_primary`]).
+    primary: AtomicBool,
+    /// Split screen: the controllers this stream holds, by SDL instance id
+    /// ([`DirectMotion::set_pads`]): their events go to its filter.
+    pad_ids: Mutex<Vec<u32>>,
+}
+
+/// Tells a trackpad, or a pointer another program moves, from the mouse that reports its own
+/// motion: SDL's events name no device on a Mac, but only the mouse's come with its reports.
+#[derive(Default)]
+struct OtherPointer {
+    /// SDL's motion events in a row without a report from the mouse, and when the first came.
+    events: u32,
+    since_ns: u64,
+    moving: bool,
+}
+
+impl OtherPointer {
+    /// SDL may see a movement before its report, and the reports may be held up for a moment:
+    /// neither may send the same movement twice.
+    const EVENTS: u32 = 4;
+    const SPAN_NS: u64 = 40_000_000;
+
+    /// SDL's motion event of `at_ns`: whether it belongs to a pointer without reports.
+    fn moved(&mut self, at_ns: u64) -> bool {
+        if self.events == 0 {
+            self.since_ns = at_ns;
+        }
+        self.events = self.events.saturating_add(1);
+        self.moving =
+            self.events >= Self::EVENTS && at_ns.saturating_sub(self.since_ns) >= Self::SPAN_NS;
+        self.moving
+    }
 }
 
 impl<I: InputSink> Shared<I> {
+    fn press_remote_left(self: &Arc<Self>) -> Box<dyn FnOnce(bool)>
+    where
+        I: 'static,
+    {
+        self.note_human_press();
+        self.left_edge(true, true, false);
+        let shared = Arc::clone(self);
+        Box::new(move |human| {
+            if human {
+                shared.note_human_press();
+            }
+            shared.left_edge(true, false, false);
+        })
+    }
+
+    fn left_edge(&self, remote: bool, down: bool, from_filter: bool) {
+        let mut state = lock(&self.sent_down);
+        let was_held = state.physical_left || state.remote_left;
+        if remote {
+            state.remote_left = down;
+        } else {
+            state.physical_left = down;
+            if from_filter || !down {
+                set_sent(&mut state.buttons, mouse_button::LEFT, down);
+            }
+        }
+        let held = state.physical_left || state.remote_left;
+        if held != was_held {
+            self.input.with_input(|q| {
+                let _ = q.send_mouse_button(mouse_button::LEFT, held);
+            });
+        }
+    }
+
+    fn physical_click(&self, apple_tv: bool, button: u8, down: bool, from_filter: bool) {
+        if apple_tv && button == mouse_button::LEFT {
+            self.left_edge(false, down, from_filter);
+        } else {
+            if from_filter {
+                set_sent(&mut lock(&self.sent_down).buttons, button, down);
+            }
+            self.input.with_input(|q| {
+                let _ = q.send_mouse_button(button, down);
+            });
+        }
+    }
+
+    fn track_mouse_motion(&self, motion: SDL_MouseMotionEvent) {
+        if !matches!(motion.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID)
+            && motion.x.is_finite()
+            && motion.y.is_finite()
+        {
+            *lock(&self.tracked_pointer) = Some((motion.x, motion.y));
+        }
+    }
+
+    fn take_sent_down(&self) -> (HashSet<u16>, HashSet<u8>) {
+        let mut state = lock(&self.sent_down);
+        if !state.physical_left {
+            return take_sent_down_from(&mut state);
+        }
+        state.physical_left = false;
+        state.buttons.remove(&mouse_button::LEFT);
+        if !state.remote_left {
+            self.input.with_input(|q| {
+                let _ = q.send_mouse_button(mouse_button::LEFT, false);
+            });
+        }
+        take_sent_down_from(&mut state)
+    }
+
     fn send(&self, xrel: f32, yrel: f32, speed: f32) {
         let mut remainder = self.remainder.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((x, y)) = scale(&mut remainder, xrel, yrel, speed) {
@@ -603,15 +794,101 @@ impl<I: InputSink> Shared<I> {
             });
         }
     }
+
+    /// The mouse's own motion goes to the PC now: the setting is on, a mouse reports it, and this
+    /// stream takes relative motion.
+    fn raw_now(&self) -> bool {
+        self.raw.load(Ordering::Acquire)
+            && self.active.load(Ordering::Acquire)
+            && !self.banner_pointer_isolated.load(Ordering::Acquire)
+    }
+
+    /// Sends the mouse's own motion that waited behind a click. SDL's motion event for the same
+    /// movement calls this, so it leaves in SDL's order.
+    fn send_raw_pending(&self) {
+        let (x, y) = std::mem::take(&mut *lock(&self.raw_pending));
+        if x != 0.0 || y != 0.0 {
+            self.send(x, y, f32::from_bits(self.speed.load(Ordering::Relaxed)));
+        }
+    }
+
+    fn send_queued(&self, xrel: f32, yrel: f32, mouse_speed: u32) {
+        if self.raw_now() && !lock(&self.other_pointer).moving {
+            self.send_raw_pending();
+            return;
+        }
+        self.send(xrel, yrel, speed_factor(mouse_speed));
+        self.sent_queued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The mouse reported its own motion (GameController's queue). A click the main loop has not
+    /// sent yet holds it back, as it does SDL's.
+    #[cfg(any(target_os = "macos", test))]
+    fn raw_moved(&self, dx: f32, dy: f32) {
+        if !self.raw_now() {
+            return;
+        }
+        *lock(&self.other_pointer) = OtherPointer::default();
+        let mut pending = lock(&self.raw_pending);
+        pending.0 += dx;
+        pending.1 += dy;
+        if self.ordered.load(Ordering::Acquire) == 0 {
+            let (x, y) = std::mem::take(&mut *pending);
+            drop(pending);
+            self.send(x, y, f32::from_bits(self.speed.load(Ordering::Relaxed)));
+        }
+    }
 }
 
 impl<I> Shared<I> {
+    fn set_active(&self, active: bool) {
+        if self.active.swap(active, Ordering::AcqRel) != active {
+            // What the mouse reported before the change belongs to the other mode.
+            *lock(&self.raw_pending) = (0.0, 0.0);
+        }
+    }
+
+    fn dispatched(&self, event: &SDL_Event) {
+        release(&self.ordered, &self.queued, &self.queued_pads, event);
+    }
+
+    /// The mouse's position `at` went to the PC: automatic mouse mode will know its report, and a
+    /// controller's stick goes on from there.
+    fn pointer_sent(&self, at: (i16, i16, i16, i16)) {
+        note_position(&mut lock(&self.sent_positions), at);
+        if let Some(stick) = lock(&self.stick).as_mut() {
+            stick.place(super::mouse_mode::sent_norm(at));
+        }
+    }
+
+    /// Runs a controller-mouse tick with the pointer its stick moves here, if it may (`points`)
+    /// and there is one, and keeps the positions it sent for [`DirectMotion::take_sent_positions`].
+    fn with_stick<R>(&self, points: bool, tick: impl FnOnce(Option<&mut StickPointer>) -> R) -> R {
+        let mut stick = lock(&self.stick);
+        let mut pointer = stick.as_mut().filter(|_| points);
+        let result = tick(pointer.as_deref_mut());
+        if let Some(pointer) = pointer {
+            let mut sent = lock(&self.sent_positions);
+            for at in pointer.take_sent() {
+                push_position(&mut sent, at);
+            }
+        }
+        result
+    }
+
     /// Keeps the controllers read at the pace in use while one is held as it is: it sends nothing, but
     /// its release or next move is no first input after a pause. Asks `held` only once the last input
     /// is old enough to matter.
     fn keep_pads_in_use(&self, now_us: u64, held: impl FnOnce() -> bool) {
         let last = self.last_pad_activity_us.load(Ordering::Relaxed);
-        if now_us.saturating_sub(last) >= POLL_ACTIVE_HOLD_US / 2 && held() {
+        let checked = self.last_pad_check_us.load(Ordering::Relaxed);
+        if now_us.saturating_sub(last) < POLL_ACTIVE_HOLD_US / 2
+            || now_us.saturating_sub(checked) < POLL_ACTIVE_HOLD_US / 4
+        {
+            return;
+        }
+        self.last_pad_check_us.store(now_us, Ordering::Relaxed);
+        if held() {
             self.last_pad_activity_us.store(now_us, Ordering::Relaxed);
         }
     }
@@ -653,10 +930,14 @@ fn own_pointer(which: SDL_MouseID, touch: bool, touchpad: bool) -> bool {
 /// Keeps a position the filter sent for [`DirectMotion::take_sent_positions`], only the newest
 /// ones while the main loop does not ask.
 fn note_position(sent: &mut VecDeque<(u16, u16)>, at: (i16, i16, i16, i16)) {
+    push_position(sent, super::mouse_mode::sent_norm(at));
+}
+
+fn push_position(sent: &mut VecDeque<(u16, u16)>, at: (u16, u16)) {
     if sent.len() == SENT_POSITIONS {
         sent.pop_front();
     }
-    sent.push_back(super::mouse_mode::sent_norm(at));
+    sent.push_back(at);
 }
 
 /// Clicks and wheel turns are marked captured or not: one queued before the capture starts still
@@ -713,6 +994,11 @@ fn direct_key(
         keys.right_alt_as_meta,
         keys.swap_macos_modifiers,
     )
+    // With the system keys kept here, the main loop sends an Alt or Win up: it knows whether the
+    // window still has the keyboard (`system_keys::masks_release`).
+    .filter(|key| {
+        down || keys.system_keys || super::system_keys::lone_after_press(key.code, 0).is_none()
+    })
 }
 
 /// Whether a click or wheel turn leaves from the filter (`own`: a mouse's, not touch, pen or the
@@ -748,8 +1034,32 @@ fn direct_position(
         .then(|| map.reference(at.0, at.1))
 }
 
+thread_local! {
+    // UIKit has no WarpMouse implementation: SDL emits this global mouse event inline.
+    // Keep the guard on the calling thread so a real mouse on another thread stays live.
+    static UIKIT_WARP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn uikit_warp_echo(apple_tv: bool, which: SDL_MouseID) -> bool {
+    apple_tv && which == SDL_MouseID(0) && UIKIT_WARP.get()
+}
+
 /// Whether SDL's queue holds pointer motion the filter has not sent.
 fn unsent_motion() -> bool {
+    queued_mouse_motion(|event| unsent_pointer_event(cfg!(target_os = "tvos"), event))
+}
+
+/// Whether motion waiting in SDL belongs to the stream pointer rather than tvOS touch-mouse.
+pub(super) fn mouse_motion_queued() -> bool {
+    if cfg!(target_os = "tvos") {
+        queued_mouse_motion(|event| !super::input::remote_touch_mouse_event(true, event))
+    } else {
+        // SAFETY: SDL's event queue is active.
+        unsafe { SDL_HasEvent(SDL_EVENT_MOUSE_MOTION.0) }
+    }
+}
+
+fn queued_mouse_motion(matches: impl FnMut(&SDL_Event) -> bool) -> bool {
     let kind = SDL_EVENT_MOUSE_MOTION.0;
     // SAFETY: looks at SDL's queue under its lock; without a buffer SDL only counts.
     let count = unsafe { SDL_PeepEvents(std::ptr::null_mut(), 0, SDL_PEEKEVENT, kind, kind) };
@@ -762,7 +1072,11 @@ fn unsent_motion() -> bool {
     queued
         .iter()
         .take(usize::try_from(peeked).unwrap_or(0))
-        .any(|event| !sent(event))
+        .any(matches)
+}
+
+fn unsent_pointer_event(apple_tv: bool, event: &SDL_Event) -> bool {
+    !sent(event) && !super::input::remote_touch_mouse_event(apple_tv, event)
 }
 
 /// Whether a controller event goes to the lent controllers.
@@ -794,13 +1108,66 @@ fn applies_to_pads(kind: SDL_EventType) -> bool {
     )
 }
 
-unsafe extern "C" fn filter(userdata: *mut c_void, event: *mut SDL_Event) -> bool {
-    // SAFETY: `userdata` is the Shared that DirectMotion keeps alive until it removes the filter,
-    // and SDL calls the filter under the lock SDL_SetEventFilter takes; `event` is SDL's event.
-    unsafe { route(&*(userdata as *const Shared), &mut *event) }
+/// The streams SDL's one event filter serves: a stream alone, or split screen's two sides.
+fn served() -> &'static Mutex<Vec<Arc<Shared>>> {
+    static SERVED: OnceLock<Mutex<Vec<Arc<Shared>>>> = OnceLock::new();
+    SERVED.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// The filter: true lets the event through to the main loop, marked; false drops it, sent.
+/// The stream an event is for: a controller's goes to the stream that holds that controller, and
+/// everything else (and a controller no stream holds) to the one that takes the keyboard and
+/// mouse.
+///
+/// # Safety
+/// `event` is an event SDL built.
+unsafe fn served_by<I>(list: &[Arc<Shared<I>>], event: &SDL_Event) -> Option<Arc<Shared<I>>> {
+    if list.len() > 1 {
+        // SAFETY: the type, then the device member every joystick and gamepad event begins with.
+        let kind = unsafe { event.r#type };
+        if (SDL_EVENT_JOYSTICK_AXIS_MOTION.0..=SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED.0)
+            .contains(&kind)
+        {
+            // SAFETY: as above.
+            let pad = unsafe { event.gdevice.which.0 };
+            if let Some(owner) = list.iter().find(|s| lock(&s.pad_ids).contains(&pad)) {
+                return Some(owner.clone());
+            }
+        }
+    }
+    list.iter()
+        .find(|s| s.primary.load(Ordering::Acquire))
+        .or_else(|| list.first())
+        .cloned()
+}
+
+unsafe extern "C" fn filter(_userdata: *mut c_void, event: *mut SDL_Event) -> bool {
+    // SAFETY: SDL calls the filter with its own event. The stream is cloned out of the list, so
+    // the list's lock is not held while it routes (a stream that ends meanwhile stays alive until
+    // this event is routed).
+    unsafe {
+        let Some(shared) = served_by(&lock(served()), &*event) else {
+            return true;
+        };
+        route(&shared, &mut *event)
+    }
+}
+
+/// The tvOS diagnostic option that leaves forwarding on the main loop still discards
+/// the synchronous SDL warp echo before it is queued.
+unsafe extern "C" fn uikit_warp_filter(_userdata: *mut c_void, event: *mut SDL_Event) -> bool {
+    // SAFETY: SDL calls the filter with a valid event, and the motion member matches its type.
+    unsafe {
+        if SDL_EventType((*event).r#type) == SDL_EVENT_MOUSE_MOTION
+            && uikit_warp_echo(true, (*event).motion.which)
+        {
+            return false;
+        }
+        mark(&mut *event, 0, None);
+        true
+    }
+}
+
+/// True passes a marked event to the main loop. False omits it from the SDL queue.
 ///
 /// # Safety
 /// `event` is an event SDL built.
@@ -818,23 +1185,45 @@ unsafe fn route_with_now<I: InputSink>(
     event: &mut SDL_Event,
     now: impl FnOnce() -> std::time::Instant,
 ) -> bool {
+    // SAFETY: forwarded with the same event contract.
+    unsafe { route_for_platform(shared, event, now, cfg!(target_os = "tvos")) }
+}
+
+unsafe fn route_for_platform<I: InputSink>(
+    shared: &Shared<I>,
+    event: &mut SDL_Event,
+    now: impl FnOnce() -> std::time::Instant,
+    apple_tv: bool,
+) -> bool {
     // SAFETY: union members read by event type.
     unsafe {
+        if super::input::remote_touch_mouse_event(apple_tv, event)
+            || (apple_tv && crate::siri_remote::pointer_select(event))
+        {
+            mark(event, 0, None);
+            return true;
+        }
         let kind = SDL_EventType(event.r#type);
         let ordered = shared.ordered.load(Ordering::Acquire);
         let touchpad = shared.touchpad.load(Ordering::Acquire);
         let banner_isolated = shared.banner_pointer_isolated.load(Ordering::Acquire);
         // Fast-path 1000 Hz mouse motion before touching `queued` or chasing `Arc<AtomicU32>` `queued_pads`.
         if kind == SDL_EVENT_MOUSE_MOTION {
-            // Drop delayed SC26 `SDL_WarpMouseInWindow` echoes BEFORE forwarding to the host or
+            // Drop delayed `SDL_WarpMouseInWindow` echoes BEFORE forwarding to the host or
             // queuing for the main loop — even after relative capture has been restored (`nightjar#418`).
             let m = event.motion;
-            if shared
-                .sc26_pending_warps
-                .consume_motion_echo(m.which, m.x, m.y, now)
+            if uikit_warp_echo(apple_tv, m.which)
+                || shared
+                    .pending_warps
+                    .consume_motion_echo(m.which, m.x, m.y, now)
             {
                 return false;
             }
+            if apple_tv {
+                shared.track_mouse_motion(m);
+            }
+            let raw = shared.raw.load(Ordering::Acquire)
+                && !lock(&shared.other_pointer).moved(m.timestamp);
             if verdict(
                 kind,
                 m.which,
@@ -845,11 +1234,15 @@ unsafe fn route_with_now<I: InputSink>(
             ) == Verdict::Sent
             {
                 shared.human_input_epoch.fetch_add(1, Ordering::Release);
-                shared.send(
-                    m.xrel,
-                    m.yrel,
-                    f32::from_bits(shared.speed.load(Ordering::Relaxed)),
-                );
+                if raw {
+                    shared.send_raw_pending();
+                } else {
+                    shared.send(
+                        m.xrel,
+                        m.yrel,
+                        f32::from_bits(shared.speed.load(Ordering::Relaxed)),
+                    );
+                }
                 shared.sent_direct.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -869,7 +1262,7 @@ unsafe fn route_with_now<I: InputSink>(
                 shared
                     .input
                     .with_input(|q| q.send_mouse_position(x, y, w, h).is_ok())
-                    .then(|| note_position(&mut lock(&shared.sent_positions), at))
+                    .then(|| shared.pointer_sent(at))
             });
             if position.is_some() {
                 shared.human_input_epoch.fetch_add(1, Ordering::Release);
@@ -902,6 +1295,12 @@ unsafe fn route_with_now<I: InputSink>(
                     && shared.touch
                     && matches!(event.button.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID));
             let sent = shared.direct(|rules, _| {
+                if rules.right_drag
+                    && kind != SDL_EVENT_MOUSE_WHEEL
+                    && event.button.button == SDL_BUTTON_RIGHT as u8
+                {
+                    return None;
+                }
                 let clicks = direct_click(
                     Some(rules),
                     held,
@@ -910,18 +1309,13 @@ unsafe fn route_with_now<I: InputSink>(
                     shared.unsent_motion.load(Ordering::Acquire),
                 )?;
                 if kind == SDL_EVENT_MOUSE_WHEEL {
-                    shared.input.with_input(|q| send_wheel(&event.wheel, q));
+                    shared
+                        .input
+                        .with_input(|q| send_wheel(&event.wheel, clicks.shift_wheel_vertical, q));
                 } else if let Some(button) =
                     mouse_button_code(event.button.button, clicks.nav_buttons)
                 {
-                    set_sent(
-                        &mut lock(&shared.sent_down).buttons,
-                        button,
-                        event.button.down,
-                    );
-                    shared.input.with_input(|q| {
-                        let _ = q.send_mouse_button(button, event.button.down);
-                    });
+                    shared.physical_click(apple_tv, button, event.button.down, true);
                 }
                 Some(())
             });
@@ -944,11 +1338,11 @@ unsafe fn route_with_now<I: InputSink>(
         match kind {
             SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP if event.key.repeat => mark(event, 0, None),
             SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
-                shared.note_human_press();
                 let k = event.key;
+                shared.note_human_press();
                 let sent = shared.direct(|rules, _| {
-                    // Leave remote buttons, including Play/Pause, for the Control Center.
-                    if super::input::remote_key(cfg!(target_os = "tvos"), k.which) {
+                    // Play/Pause opens the Control Center before later keys or pads can pass.
+                    if super::input::remote_key(apple_tv, k.which) {
                         return None;
                     }
                     let key = direct_key(Some(rules), held, k.scancode, k.r#mod, k.down)?;
@@ -962,6 +1356,10 @@ unsafe fn route_with_now<I: InputSink>(
                 if sent.is_some() {
                     shared.sent_input.fetch_add(1, Ordering::Relaxed);
                     mark(event, SENT, None);
+                } else if k.down && shared.camera_drag.load(Ordering::Acquire) {
+                    // A shortcut can release the mouse or open the Control Center
+                    // before the next SDL or raw movement reaches the PC.
+                    mark_barrier(event, &shared.ordered, &shared.queued);
                 } else {
                     mark(event, QUEUED, Some(&shared.queued));
                 }
@@ -989,6 +1387,11 @@ unsafe fn route_with_now<I: InputSink>(
                         .pads
                         .as_mut()
                         .filter(|_| direct_pad(Some(rules), held))?;
+                    // A controller these controllers do not hold (split screen's other side's)
+                    // waits for the main loop, which hands it to its own stream.
+                    if !pads.pads.iter().any(|p| p.id == event.gdevice.which) {
+                        return None;
+                    }
                     let action = shared.input.with_input(|q| {
                         pads.handle_with_local_actions(&*event, rules.pads_local_actions, q)
                     });
@@ -1009,8 +1412,12 @@ unsafe fn route_with_now<I: InputSink>(
                 }
             }
             // A controller's later events wait until the main loop has opened or closed it.
-            SDL_EVENT_GAMEPAD_ADDED => mark(event, QUEUED_PAD, Some(&shared.queued_pads)),
+            SDL_EVENT_GAMEPAD_ADDED => {
+                shared.last_pad_check_us.store(0, Ordering::Relaxed);
+                mark(event, QUEUED_PAD, Some(&shared.queued_pads));
+            }
             SDL_EVENT_GAMEPAD_REMOVED => {
+                shared.last_pad_check_us.store(0, Ordering::Relaxed);
                 lock(&shared.pad_activity).remove_pad(event.gdevice.which.0);
                 mark(event, QUEUED_PAD, Some(&shared.queued_pads));
             }
@@ -1168,6 +1575,8 @@ fn freeze(frozen: &Mutex<Frozen>, rules: Option<Rules>) -> bool {
 #[derive(Default)]
 struct PollState {
     polling: bool,
+    /// One hotplug scan, independent of the controllers lent during a present.
+    discover: bool,
     quit: bool,
 }
 
@@ -1364,6 +1773,13 @@ impl Poller {
         }
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    fn discover(&self) {
+        let (state, wake) = &*self.state;
+        lock(state).discover = true;
+        wake.notify_one();
+    }
+
     fn set(&self, polling: bool) {
         let (state, wake) = &*self.state;
         let mut state = lock(state);
@@ -1403,7 +1819,7 @@ fn tick_frozen_controller_mouse(
     frozen: &Mutex<Frozen>,
     read_held: impl Fn() -> (u32, u32),
     now: std::time::Instant,
-    with_input: impl FnOnce(&mut dyn FnMut(&mut InputQueue)),
+    with_input: impl FnOnce(bool, &mut dyn FnMut(&mut InputQueue, Option<&mut StickPointer>)),
 ) -> Option<std::time::Duration> {
     if read_held() != (0, 0) {
         return None;
@@ -1422,13 +1838,13 @@ fn tick_frozen_controller_mouse(
             return None;
         }
         let mut ticked = false;
-        with_input(&mut |q| {
+        with_input(rules.stick_points, &mut |q, stick| {
             // Recheck after acquiring the input queue lock so a focus barrier or queued key that
             // arrived while waiting on the lock cannot be overtaken by a direct mouse tick.
             if !direct_pad(Some(rules), read_held()) {
                 return;
             }
-            pads.update_mouse_at(now, q);
+            pads.update_mouse_at(now, stick, q);
             ticked = true;
         });
         ticked.then(|| pads.mouse_next_tick_in(now)).flatten()
@@ -1453,8 +1869,10 @@ fn tick_lent_controller_mouse(
                 .saturating_add(shared.queued_pads.load(Ordering::Acquire)),
         )
     };
-    tick_frozen_controller_mouse(&shared.frozen, read_held, now, |run| {
-        shared.input.input(|q| run(q));
+    tick_frozen_controller_mouse(&shared.frozen, read_held, now, |points, run| {
+        shared
+            .input
+            .input(|q| shared.with_stick(points, |stick| run(q, stick)));
     })
 }
 
@@ -1469,12 +1887,13 @@ fn poll_loop(
     loop {
         {
             let mut state = lock(state);
-            while !state.polling && !state.quit {
+            while !state.polling && !state.discover && !state.quit {
                 state = wake.wait(state).unwrap_or_else(|p| p.into_inner());
             }
             if state.quit {
                 return;
             }
+            state.discover = false;
         }
         let sleep_ns = if let Some(_in_update) = barrier.try_enter_update() {
             let mouse_next = update();
@@ -1559,7 +1978,7 @@ fn window_ids(window: *mut SDL_Window) -> (isize, SDL_WindowID) {
 /// The filter for one stream; removed when dropped.
 pub struct DirectMotion {
     shared: Arc<Shared>,
-    installed: bool,
+    motion_enabled: bool,
     /// Keys, clicks and controllers may leave from the filter during the present.
     direct_input: bool,
     poller: Option<Poller>,
@@ -1582,17 +2001,22 @@ pub struct DirectMotion {
 impl DirectMotion {
     /// Installs the filter, unless `NIGHTJAR_DIRECT_MOTION=0` (measurement only) keeps all input
     /// on the main loop; `NIGHTJAR_DIRECT_INPUT=0` (measurement only) keeps keys, clicks and
-    /// controllers there.
-    pub fn new(input: InputHandle, touch: bool) -> Self {
+    /// controllers there. `raw_mouse` is the setting that sends the mouse's own motion (macOS).
+    pub fn new(input: InputHandle, touch: bool, raw_mouse: bool) -> Self {
         let shared = Arc::new(Shared {
             input,
             active: AtomicBool::new(false),
+            camera_drag: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             touch,
             touchpad: AtomicBool::new(false),
             banner_pointer_isolated: AtomicBool::new(false),
             withhold_start_for_radial: AtomicBool::new(false),
             remainder: Mutex::new((0.0, 0.0)),
+            raw_wanted: raw_mouse,
+            raw: AtomicBool::new(false),
+            raw_pending: Mutex::new((0.0, 0.0)),
+            other_pointer: Mutex::default(),
             ordered: AtomicU32::new(0),
             unsent_motion: AtomicBool::new(false),
             sent_positions: Mutex::new(VecDeque::new()),
@@ -1603,29 +2027,45 @@ impl DirectMotion {
             sent_direct: AtomicU64::new(0),
             sent_queued: AtomicU64::new(0),
             sent_input: AtomicU64::new(0),
+            last_pad_check_us: AtomicU64::new(0),
             last_pad_activity_us: Arc::new(AtomicU64::new(0)),
             human_input_epoch: AtomicU64::new(0),
             human_press_epoch: AtomicU64::new(0),
             panic_kill_triggered: AtomicBool::new(false),
             pad_activity: Mutex::new(PadActivity::default()),
-            sc26_pending_warps: Arc::new(Sc26PendingWarps::new()),
+            pending_warps: Arc::new(PendingWarps::new()),
+            tracked_pointer: Mutex::new(None),
+            stick: Mutex::new(None),
+            primary: AtomicBool::new(true),
+            pad_ids: Mutex::new(Vec::new()),
         });
-        let installed = std::env::var("NIGHTJAR_DIRECT_MOTION").map_or(true, |v| v.trim() != "0");
-        let direct_input =
-            installed && std::env::var("NIGHTJAR_DIRECT_INPUT").map_or(true, |v| v.trim() != "0");
+        let motion_enabled =
+            std::env::var("NIGHTJAR_DIRECT_MOTION").map_or(true, |v| v.trim() != "0");
+        let direct_input = motion_enabled
+            && std::env::var("NIGHTJAR_DIRECT_INPUT").map_or(true, |v| v.trim() != "0");
         let mut poller = None;
         #[cfg(target_os = "linux")]
         let mut input_thread = None;
-        if installed {
+        if motion_enabled {
             *lock(active_queued_pads()) = Some(Arc::downgrade(&shared.queued_pads));
             // The main loop's once-per-refresh pace used to merge a 4 or 8 kHz mouse's reports;
             // now the queue does, at most one packet per 0.5 ms.
             shared
                 .input
                 .input(|q| q.set_relative_motion_floor(FAST_MOUSE_FLOOR));
-            // SAFETY: the Arc outlives the filter (Drop removes it first).
-            unsafe { SDL_SetEventFilter(Some(filter), Arc::as_ptr(&shared) as *mut c_void) };
+            lock(served()).push(shared.clone());
+            // SAFETY: the filter reads only the served list, which outlives it.
+            unsafe { SDL_SetEventFilter(Some(filter), std::ptr::null_mut()) };
+            #[cfg(target_os = "macos")]
+            if shared.raw_wanted {
+                raw_mouse::start(&shared);
+            }
         } else {
+            if cfg!(target_os = "tvos") {
+                lock(served()).push(shared.clone());
+                // SAFETY: the filter examines just the supplied event.
+                unsafe { SDL_SetEventFilter(Some(uikit_warp_filter), std::ptr::null_mut()) };
+            }
             eprintln!("nightjar: mouse motion through the main loop (NIGHTJAR_DIRECT_MOTION=0)");
         }
         if direct_input {
@@ -1637,14 +2077,14 @@ impl DirectMotion {
                     eprintln!("nightjar: keys, clicks and mouse motion wait out V-Sync: {why}")
                 }
             }
-        } else if installed {
+        } else if motion_enabled {
             eprintln!(
                 "nightjar: keys, clicks and controllers through the main loop (NIGHTJAR_DIRECT_INPUT=0)"
             );
         }
         Self {
             shared,
-            installed,
+            motion_enabled,
             direct_input,
             poller,
             #[cfg(target_os = "linux")]
@@ -1740,14 +2180,17 @@ impl DirectMotion {
         }
     }
 
+    pub(super) fn set_camera_drag(&self, active: bool) {
+        self.shared.camera_drag.store(active, Ordering::Release);
+    }
+
     /// Whether motion may leave from the filter: captured, relative and focused.
     pub fn set_active(&self, active: bool, mouse_speed: u32) {
         self.shared
             .speed
             .store(speed_factor(mouse_speed).to_bits(), Ordering::Relaxed);
-        self.shared
-            .active
-            .store(active && self.installed, Ordering::Release);
+        let active = active && self.motion_enabled;
+        self.shared.set_active(active);
     }
 
     /// Touchpad contacts go to the PC from now on: the touchpad's pointer moves stay on the main
@@ -1767,19 +2210,56 @@ impl DirectMotion {
 
     /// Relative motion the main loop handles (the filter let it through).
     pub fn send(&self, xrel: f32, yrel: f32, mouse_speed: u32) {
-        self.shared.send(xrel, yrel, speed_factor(mouse_speed));
-        self.shared.sent_queued.fetch_add(1, Ordering::Relaxed);
+        self.shared.send_queued(xrel, yrel, mouse_speed);
     }
 
-    /// Call once the main loop is done with `event` (every event it takes while streaming): a
-    /// click, key or controller event it has sent, or the menu took, no longer holds others back.
+    pub(super) fn is_primary(&self) -> bool {
+        self.shared.primary.load(Ordering::Acquire)
+    }
+
+    pub(super) fn press_remote_left(&self) -> Box<dyn FnOnce(bool)> {
+        self.shared.press_remote_left()
+    }
+
+    pub(super) fn physical_left(&self) -> bool {
+        cfg!(target_os = "tvos") && lock(&self.shared.sent_down).physical_left
+    }
+
+    pub(super) fn physical_click(&self, button: u8, down: bool) {
+        self.shared
+            .physical_click(cfg!(target_os = "tvos"), button, down, false);
+    }
+
+    pub(super) fn track_unfiltered_motion(&self, motion: SDL_MouseMotionEvent) {
+        if cfg!(target_os = "tvos") && !self.motion_enabled {
+            self.shared.track_mouse_motion(motion);
+        }
+    }
+
+    pub(super) fn tracked_pointer(&self) -> Option<(f32, f32)> {
+        *lock(&self.shared.tracked_pointer)
+    }
+
+    pub(super) fn forget_tracked_pointer(&self) {
+        *lock(&self.shared.tracked_pointer) = None;
+    }
+
+    /// Split screen: whether this stream takes the keyboard and mouse (and every controller no
+    /// other stream holds) in the filter.
+    pub fn set_primary(&self, primary: bool) {
+        self.shared.primary.store(primary, Ordering::Release);
+    }
+
+    /// Split screen: the controllers this stream holds, whose events its filter takes.
+    pub fn set_pads(&self, ids: impl IntoIterator<Item = u32>) {
+        let mut held = lock(&self.shared.pad_ids);
+        held.clear();
+        held.extend(ids);
+    }
+
+    /// A click, key or controller event handled by the main loop no longer holds others back.
     pub fn dispatched(&self, event: &SDL_Event) {
-        release(
-            &self.shared.ordered,
-            &self.shared.queued,
-            &self.shared.queued_pads,
-            event,
-        );
+        self.shared.dispatched(event);
     }
 
     /// Lends the controllers until [`Loan::take_back`], around the main loop's present.
@@ -1857,6 +2337,24 @@ impl DirectMotion {
         self.shared.sent_input.load(Ordering::Relaxed)
     }
 
+    /// Queue a Windows hotplug scan on the guarded controller thread. If direct input is
+    /// disabled or that thread is unavailable, the caller still needs to poll SDL itself.
+    #[cfg(target_os = "windows")]
+    pub fn request_pad_discovery(&self) -> bool {
+        let Some(poller) = &self.poller else {
+            return false;
+        };
+        if poller
+            .thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            return false;
+        }
+        poller.discover();
+        true
+    }
+
     /// Monotonic session timestamp (µs) of the last active controller input seen by the filter, or of
     /// the main loop finding one held (0 if none).
     pub fn last_pad_activity_us(&self) -> u64 {
@@ -1926,7 +2424,7 @@ impl DirectMotion {
 
     /// Takes keys and mouse buttons sent DOWN directly by the filter so `raise_all_keys()` releases them.
     pub fn take_sent_down(&self) -> (HashSet<u16>, HashSet<u8>) {
-        take_sent_down_from(&self.shared.sent_down)
+        self.shared.take_sent_down()
     }
     /// Takes held Windows keys (`VK_LWIN`/`VK_RWIN`) sent DOWN by the filter so consumed stream
     /// hotkeys can release them while other modifiers are still held.
@@ -1950,31 +2448,59 @@ impl DirectMotion {
         lock(&self.shared.sent_down).buttons.remove(&button);
     }
 
-    /// Records a pending in-stream SC26 `SDL_WarpMouseInWindow` target shared between this
-    /// filter and the main loop (`nightjar#418`). Call before `SDL_WarpMouseInWindow` so
-    /// synchronous event-filter callbacks inside the warp call consume the echo immediately.
-    pub fn record_sc26_warp(&self, x: f32, y: f32) {
+    /// Moves this device's pointer with `warp`, whose own motion events are dropped here and on
+    /// the main loop, never sent ([`PendingWarps::warp`], `nightjar#418`).
+    pub fn warp<R>(&self, x: f32, y: f32, warp: impl FnOnce() -> R) -> R {
+        if cfg!(target_os = "tvos") {
+            *lock(&self.shared.tracked_pointer) = Some((x, y));
+            let previous = UIKIT_WARP.replace(true);
+            let result = warp();
+            UIKIT_WARP.set(previous);
+            return result;
+        }
         self.shared
-            .sc26_pending_warps
-            .record(x, y, std::time::Instant::now());
+            .pending_warps
+            .warp(x, y, std::time::Instant::now(), warp)
     }
 
-    /// Consumes a matching pending SC26 warp echo on the main-loop fallback path (for example
+    /// The pointer a controller's stick moves on this device; None while it moves the PC's cursor
+    /// with relative moves.
+    pub(super) fn stick(&self) -> MutexGuard<'_, Option<StickPointer>> {
+        lock(&self.shared.stick)
+    }
+
+    /// Runs a controller-mouse tick on the main loop ([`Shared::with_stick`]).
+    pub(super) fn with_stick<R>(
+        &self,
+        points: bool,
+        tick: impl FnOnce(Option<&mut StickPointer>) -> R,
+    ) -> R {
+        self.shared.with_stick(points, tick)
+    }
+
+    /// The main loop sent the mouse's position `at` (normalized): the stick goes on from there.
+    pub(super) fn stick_goes_on_from(&self, at: (u16, u16)) {
+        if let Some(stick) = lock(&self.shared.stick).as_mut() {
+            stick.place(at);
+        }
+    }
+
+    /// Consumes a matching pending warp echo on the main-loop fallback path (for example
     /// when `NIGHTJAR_DIRECT_MOTION=0` leaves SDL's event filter uninstalled).
-    pub fn consume_sc26_warp_echo(&self, event: &SDL_Event) -> bool {
+    pub fn consume_warp_echo(&self, event: &SDL_Event) -> bool {
         self.shared
-            .sc26_pending_warps
+            .pending_warps
             .consume_event_echo(event, std::time::Instant::now())
     }
 
-    /// Clears all pending SC26 warp targets (called on stream begin/end).
-    pub fn clear_sc26_pending_warps(&self) {
-        self.shared.sc26_pending_warps.clear();
+    /// Forgets the pending warps: relative input starts, or a stream begins or ends.
+    pub fn clear_pending_warps(&self) {
+        self.shared.pending_warps.clear();
     }
 
-    /// Shared handle to the pending SC26 warp-echo guard.
-    pub fn sc26_pending_warps(&self) -> &Arc<Sc26PendingWarps> {
-        &self.shared.sc26_pending_warps
+    /// Shared handle to the pending warp-echo guard.
+    pub fn pending_warps(&self) -> &Arc<PendingWarps> {
+        &self.shared.pending_warps
     }
 }
 
@@ -1986,8 +2512,7 @@ fn set_sent<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, item: T, down: bool) 
     }
 }
 
-fn take_sent_down_from(sent_down: &Mutex<SentDown>) -> (HashSet<u16>, HashSet<u8>) {
-    let mut d = lock(sent_down);
+fn take_sent_down_from(d: &mut SentDown) -> (HashSet<u16>, HashSet<u8>) {
     (std::mem::take(&mut d.keys), std::mem::take(&mut d.buttons))
 }
 
@@ -2004,9 +2529,20 @@ impl Drop for DirectMotion {
         {
             self.input_thread = None;
         }
-        if self.installed {
-            // SAFETY: SDL takes the filter lock, so no call is running once this returns.
-            unsafe { SDL_SetEventFilter(None, std::ptr::null_mut()) };
+        if self.motion_enabled || cfg!(target_os = "tvos") {
+            #[cfg(target_os = "macos")]
+            if self.shared.raw_wanted {
+                raw_mouse::stop();
+            }
+            let empty = {
+                let mut served = lock(served());
+                served.retain(|s| !Arc::ptr_eq(s, &self.shared));
+                served.is_empty()
+            };
+            if empty {
+                // SAFETY: SDL takes the filter lock, so no call is running once this returns.
+                unsafe { SDL_SetEventFilter(None, std::ptr::null_mut()) };
+            }
         }
         #[cfg(windows)]
         {
@@ -2022,6 +2558,9 @@ impl Drop for DirectMotion {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stick_tests;
 
 #[cfg(test)]
 mod sc26_warp_echo_tests {
@@ -2057,12 +2596,17 @@ mod sc26_warp_echo_tests {
         Shared {
             input: TestInput::new(),
             active: AtomicBool::new(active),
+            camera_drag: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             touch: true,
             touchpad: AtomicBool::new(false),
             banner_pointer_isolated: AtomicBool::new(false),
             withhold_start_for_radial: AtomicBool::new(false),
             remainder: Mutex::new((0.0, 0.0)),
+            raw_wanted: false,
+            raw: AtomicBool::new(false),
+            raw_pending: Mutex::new((0.0, 0.0)),
+            other_pointer: Mutex::default(),
             ordered: AtomicU32::new(0),
             unsent_motion: AtomicBool::new(false),
             sent_positions: Mutex::new(VecDeque::new()),
@@ -2073,12 +2617,17 @@ mod sc26_warp_echo_tests {
             sent_direct: AtomicU64::new(0),
             sent_queued: AtomicU64::new(0),
             sent_input: AtomicU64::new(0),
+            last_pad_check_us: AtomicU64::new(0),
             last_pad_activity_us: Arc::new(AtomicU64::new(0)),
             human_input_epoch: AtomicU64::new(0),
             human_press_epoch: AtomicU64::new(0),
             panic_kill_triggered: AtomicBool::new(false),
             pad_activity: Mutex::new(PadActivity::default()),
-            sc26_pending_warps: Arc::new(Sc26PendingWarps::new()),
+            pending_warps: Arc::new(PendingWarps::new()),
+            tracked_pointer: Mutex::new(None),
+            stick: Mutex::new(None),
+            primary: AtomicBool::new(true),
+            pad_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -2109,6 +2658,7 @@ mod sc26_warp_echo_tests {
         lock(&shared.frozen).rules = Some(Rules {
             clicks: Some(ClickRules {
                 nav_buttons: true,
+                shift_wheel_vertical: false,
                 pointer: None,
             }),
             ..Default::default()
@@ -2157,8 +2707,8 @@ mod sc26_warp_echo_tests {
 
         // 1. Local overlay (e.g. virtual keyboard) is open (`active == false`): SC26 trackpad
         //    warps the cursor and records its target in the shared guard.
-        shared.sc26_pending_warps.record(1089.6, 475.2, t0);
-        assert!(!shared.sc26_pending_warps.is_empty());
+        shared.pending_warps.record(1089.6, 475.2, t0);
+        assert!(!shared.pending_warps.is_empty());
 
         // 2. Overlay closes and relative capture is restored (`active == true`, mirroring
         //    `Streaming::set_capture` -> `direct_motion.set_active(true, ...)`).
@@ -2174,7 +2724,7 @@ mod sc26_warp_echo_tests {
                 queued,
                 "touch/pen synthetic motion stays on main loop without consuming SC26 warp"
             );
-            assert!(!shared.sc26_pending_warps.is_empty());
+            assert!(!shared.pending_warps.is_empty());
         }
 
         // 3. Delayed SC26 `SDL_WarpMouseInWindow` echo enters SDL's event filter AFTER capture
@@ -2196,7 +2746,7 @@ mod sc26_warp_echo_tests {
         );
         assert_eq!(shared.sent_direct.load(Ordering::Relaxed), 0);
         assert_eq!(shared.human_input_epoch.load(Ordering::Acquire), 0);
-        assert!(shared.sc26_pending_warps.is_empty());
+        assert!(shared.pending_warps.is_empty());
 
         // 4. Subsequent real physical mouse motion (even at the same coordinate) forwards normally!
         let mut real_move = motion_event(SDL_MouseID(1), 1090.0, 475.0, 12.0, -7.0);
@@ -2219,14 +2769,14 @@ mod sc26_warp_echo_tests {
         // 5. Shared single-consume: if main-loop path consumes the echo first (e.g. filter
         //    disabled via NIGHTJAR_DIRECT_MOTION=0), DirectMotion forwards the next real motion.
         let t1 = t0 + Duration::from_millis(30);
-        shared.sc26_pending_warps.record(320.0, 240.0, t1);
+        shared.pending_warps.record(320.0, 240.0, t1);
         let main_echo = motion_event(SDL_MouseID(1), 320.5, 239.5, 50.0, -20.0);
         assert!(
             shared
-                .sc26_pending_warps
+                .pending_warps
                 .consume_event_echo(&main_echo, t1 + Duration::from_millis(5))
         );
-        assert!(shared.sc26_pending_warps.is_empty());
+        assert!(shared.pending_warps.is_empty());
         let mut after_main = motion_event(SDL_MouseID(1), 320.5, 239.5, 6.0, 4.0);
         let kept_after_main =
             unsafe { route_with_now(&shared, &mut after_main, || t1 + Duration::from_millis(8)) };
@@ -2239,48 +2789,164 @@ mod sc26_warp_echo_tests {
             1
         );
 
-        // 6. Unmatched warp expires cleanly past SC26_WARP_ECHO_TTL (250 ms) so later real
+        // 6. Unmatched warp expires cleanly past WARP_ECHO_TTL (250 ms) so later real
         //    motion at the exact same coordinate forwards normally.
         let t2 = t1 + Duration::from_millis(20);
-        shared.sc26_pending_warps.record(600.0, 400.0, t2);
+        shared.pending_warps.record(600.0, 400.0, t2);
         let mut post_ttl = motion_event(SDL_MouseID(1), 600.0, 400.0, 9.0, -3.0);
         let kept_post_ttl = unsafe {
             route_with_now(&shared, &mut post_ttl, || {
-                t2 + SC26_WARP_ECHO_TTL + Duration::from_millis(10)
+                t2 + WARP_ECHO_TTL + Duration::from_millis(10)
             })
         };
         assert!(!kept_post_ttl);
         assert_eq!(
             shared
                 .input
-                .drain_packets(t2 + SC26_WARP_ECHO_TTL + Duration::from_millis(15))
+                .drain_packets(t2 + WARP_ECHO_TTL + Duration::from_millis(15))
                 .len(),
             1,
             "post-TTL real mouse motion must forward normally"
         );
-        assert!(shared.sc26_pending_warps.is_empty());
+        assert!(shared.pending_warps.is_empty());
 
-        // 7. Bounded ring of 8 evicts oldest, and `clear()` drops all pending targets.
+        // 7. The bounded ring evicts the oldest, and `clear()` drops all pending targets.
         let t3 = t2 + Duration::from_secs(1);
-        for i in 0..(SC26_MAX_PENDING_WARPS + 2) {
-            shared
-                .sc26_pending_warps
-                .record((i as f32) * 50.0, 100.0, t3);
+        for i in 0..(MAX_PENDING_WARPS + 2) {
+            shared.pending_warps.record((i as f32) * 50.0, 100.0, t3);
         }
         // Entry 0 (0.0, 100.0) and entry 1 (50.0, 100.0) were evicted; entry 2 (100.0, 100.0) remains.
         let evicted = motion_event(SDL_MouseID(1), 0.0, 100.0, 4.0, 0.0);
         assert!(
             !shared
-                .sc26_pending_warps
+                .pending_warps
                 .consume_event_echo(&evicted, t3 + Duration::from_millis(1))
         );
         let retained = motion_event(SDL_MouseID(1), 100.0, 100.0, 4.0, 0.0);
         assert!(
             shared
-                .sc26_pending_warps
+                .pending_warps
                 .consume_event_echo(&retained, t3 + Duration::from_millis(2))
         );
-        shared.sc26_pending_warps.clear();
-        assert!(shared.sc26_pending_warps.is_empty());
+        shared.pending_warps.clear();
+        assert!(shared.pending_warps.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod split_screen_filter_tests {
+    use super::*;
+
+    struct Nothing;
+
+    impl InputSink for Nothing {
+        fn with_input<R>(&self, f: impl FnOnce(&mut InputQueue) -> R) -> R {
+            let mut queue = InputQueue::new(&nightjar_core::control::HostCapabilities::default());
+            f(&mut queue)
+        }
+    }
+
+    fn stream(primary: bool, pads: &[u32]) -> Arc<Shared<Nothing>> {
+        let shared = Shared {
+            input: Nothing,
+            active: AtomicBool::new(false),
+            camera_drag: AtomicBool::new(false),
+            speed: AtomicU32::new(1.0f32.to_bits()),
+            touch: false,
+            touchpad: AtomicBool::new(false),
+            banner_pointer_isolated: AtomicBool::new(false),
+            withhold_start_for_radial: AtomicBool::new(false),
+            remainder: Mutex::new((0.0, 0.0)),
+            raw_wanted: false,
+            raw: AtomicBool::new(false),
+            raw_pending: Mutex::new((0.0, 0.0)),
+            other_pointer: Mutex::default(),
+            ordered: AtomicU32::new(0),
+            queued: AtomicU32::new(0),
+            queued_pads: Arc::new(AtomicU32::new(0)),
+            frozen: Arc::new(Mutex::new(Frozen::default())),
+            sent_down: Mutex::new(SentDown::default()),
+            sent_direct: AtomicU64::new(0),
+            sent_queued: AtomicU64::new(0),
+            sent_input: AtomicU64::new(0),
+            last_pad_check_us: AtomicU64::new(0),
+            last_pad_activity_us: Arc::new(AtomicU64::new(0)),
+            human_input_epoch: AtomicU64::new(0),
+            panic_kill_triggered: AtomicBool::new(false),
+            pad_activity: Mutex::new(PadActivity::default()),
+            pending_warps: Arc::new(PendingWarps::new()),
+            tracked_pointer: Mutex::new(None),
+            stick: Mutex::new(None),
+            unsent_motion: AtomicBool::new(false),
+            sent_positions: Mutex::new(VecDeque::new()),
+            human_press_epoch: AtomicU64::new(0),
+            primary: AtomicBool::new(primary),
+            pad_ids: Mutex::new(pads.to_vec()),
+        };
+        Arc::new(shared)
+    }
+
+    fn pad_event(kind: SDL_EventType, pad: u32) -> SDL_Event {
+        SDL_Event {
+            gbutton: SDL_GamepadButtonEvent {
+                r#type: kind,
+                which: SDL_JoystickID(pad),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn each_controller_goes_to_the_side_that_holds_it() {
+        let first = stream(true, &[3]);
+        let second = stream(false, &[7, 9]);
+        let list = [first.clone(), second.clone()];
+        // SAFETY: events built here.
+        unsafe {
+            let to = |e: &SDL_Event| served_by(&list, e).unwrap();
+            assert!(Arc::ptr_eq(
+                &to(&pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 7)),
+                &second
+            ));
+            assert!(Arc::ptr_eq(
+                &to(&pad_event(SDL_EVENT_GAMEPAD_AXIS_MOTION, 9)),
+                &second
+            ));
+            assert!(Arc::ptr_eq(
+                &to(&pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 3)),
+                &first
+            ));
+            // A controller no side holds yet (just plugged in), and every key, go to the side
+            // with the keyboard and mouse.
+            assert!(Arc::ptr_eq(
+                &to(&pad_event(SDL_EVENT_GAMEPAD_ADDED, 11)),
+                &first
+            ));
+            let key = SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EVENT_KEY_DOWN,
+                    ..Default::default()
+                },
+            };
+            assert!(Arc::ptr_eq(&to(&key), &first));
+            // The keyboard's side may be either.
+            first.primary.store(false, Ordering::Release);
+            second.primary.store(true, Ordering::Release);
+            assert!(Arc::ptr_eq(&to(&key), &second));
+        }
+    }
+
+    #[test]
+    fn a_stream_alone_takes_everything() {
+        let alone = stream(true, &[]);
+        let list = [alone.clone()];
+        // SAFETY: an event built here.
+        let to = unsafe { served_by(&list, &pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 5)) };
+        assert!(Arc::ptr_eq(&to.unwrap(), &alone));
+        let none: [Arc<Shared<Nothing>>; 0] = [];
+        // SAFETY: as above.
+        assert!(
+            unsafe { served_by(&none, &pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 5)) }.is_none()
+        );
     }
 }

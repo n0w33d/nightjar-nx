@@ -5,7 +5,9 @@
 pub mod filters;
 pub mod hidden;
 pub mod merge;
+pub mod pictures;
 pub mod projections;
+pub mod update;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,7 @@ pub use projections::{
     recently_shown, recheck_quit, recheck_running, runs_for_another_device, saved_classic_app,
     stream_summary,
 };
+pub use update::{UpdateLine, update_line};
 
 use crate::http::App;
 use crate::http::AppControl;

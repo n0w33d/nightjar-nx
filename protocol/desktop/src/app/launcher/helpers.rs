@@ -119,6 +119,16 @@ pub(crate) fn launcher_focus_after_stream(flags: SDL_WindowFlags, has_keyboard: 
     window_input_focused(flags) || !has_keyboard
 }
 
+/// The button of a press in the launcher, which hears of every one: a button without a meaning
+/// there is as much the game's as A and B while a dropped stream reconnects.
+pub(crate) fn launcher_button(
+    launcher: &mut Launcher,
+    press: &SDL_GamepadButtonEvent,
+) -> SDL_GamepadButton {
+    launcher.pad_pressed = true;
+    SDL_GamepadButton(i32::from(press.button))
+}
+
 /// Whether the controllers are this window's: it holds the input focus, and no Steam overlay in
 /// Game Mode has taken them, which leaves the focus alone (`nightjar#429`).
 pub(crate) fn controllers_focused(flags: SDL_WindowFlags) -> bool {
@@ -212,7 +222,7 @@ impl App {
             self.nav_repeat.clear();
             return false;
         }
-        if self.launcher.screen == Screen::Controllers && self.launcher.controller_test {
+        if self.launcher.controllers_captured() {
             self.nav_repeat.clear();
             return false;
         }
@@ -334,7 +344,7 @@ impl App {
     /// Cocoa / UIKit delivers a URL opened by Launch Services or Universal Links as an SDL drop event.
     /// Queue it for the same confirmation and certificate checks as a command-line link.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-    pub(crate) fn take_pairing_url(&self, event: &SDL_Event) -> bool {
+    pub(crate) fn take_pairing_url(&mut self, event: &SDL_Event) -> bool {
         unsafe {
             if SDL_EventType(event.r#type) != SDL_EVENT_DROP_FILE || event.drop.data.is_null() {
                 return false;
@@ -342,6 +352,16 @@ impl App {
             if let Ok(url) = std::ffi::CStr::from_ptr(event.drop.data).to_str()
                 && cli::is_link(url)
             {
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                if crate::apple_page_link::take_page_link(
+                    url,
+                    self.apple_page_link_blocked(),
+                    &self.links,
+                    &mut self.open_play,
+                    &mut self.launcher.dialog,
+                ) {
+                    return true;
+                }
                 self.links.put(url.to_owned());
                 return true;
             }
@@ -492,37 +512,14 @@ impl App {
         }
     }
 
-    /// An input event's age for the latency benchmark while its test runs: SDL stamps events in
-    /// `SDL_GetTicksNS` time.
+    /// An input event's wait for the latency benchmark while its test runs.
     pub(crate) fn latency_input(&mut self, event: &SDL_Event) {
         if !self.latency_bench.timing() {
             return;
         }
-        // SAFETY: every event starts with its type and timestamp.
-        let (kind, stamp) = unsafe { (SDL_EventType(event.r#type), event.common.timestamp) };
-        let input = matches!(
-            kind,
-            SDL_EVENT_KEY_DOWN
-                | SDL_EVENT_KEY_UP
-                | SDL_EVENT_MOUSE_MOTION
-                | SDL_EVENT_MOUSE_BUTTON_DOWN
-                | SDL_EVENT_MOUSE_BUTTON_UP
-                | SDL_EVENT_MOUSE_WHEEL
-                | SDL_EVENT_GAMEPAD_AXIS_MOTION
-                | SDL_EVENT_GAMEPAD_BUTTON_DOWN
-                | SDL_EVENT_GAMEPAD_BUTTON_UP
-                | SDL_EVENT_FINGER_DOWN
-                | SDL_EVENT_FINGER_UP
-                | SDL_EVENT_FINGER_MOTION
-                | SDL_EVENT_PEN_DOWN
-                | SDL_EVENT_PEN_UP
-                | SDL_EVENT_PEN_MOTION
-        );
-        if input && stamp > 0 {
-            // SAFETY: SDL is up.
-            let age = unsafe { SDL_GetTicksNS() }.saturating_sub(stamp);
-            self.latency_bench.input(age.min(i64::MAX as u64) as i64);
-        }
+        // SAFETY: SDL is up.
+        self.latency_bench
+            .input_event(event, unsafe { SDL_GetTicksNS() });
     }
 
     pub(super) fn drain_screenshot_results(&mut self) -> bool {
@@ -602,6 +599,13 @@ pub(crate) fn animations_seen(flags: SDL_WindowFlags) -> bool {
 /// Whether the window is on screen at all: not minimized or hidden.
 pub(crate) fn window_shown(flags: SDL_WindowFlags) -> bool {
     flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) == 0
+}
+
+/// Whether somebody can look at the stream's picture: its window on screen and not covered. Under
+/// Wayland a minimized window only counts as covered. The one with the keys is seen in any case.
+pub(crate) fn picture_seen(flags: SDL_WindowFlags) -> bool {
+    window_shown(flags)
+        && flags & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_INPUT_FOCUS) != SDL_WINDOW_OCCLUDED
 }
 
 /// Builds a synthetic SDL mouse-motion event for SC26 trackpad launcher cursor movement

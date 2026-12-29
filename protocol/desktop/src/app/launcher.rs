@@ -10,9 +10,12 @@ mod helpers;
 pub(crate) use helpers::{
     FolderPick, StickNav, TriggerNav, animations_seen, controllers_focused,
     effective_launcher_window_mode, launcher_focus_after_stream, launcher_gamepad_input_allowed,
-    pointer_input, sc26_stream_local_routing_allowed, ui_gamepad_navigation_allowed, window_shown,
+    picture_seen, pointer_input, sc26_stream_local_routing_allowed, ui_gamepad_navigation_allowed,
+    window_shown,
 };
-use helpers::{decodes_on_device, synth_sc26_mouse_button, synth_sc26_mouse_motion};
+use helpers::{
+    decodes_on_device, launcher_button, synth_sc26_mouse_button, synth_sc26_mouse_motion,
+};
 
 /// Dispatch focus before launcher shortcuts and the normal egui fallback. The wheel turns the window
 /// under the pointer, focused or not, as every desktop does.
@@ -53,12 +56,28 @@ fn needs_launcher_focus(kind: SDL_EventType, mobile: bool) -> bool {
 impl App {
     /// A retry must keep the original PC, app and resume intent, even if discovery has
     /// changed the current selection. The PC may have disappeared while connecting.
-    fn attempt_failed(&mut self, connecting: &Connecting, body: String) {
+    fn attempt_failed(&mut self, connecting: &Connecting, body: String, failure: ui::Failure) {
         let plan = connecting.plan();
-        let kind = LaunchKind::of_plan(plan.joined, plan.small_stream_input_only, plan.mic_only);
+        if self.split_launch_failed() {
+            // The other side stays on screen, so there is no launcher card to refresh the list.
+            if failure == ui::Failure::AppMissing {
+                self.hosts.load_apps(plan.host_id);
+                self.hosts.refresh_native(plan.host_id, true);
+            }
+            return;
+        }
+        if plan.pause_and_play.is_some() && failure != ui::Failure::AppMissing {
+            // A retry card only remembers an ordinary launch, never this guarded choice.
+            self.failed_launch = None;
+            self.launcher
+                .message(tr("The stream could not start"), body);
+            return;
+        }
+        let kind = LaunchKind::of_plan(plan.joined, plan.small_stream_input_only, plan.audio_only);
         // An automatic reconnect doesn't join, so the PC says that no game of this device runs. The
         // game may well run: Reconnect joins it, and finds out.
-        let body = if plan.joined && !plan.join && body == nightjar_policy::continue_here::APP_GONE {
+        let body = if plan.joined && !plan.join && body == nightjar_policy::continue_here::APP_GONE
+        {
             tr("The connection to the PC was lost.").to_owned()
         } else {
             body
@@ -73,16 +92,21 @@ impl App {
             notice: None,
             hint: None,
         };
-        self.failed_launch = Some((plan.host_id, plan.app.id, plan.resume, kind));
+        self.failed_launch = (failure != ui::Failure::AppMissing).then_some((
+            plan.host_id,
+            plan.app.id,
+            plan.resume,
+            kind,
+        ));
         self.kept = self.kept.after(plan);
         self.launcher.connection_failed(
             view,
             body,
             Some(ui::settings_line(mode)),
-            if plan.recovery.is_some() {
+            if plan.recovery.is_some() && failure == ui::Failure::Start {
                 ui::Failure::Reconnect
             } else {
-                ui::Failure::Start
+                failure
             },
         );
     }
@@ -168,9 +192,9 @@ pub(crate) fn drain_work_intents(
     work.drain_intents(launcher, hosts, client_display)
 }
 
-/// Whether the pass egui asked for, `wait` from now, belongs to this turn of the loop. iPhone Duo's
-/// turns come `once_per_refresh`, and each looks a moment earlier after the last pass than a whole
-/// `frame`: held to the full frame it would skip to the next turn at random, and a page coasting
+/// Whether the pass egui asked for, `wait` from now, belongs to this turn of the loop. On iPhone,
+/// iPad and Apple TV the turns come `once_per_refresh`, and each looks a moment earlier after the last pass
+/// than a whole `frame`: held to the full frame it would skip to the next turn at random, and a page coasting
 /// after a flick moved by one and two refreshes in turn, which shook. There less than half a frame
 /// early is now.
 fn repaint_is_due(wait: Duration, frame: Duration, once_per_refresh: bool) -> bool {
@@ -273,9 +297,9 @@ pub(crate) fn refreshes_hdr_display(kind: SDL_EventType) -> bool {
 }
 
 impl App {
-    /// Keeps the screen at its full refresh rate in a stream above 60 fps. iPhone Duo: also while a
-    /// page is under a finger, coasts or animates (the launcher drew within the last moment), and in
-    /// any stream without a display link of its own. Lets it rest while the home screen stands still.
+    /// Keeps the screen at its full refresh rate in a stream above 60 fps, and while a page is under a
+    /// finger, coasts or animates (the launcher drew within the last moment). iPhone Duo: also in any
+    /// stream without a display link of its own. Lets it rest while the home screen stands still.
     #[cfg(target_os = "ios")]
     pub(crate) fn pace_display(&self) {
         let ms_ago = |at: Option<Instant>| at.map(|at| at.elapsed().as_millis() as u64);
@@ -287,22 +311,68 @@ impl App {
         };
         ios_bridge::rest_display(home.rests());
         let duo = ios_bridge::known_foldable();
-        let moving = duo
-            && LAUNCHER_DREW
-                .with(Cell::get)
-                .is_some_and(|drew| drew.elapsed() < Duration::from_millis(500));
+        let moving = LAUNCHER_DREW
+            .with(Cell::get)
+            .is_some_and(|drew| drew.elapsed() < Duration::from_millis(500));
         let streaming = self.streaming.as_ref().is_some_and(|(streaming, _)| {
             streaming.needs_full_rate() || (duo && !streaming.asks_for_full_rate())
         });
         ios_bridge::hold_full_rate(streaming || moving);
     }
 
-    /// Refreshes `launcher.hdr_display` from the single-source-of-truth display HDR probe.
+    /// In a stream iOS wants a swipe from the screen's edge twice before it leaves the app, so that a
+    /// finger in the game does not. In the launcher the first swipe up goes to the Home Screen.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn hold_edge_swipes(&self) {
+        let hold = if self.streaming.is_some() { c"2" } else { c"0" };
+        // SDL asks iOS again only when the value changes.
+        sdl::set_hint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, hold);
+    }
+
+    /// Asks iOS for a connected monitor while a stream starts (`Streaming::follow_monitor` does while
+    /// one runs), and gives it back after: iOS mirrors the device then, launcher and all.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn follow_monitor_want(&mut self) {
+        if self.streaming.is_some() {
+            return;
+        }
+        let want = self.launcher.settings.external_display && self.launch_pending();
+        ios_bridge::monitor::want(ios_bridge::uikit_window(self.window), want);
+        if !want && !ios_bridge::monitor::window().is_null() {
+            ios_bridge::monitor::hide();
+            // Settings shows the device's own size again.
+            self.launcher.display = stream_display_of(self.window);
+        }
+    }
+
     pub(crate) fn refresh_hdr_display(&mut self) {
+        self.sync_settings_display(true);
+    }
+
+    /// Check before and after navigation. Only entry and display events
+    /// need the window's current size, scale and HDR capabilities.
+    fn sync_settings_display(&mut self, changed: bool) {
+        let refreshed = ui::viewport_scale::sync_settings_display(
+            &self.gui.ctx,
+            self.launcher.screen,
+            &mut self.hdr_probed_for_settings,
+            changed,
+            || {
+                (!self.launcher.tv && !cfg!(target_os = "ios"))
+                    .then(|| Gui::overlay_screen(self.window, Scale::of(self.window)))
+            },
+        );
+        if !changed && !refreshed {
+            return;
+        }
         let capable = sdl::display_hdr_capable(self.window, self.renderer);
         if self.launcher.hdr_display != capable {
             self.launcher.hdr_display = capable;
             self.window_changed = true;
+        }
+        #[cfg(windows)]
+        {
+            self.calibration_display_hdr = self.window_shows_hdr();
         }
     }
     /// Whether controller navigation of launcher menus is currently enabled.
@@ -335,7 +405,9 @@ impl App {
     /// Gamepad buttons and the left stick become arrow keys, Enter and Escape for egui.
     /// Returns `true` when navigation emitted a key or updated held stick state.
     pub(crate) fn navigate(&mut self, event: &SDL_Event) -> bool {
-        if self.streaming.is_none() && !self.ui_gamepad_enabled() {
+        // Every way into the menus comes through here, so this is where the controller test has them.
+        let captured = self.launcher.controllers_captured();
+        if self.streaming.is_none() && (captured || !self.ui_gamepad_enabled()) {
             self.stick_nav.clear();
             self.trigger_nav.clear();
             self.nav_repeat.clear();
@@ -345,12 +417,12 @@ impl App {
         unsafe {
             match SDL_EventType(event.r#type) {
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
+                    let button = launcher_button(&mut self.launcher, &event.gbutton);
                     let swap = if self.streaming.is_some() {
-                        self.pads.swap_face_buttons
+                        split::menu_pads(self.split.as_ref(), &self.pads).swap_face_buttons
                     } else {
                         self.launcher.settings.swap_face_buttons
                     };
-                    let button = SDL_GamepadButton(i32::from(event.gbutton.button));
                     let key = match button {
                         SDL_GAMEPAD_BUTTON_DPAD_UP => Some(egui::Key::ArrowUp),
                         SDL_GAMEPAD_BUTTON_DPAD_DOWN => Some(egui::Key::ArrowDown),
@@ -401,6 +473,11 @@ impl App {
                                                 self.launcher.profiles.screen = Some(screen);
                                                 #[cfg(target_os = "linux")]
                                                 crate::startup::refresh_linux_vrr_support(
+                                                    self.window,
+                                                    &mut self.launcher,
+                                                );
+                                                #[cfg(target_os = "macos")]
+                                                crate::startup::refresh_mac_vrr_support(
                                                     self.window,
                                                     &mut self.launcher,
                                                 );
@@ -561,8 +638,7 @@ impl App {
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN
                     | SDL_EVENT_GAMEPAD_BUTTON_UP
                     | SDL_EVENT_GAMEPAD_AXIS_MOTION
-            ) && (self.launcher.screen != Screen::Controllers || !self.launcher.controller_test)
-                && self.navigate(event)
+            ) && self.navigate(event)
             {
                 self.window_changed = true;
             }
@@ -573,6 +649,7 @@ impl App {
     /// Steam overlay.
     pub(super) fn drop_launcher_pad_holds(&mut self) {
         self.pads.stop_rumble();
+        self.launcher.end_controller_test();
         self.stick_nav.clear();
         self.trigger_nav.clear();
         self.nav_repeat.clear();
@@ -610,7 +687,11 @@ impl App {
         };
         let focused = controllers_focused(flags);
         let shown = window_shown(flags);
-        let route_local = self.ui_gamepad_enabled() && focused && shown && self.pads.has_sc26();
+        let route_local = self.ui_gamepad_enabled()
+            && focused
+            && shown
+            && self.pads.has_sc26()
+            && !self.launcher.controllers_captured();
         let mut held_before = Sc26StreamPointerButtons::load(&self.gui);
         if events.is_empty() && !held_before.any_held() {
             return;
@@ -683,6 +764,9 @@ impl App {
     }
 
     pub(super) fn handle_launcher_event(&mut self, event: &SDL_Event) {
+        if cfg!(target_os = "tvos") && nightjar_desktop_media::siri_remote::pointer_select(event) {
+            return;
+        }
         if self.work.handle_sdl_event(event) {
             self.drain_work_agent_action();
             self.window_changed = true;
@@ -733,8 +817,7 @@ impl App {
                 return;
             }
         }
-        let controller_test =
-            self.launcher.screen == Screen::Controllers && self.launcher.controller_test;
+        let controller_test = self.launcher.controllers_captured();
         if launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held()) {
             LAUNCHER_WAKE_EVENTS.with(|n| n.set(n.get().wrapping_add(1)));
         }
@@ -748,7 +831,20 @@ impl App {
         self.window_changed |= window_needs_a_frame(SDL_EventType(unsafe { event.r#type }));
         self.follow_steam_overlay();
         let pad_allowed = self.launcher_gamepad_allowed();
+        if let Some(finger) = input_source::finger(event, input_source::is_touch_screen) {
+            self.launcher.finger = finger;
+            // One plugged in since the start, or one the system only tells of when it is touched.
+            self.launcher.touch_screen |= finger && stream::finger_taps::OFFERED;
+        }
         if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id)) {
+            // SAFETY: reading the event type.
+            let kind = SDL_EventType(unsafe { event.r#type });
+            if self.link_refuses_press(event) {
+                return;
+            }
+            if kind != SDL_EVENT_MOUSE_MOTION {
+                self.link_page_used();
+            }
             if matches!(source, input_source::InputSource::Pad(_)) {
                 if pad_allowed {
                     self.screen_awake.active(Instant::now());
@@ -760,8 +856,11 @@ impl App {
         }
         // SAFETY: reading the event type.
         let kind = SDL_EventType(unsafe { event.r#type });
+        // A pointer that only moves takes no ring from the keys.
+        self.launcher.clicked |= kind == SDL_EVENT_MOUSE_BUTTON_DOWN;
         self.note_gamepad_activity(event);
         self.note_render_device(kind);
+        self.note_display_colors(kind);
         if kind == SDL_EVENT_SYSTEM_THEME_CHANGED {
             // The System theme follows at once: the next frame has the other look.
             self.launcher.system_light = sdl::system_light();
@@ -771,6 +870,9 @@ impl App {
             && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind))
         {
             window_place::set_minimum_size(self.window);
+            if kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED && self.hdr_probed_for_settings {
+                self.refresh_hdr_display();
+            }
         }
         if another_display(kind) {
             self.gui.set_refresh(display_of(self.window).refresh_hz);
@@ -789,6 +891,9 @@ impl App {
         if refreshes_hdr_display(kind) {
             if kind != SDL_EVENT_WINDOW_FOCUS_GAINED {
                 sdl::forget_swapchain_answers();
+            } else {
+                // The player may come from the system's touch settings.
+                self.launcher.taps_kept = stream::finger_taps::system_keeps_taps();
             }
             self.refresh_hdr_display();
         }
@@ -823,13 +928,17 @@ impl App {
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
                     self.pads.stop_rumble();
                     if self.can_hide_to_tray() {
+                        self.give_up_unseen_start();
                         self.hide_to_tray();
                     } else {
                         self.running = false;
                     }
                 }
                 SDL_EVENT_GAMEPAD_ADDED => {
-                    if let Err(why) = self.pads.added(event.gdevice.which) {
+                    // Split screen's other side may get it, while neither side plays.
+                    if !self.split_route_event(event)
+                        && let Err(why) = self.pads.added(event.gdevice.which)
+                    {
                         self.launcher
                             .notify(tr("Controller not connected"), why.message());
                     }
@@ -839,6 +948,8 @@ impl App {
                     self.stick_nav.remove_pad(event.gdevice.which.0);
                     self.trigger_nav.remove_pad(event.gdevice.which.0);
                     self.nav_repeat.remove_pad(event.gdevice.which.0);
+                    // Split screen's other side may have it, while neither side plays.
+                    self.split_route_event(event);
                     self.pads.removed(event.gdevice.which);
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN
@@ -848,9 +959,7 @@ impl App {
                         self.stick_nav.clear();
                         self.trigger_nav.clear();
                         self.nav_repeat.clear();
-                    } else if self.launcher.screen != Screen::Controllers
-                        || !self.launcher.controller_test
-                    {
+                    } else {
                         self.navigate(event);
                     }
                 }
@@ -900,11 +1009,173 @@ impl App {
         }
     }
 
+    /// The start under way: a cancelled one's worker reaped, the worker's answer taken (the stream
+    /// begins, or the start failed), and a start that stopped answering ended. Returns whether
+    /// anything changed. The launcher's frame runs it, and so does a split screen frame while a
+    /// side starts beside the one playing (`app::split`).
+    pub(crate) fn poll_attempt(&mut self) -> bool {
+        // A cancelled start's worker may still be inside a call that cannot be stopped; it ends on
+        // its own, and a stream it makes late is stopped there.
+        let was_busy = self.attempts.is_busy();
+        self.attempts.reap();
+        if was_busy && !self.attempts.is_busy() && self.streaming.is_none() {
+            self.ui_feedback.resume_after_stream();
+        }
+        for ended in self.attempts.drain_teardowns() {
+            self.push_teardown(ended);
+        }
+        // The worker's answer comes first: one that arrives just as its deadline passes is a
+        // result, not silence (a start that keeps reporting stages moves its deadline, `poll`).
+        let mut answered = false;
+        if let Some(c) = self.attempts.current_mut() {
+            match c.poll() {
+                Ok(Some((session, facts))) => {
+                    answered = true;
+                    let connecting = self.attempts.take().expect("connecting");
+                    for ended in connecting.take_teardowns() {
+                        self.push_teardown(ended);
+                    }
+                    if decodes_on_device(connecting.plan())
+                        && !connecting.plan().device.holds(self.renderer_device())
+                    {
+                        // SDL made its Direct3D 11 device again while connecting (a driver reset):
+                        // the decoder's pictures are on the old device, which nothing draws.
+                        let why = connecting
+                            .plan()
+                            .device
+                            .removed_reason()
+                            .map_or(String::new(), |why| {
+                                format!(" (the old one was removed: {why})")
+                            });
+                        eprintln!(
+                            "nightjar: the renderer's Direct3D 11 device changed while connecting{why}; the stream ends"
+                        );
+                        self.push_teardown(stream::reap_session(session));
+                        self.attempt_failed(&connecting, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned(), ui::Failure::Start);
+                    } else {
+                        self.begin_stream(connecting, session, facts);
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(failed) => {
+                    answered = true;
+                    // A recovery that gave up may have set a session aside to stop: keep its
+                    // teardown before the attempt goes.
+                    for ended in self.attempts.drain_teardowns() {
+                        self.push_teardown(ended);
+                    }
+                    let gone = self.attempts.take();
+                    self.ui_feedback.resume_after_stream();
+                    match failed {
+                        ConnectFailed::Message(e) => match gone {
+                            Some(c) => {
+                                // SAFETY: the launcher owns a live window while connecting.
+                                let away = unsafe {
+                                    SDL_GetWindowFlags(self.window)
+                                        & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)
+                                        != 0
+                                };
+                                if let Some(mut plan) = c
+                                    .failed_video_rejoin(away)
+                                    .and_then(|p| self.recover_video(p))
+                                {
+                                    self.refresh_plan(&mut plan);
+                                    let stopping = self.take_stopping();
+                                    self.begin_attempt(plan, stopping);
+                                } else {
+                                    self.attempt_failed(&c, e, ui::Failure::Start);
+                                }
+                            }
+                            None => self.launcher.message(tr("The stream could not start"), e),
+                        },
+                        ConnectFailed::AppMissing(message) => match gone {
+                            Some(c) => self.attempt_failed(&c, message, ui::Failure::AppMissing),
+                            None => self
+                                .launcher
+                                .message(tr("The stream could not start"), message),
+                        },
+                        ConnectFailed::ConfirmReplace { plan, played } => {
+                            if !self.open_play_game_running() {
+                                self.ask_replace(plan, played);
+                            }
+                        }
+                        ConnectFailed::Moved { host, app, device } => {
+                            self.show_moved(host, app, device)
+                        }
+                        ConnectFailed::PackedRefused(plan) => {
+                            self.restart_without_full_chroma(&plan)
+                        }
+                    }
+                }
+            }
+        }
+        if !answered && self.attempts.overdue(Instant::now()) {
+            answered = true;
+            // The worker stopped answering (a decoder made or a device created while the driver
+            // resets): the screen ends the attempt and says so instead of waiting for ever.
+            let connecting = self.attempts.take().expect("an overdue start");
+            eprintln!(
+                "nightjar: the start did not answer within {} s; the attempt ends",
+                stream::CONNECT_TIMEOUT.as_secs()
+            );
+            // Before the failure is dealt with: split screen's other side may reconnect at once.
+            self.ui_feedback.resume_after_stream();
+            self.attempt_failed(
+                &connecting,
+                stream::connect_timeout_text(),
+                ui::Failure::Start,
+            );
+            self.attempts.end(connecting);
+        }
+        answered
+    }
+
+    /// The PC answered a quit: what waited for it starts, or its failure is said.
+    pub(crate) fn quit_answered(&mut self, id: u64, result: Result<(), String>) {
+        match result {
+            Err(e)
+                if self
+                    .quitting_on_leave
+                    .as_ref()
+                    .is_some_and(|(host, _)| *host == id) =>
+            {
+                let (_, name) = self.quitting_on_leave.take().expect("checked above");
+                // The game is still running on the PC, which its card shows; a toast, not a modal.
+                self.launcher.toast(crate::hosts::quit_failure(&e, &name));
+            }
+            Ok(()) => {
+                if self
+                    .quitting_on_leave
+                    .as_ref()
+                    .is_some_and(|(host, _)| *host == id)
+                {
+                    self.quitting_on_leave = None;
+                }
+                if self.pending_launch.is_some_and(|(host, _)| host == id) {
+                    let (_, app) = self.pending_launch.take().expect("checked above");
+                    self.launch(id, app, false, LaunchKind::Stream, LaunchFrom::Replace);
+                }
+            }
+            Err(e) => {
+                if self.pending_launch.is_some_and(|(host, _)| host == id) {
+                    self.pending_launch = None;
+                }
+                let name = self.hosts.get(id).map_or_else(
+                    || tr("the running app").to_owned(),
+                    |h| crate::ui::running_name(&h.ui_view()),
+                );
+                self.launcher.toast(crate::hosts::quit_failure(&e, &name));
+            }
+        }
+    }
+
     /// Whether the player is just in the launcher: nothing streams, starts, ends or waits, nothing
     /// was opened from outside for one stream, and an answer can be saved.
     fn may_ask_about_pacing(&mut self) -> bool {
         self.launcher.settings.balanced_pacing_notice
             && self.streaming.is_none()
+            && self.split.is_none()
             && !self.start_waits()
             && self.pending_replace.is_none()
             && self.pending_end.is_none()
@@ -988,7 +1259,7 @@ impl App {
         }
         #[cfg(target_os = "linux")]
         self.apply_renderer_choice();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "tvos"))]
         self.leave_hdr_after_stream();
         #[cfg(windows)]
         self.apply_graphics_card();
@@ -1051,7 +1322,9 @@ impl App {
         // `gui.run()` so completion toasts appear immediately on the very next drawn frame.
         state_changed |= self.drain_screenshot_results();
         // Before a stream this frame may start, which holds the screen itself.
-        self.screen_awake.apply(Instant::now());
+        let transfer = self.launcher.transfer_needs_screen();
+        self.screen_awake.apply(Instant::now(), transfer);
+        ios_bridge::finish_in_background(transfer);
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
         #[cfg(any(windows, target_os = "linux"))]
         if self.is_renderer_lost() {
@@ -1065,6 +1338,8 @@ impl App {
             self.qr_scanned(scanned);
             state_changed = true;
         }
+        self.search_step();
+        self.take_search_press();
         self.open_waiting_link();
         if !had_dialog && !matches!(self.launcher.dialog, Dialog::None) {
             state_changed = true;
@@ -1092,7 +1367,8 @@ impl App {
                     let host = self.network_test.take().unwrap().host;
                     match result {
                         // Its result replaces the running test's dialog, as Android's does.
-                        Ok(network_test::Outcome::Connection(result)) => {
+                        Ok(network_test::Outcome::Connection(result, path)) => {
+                            self.keep_connection_speed(host, &result, path);
                             self.launcher.ask(Dialog::ConnectionTest { host, result })
                         }
                         // A pace confirmed twice is a notice; one past some loss limits says why in a dialog.
@@ -1154,6 +1430,7 @@ impl App {
                 self.launch_ready(host, app, resume, kind);
             }
         }
+        state_changed |= self.backup_step();
         if let Some((export, receiver)) = &self.shortcut_file
             && let Ok(result) = receiver.try_recv()
         {
@@ -1180,6 +1457,28 @@ impl App {
                 },
                 Ok(None) => {}
                 Err(e) => self.launcher.message(tr("File dialog unavailable"), e),
+            }
+        }
+        state_changed |= self.poll_moonlight();
+        state_changed |= self.poll_pictures();
+        if let Some((title, result)) = self
+            .game_shortcut
+            .as_ref()
+            .and_then(|made| Some((made.title.clone(), made.answer.try_recv().ok()?)))
+        {
+            state_changed = true;
+            self.game_shortcut = None;
+            match result {
+                Ok(true) if cfg!(windows) => self
+                    .launcher
+                    .toast(trf("The shortcut to {} is on your desktop.", &[&title])),
+                Ok(true) => self
+                    .launcher
+                    .toast(trf("{} is in your app menu now.", &[&title])),
+                Ok(false) => {}
+                Err(why) => self
+                    .launcher
+                    .notify(tr("Could not create the shortcut"), why),
             }
         }
         if let Some(result) = self
@@ -1275,22 +1574,8 @@ impl App {
             state_changed = true;
             self.identity = None;
             match result {
-                Ok(identity) => {
-                    let saved = nightjar_core::hosts::IdentityFile {
-                        unique_id: identity.unique_id().to_owned(),
-                        certificate_pem: identity.certificate_pem().to_owned(),
-                        private_key_pem: identity.private_key_pem().to_owned(),
-                    };
-                    if let Err(e) = self.identity_store.save_identity(&saved) {
-                        eprintln!("nightjar: saving the pairing key failed: {e}");
-                        self.launcher.notify(
-                                crate::strings::tr("Could not save this choice"),
-                                crate::strings::trf(
-                                    "The pairing key could not be saved, so the PCs paired with this device have to be paired again after a restart: {}",
-                                    &[&e],
-                                ),
-                            );
-                    }
+                Ok(made) => {
+                    let identity = self.keep_first_identity(made);
                     self.hosts.set_identity(Arc::new(identity));
                     self.launcher.identity_ready = true;
                     self.hosts.poll(true, None);
@@ -1314,6 +1599,7 @@ impl App {
         }
         let had_pending_end = self.pending_end.is_some();
         self.show_pending_end();
+        self.tip_step();
         if had_pending_end && self.pending_end.is_none() {
             state_changed = true;
         }
@@ -1356,6 +1642,9 @@ impl App {
                 }
                 HostEvent::Paired { id, result, .. } => {
                     let id = self.hosts.canonical_id(id);
+                    if result.is_ok() {
+                        self.paired_again(id);
+                    }
                     if let Dialog::Pairing { host, .. } = &mut self.launcher.dialog
                         && self.hosts.canonical_id(*host) == id
                     {
@@ -1376,41 +1665,7 @@ impl App {
                         self.launcher.open(Screen::Apps(id));
                     }
                 }
-                HostEvent::Quit { id, result } => match result {
-                    Err(e)
-                        if self
-                            .quitting_on_leave
-                            .as_ref()
-                            .is_some_and(|(host, _)| *host == id) =>
-                    {
-                        let (_, name) = self.quitting_on_leave.take().expect("checked above");
-                        // The game is still running on the PC, which its card shows; a toast, not a modal.
-                        self.launcher.toast(crate::hosts::quit_failure(&e, &name));
-                    }
-                    Ok(()) => {
-                        if self
-                            .quitting_on_leave
-                            .as_ref()
-                            .is_some_and(|(host, _)| *host == id)
-                        {
-                            self.quitting_on_leave = None;
-                        }
-                        if self.pending_launch.is_some_and(|(host, _)| host == id) {
-                            let (_, app) = self.pending_launch.take().expect("checked above");
-                            self.launch(id, app, false, LaunchKind::Stream, LaunchFrom::Replace);
-                        }
-                    }
-                    Err(e) => {
-                        if self.pending_launch.is_some_and(|(host, _)| host == id) {
-                            self.pending_launch = None;
-                        }
-                        let name = self.hosts.get(id).map_or_else(
-                            || tr("the running app").to_owned(),
-                            |h| crate::ui::running_name(&h.ui_view()),
-                        );
-                        self.launcher.toast(crate::hosts::quit_failure(&e, &name));
-                    }
-                },
+                HostEvent::Quit { id, result } => self.quit_answered(id, result),
                 // A packet that could not be sent at all (no network, no route) ends the wait.
                 // Only the running wake ends: a send of a cancelled one may fail after a new one began.
                 HostEvent::Wake {
@@ -1485,8 +1740,7 @@ impl App {
                     result.map(|s| s.into_ui(&mut self.pending_power_handed, ask)),
                 ),
                 HostEvent::HostUpdate { id, name, result } => {
-                    self.launcher
-                        .update_answered(id, &name, result.map(hosts::UpdateStep::into_ui))
+                    self.launcher.update_answered(id, &name, result)
                 }
                 HostEvent::PairingAnswer {
                     id,
@@ -1522,6 +1776,19 @@ impl App {
                     };
                     self.launcher.notify(title, e);
                 }
+                HostEvent::GameUpdate {
+                    store,
+                    title,
+                    result,
+                    ..
+                } => match result {
+                    Ok(true) => self
+                        .launcher
+                        .toast(nightjar_desktop_ui::console::update_asked(&store, &title)),
+                    // Up to date or updating by now: the line on the page says so.
+                    Ok(false) => {}
+                    Err(e) => self.launcher.notify(tr("Could not update the game"), e),
+                },
                 // Nothing changed on the PC: the game keeps running and the prompt says why not. No
                 // stream follows to use the PIN's grant.
                 HostEvent::ContinueHere { result: Err(e), .. } => {
@@ -1548,7 +1815,7 @@ impl App {
                     app,
                     device: Some(device),
                 } if self.streaming.is_none() && !self.launch_pending() => {
-                    eprintln!("nightjar: the stream moved to {device}");
+                    eprintln!("nightjar: the stream moved to {device:?}");
                     self.show_moved(id, app, device);
                 }
                 HostEvent::MoveWatched {
@@ -1579,14 +1846,20 @@ impl App {
             }
         }
         let teardown_pending = self.teardowns_busy();
-        self.work.set_stream_audio_suppressed(
-            ui_feedback::launcher_audio_suppressed(
+        self.work
+            .set_stream_audio_suppressed(ui_feedback::launcher_audio_suppressed(
                 self.streaming.is_some(),
                 self.attempts.is_busy(),
                 teardown_pending,
-            ),
-        );
-        let work_state_changed = self.work.poll_runtime_with_launcher(&mut self.launcher);
+            ));
+        let ui_feedback = &mut self.ui_feedback;
+        let work_state_changed =
+            self.work
+                .poll_runtime_with_launcher_suspending(&mut self.launcher, &mut || {
+                    if ui_feedback::ISOLATE_WORK_AUDIO {
+                        ui_feedback.suspend_for_stream();
+                    }
+                });
         if work_state_changed {
             state_changed = true;
         }
@@ -1635,11 +1908,17 @@ impl App {
         self.wake_step();
         let had_replace = self.pending_replace.is_some();
         self.replace_step();
+        self.split_home_step();
+        if !self.stream_holds_renderer() && !self.stream_comes() {
+            self.lock_watch.stop();
+        }
         if had_replace && self.pending_replace.is_none() {
             state_changed = true;
         }
         state_changed |= self.pair_added_step();
+        state_changed |= self.take_over_step();
         self.autostream_step();
+        self.link_step();
         self.cli_step();
         let had_second_screen = self.second_screen.is_some();
         self.second_screen_step();
@@ -1649,93 +1928,12 @@ impl App {
         if self.may_ask_about_pacing() {
             state_changed |= self.launcher.ask_balanced_pacing();
         }
-        // A cancelled start's worker may still be inside a call that cannot be stopped; it ends on
-        // its own, and a stream it makes late is stopped there.
-        let was_busy = self.attempts.is_busy();
-        self.attempts.reap();
-        if was_busy && !self.attempts.is_busy() && self.streaming.is_none() {
-            self.ui_feedback.resume_after_stream();
+        let was_streaming = self.streaming.is_some();
+        state_changed |= self.poll_attempt();
+        // A stream began: its first frame is the stream's, not the launcher's.
+        if !was_streaming && self.streaming.is_some() {
+            return;
         }
-        for ended in self.attempts.drain_teardowns() {
-            self.push_teardown(ended);
-        }
-        // The worker's answer comes first: one that arrives just as its deadline passes is a
-        // result, not silence (a start that keeps reporting stages moves its deadline, `poll`).
-        let mut answered = false;
-        if let Some(c) = self.attempts.current_mut() {
-            match c.poll() {
-                Ok(Some((session, facts))) => {
-                    answered = true;
-                    let connecting = self.attempts.take().expect("connecting");
-                    for ended in connecting.take_teardowns() {
-                        self.push_teardown(ended);
-                    }
-                    if decodes_on_device(connecting.plan())
-                        && !connecting.plan().device.holds(self.renderer_device())
-                    {
-                        // SDL made its Direct3D 11 device again while connecting (a driver reset):
-                        // the decoder's pictures are on the old device, which nothing draws.
-                        let why = connecting
-                            .plan()
-                            .device
-                            .removed_reason()
-                            .map_or(String::new(), |why| {
-                                format!(" (the old one was removed: {why})")
-                            });
-                        eprintln!(
-                            "nightjar: the renderer's Direct3D 11 device changed while connecting{why}; the stream ends"
-                        );
-                        self.push_teardown(stream::reap_session(session));
-                        self.attempt_failed(&connecting, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned());
-                    } else {
-                        self.begin_stream(connecting, session, facts);
-                        return;
-                    }
-                }
-                Ok(None) => {}
-                Err(failed) => {
-                    answered = true;
-                    // A recovery that gave up may have set a session aside to stop: keep its
-                    // teardown before the attempt goes.
-                    for ended in self.attempts.drain_teardowns() {
-                        self.push_teardown(ended);
-                    }
-                    let gone = self.attempts.take();
-                    self.ui_feedback.resume_after_stream();
-                    match failed {
-                        ConnectFailed::Message(e) => match gone {
-                            Some(c) => self.attempt_failed(&c, e),
-                            None => self.launcher.message(tr("The stream could not start"), e),
-                        },
-                        ConnectFailed::ConfirmReplace { plan, played } => {
-                            if !self.open_play_game_running() {
-                                self.ask_replace(plan, played);
-                            }
-                        }
-                        ConnectFailed::Moved { host, app, device } => {
-                            self.show_moved(host, app, device)
-                        }
-                        ConnectFailed::PackedRefused(plan) => {
-                            self.restart_without_full_chroma(&plan)
-                        }
-                    }
-                }
-            }
-        }
-        if !answered && self.attempts.overdue(Instant::now()) {
-            state_changed = true;
-            // The worker stopped answering (a decoder made or a device created while the driver
-            // resets): the screen ends the attempt and says so instead of waiting for ever.
-            let connecting = self.attempts.take().expect("an overdue start");
-            eprintln!(
-                "nightjar: the start did not answer within {} s; the attempt ends",
-                stream::CONNECT_TIMEOUT.as_secs()
-            );
-            self.attempt_failed(&connecting, stream::connect_timeout_text());
-            self.attempts.end(connecting);
-            self.ui_feedback.resume_after_stream();
-        }
-        state_changed |= answered;
 
         // Outside the frame: egui can run it twice, and the answer comes only once.
         if let Some(part) = self.updates.step() {
@@ -1768,8 +1966,7 @@ impl App {
         let flags_now = unsafe { SDL_GetWindowFlags(self.window) };
         let shown_now = window_shown(flags_now);
         let animations_seen_now = animations_seen(flags_now);
-        let controller_test =
-            self.launcher.screen == Screen::Controllers && self.launcher.controller_test;
+        let controller_test = self.launcher.controllers_captured();
         let busy_or_animating = busy
             || self.screenshot_requested
             || self.latency_bench.timing()
@@ -1781,11 +1978,12 @@ impl App {
             }
             return;
         }
+        let once_per_refresh = cfg!(any(target_os = "ios", target_os = "tvos"));
         let repaint_due = animations_seen_now && {
             let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
             self.gui
                 .repaint_in(frame)
-                .is_some_and(|wait| repaint_is_due(wait, frame, ios_bridge::known_foldable()))
+                .is_some_and(|wait| repaint_is_due(wait, frame, once_per_refresh))
         };
         if !should_run_launcher_ui(LauncherUiGate {
             shown: shown_now,
@@ -1829,7 +2027,7 @@ impl App {
                 hint: {
                     let plan = c.plan();
                     let role = plan.app.role(plan.small_stream_input_only);
-                    (!plan.mic_only)
+                    (plan.audio_only.is_none())
                         .then(|| self.connecting_hint(&c.settings, role))
                         .flatten()
                 },
@@ -1894,14 +2092,7 @@ impl App {
             });
         #[cfg(feature = "demo-library")]
         let demo_scrolling = self.demo_scrolling();
-        if self.launcher.screen == Screen::Settings {
-            if !self.hdr_probed_for_settings {
-                self.refresh_hdr_display();
-                self.hdr_probed_for_settings = true;
-            }
-        } else {
-            self.hdr_probed_for_settings = false;
-        }
+        self.sync_settings_display(false);
         // Sync the HDR calibration swapchain BEFORE `gui.run` so any renderer recreation
         // (and its egui font-atlas rebuild) happens before building the frame's UI output,
         // never between `gui.run` and `paint_if_changed`.
@@ -1926,6 +2117,8 @@ impl App {
                     self.launcher.profiles.screen = Some(screen);
                     #[cfg(target_os = "linux")]
                     crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
+                    #[cfg(target_os = "macos")]
+                    crate::startup::refresh_mac_vrr_support(self.window, &mut self.launcher);
                     self.sync_color_lut_status();
                 }
             }
@@ -1963,17 +2156,16 @@ impl App {
             self.gui.set_over_video(true);
         }
         let ui_renderer = kms_cal_renderer.unwrap_or(self.renderer);
-        let mut mobile = startup::mobile_context(
+        let mobile = startup::mobile_context(
             self.window,
             self.gui.ctx.zoom_factor(),
             launcher.settings.duo_rail_right,
         );
-        if let Some(duo) = mobile.duo.as_mut() {
-            duo.finger = launcher.input_source == crate::input_source::InputSource::None;
-        }
-        ui::safe_area::set_mobile_context(&self.gui.ctx, mobile);
+        launcher.set_pointer_context(&self.gui.ctx, mobile);
         ui::feedback_hook::set_sounds_enabled(&self.gui.ctx, launcher.settings.ui_sounds);
         self.gui.apply_launcher_nav(launcher);
+        // The same as the gate above, which drops the frames a fade would ask for.
+        nightjar_desktop_ui::gui::set_unseen(&self.gui.ctx, !animations_seen_now);
         let output = self.gui.run(self.window, ui_renderer, |ui| {
             #[cfg(feature = "demo-library")]
             if demo_scrolling {
@@ -2003,9 +2195,15 @@ impl App {
                     | Command::LaunchUnasked { .. }
                     | Command::LaunchInputOnly { .. }
                     | Command::ConfirmReplace
+                    | Command::PauseAndPlay
             )
         });
-        let sounds_enabled = self.launcher.settings.ui_sounds && !launching_stream;
+        let work_audio_suppresses = ui_feedback::work_audio_suppresses_interface_sounds(
+            ui_feedback::ISOLATE_WORK_AUDIO,
+            self.work.playback_audio_active(),
+        );
+        let sounds_enabled =
+            self.launcher.settings.ui_sounds && !launching_stream && !work_audio_suppresses;
         let feedback_batch = ui::feedback_hook::drain(&self.gui.ctx);
         let pad_rumble_ok = !self.launcher.settings.disable_rumble
             && matches!(
@@ -2018,10 +2216,7 @@ impl App {
             sounds_enabled,
             pad_rumble_ok,
         );
-        if self.launcher.screen == Screen::Settings && !self.hdr_probed_for_settings {
-            self.refresh_hdr_display();
-            self.hdr_probed_for_settings = true;
-        }
+        self.sync_settings_display(false);
         let calibrating_after = self.launcher.screen == Screen::HdrCalibration;
         // Before the frame's commands, so a cover it asks for is sized for this window.
         self.hosts.covers_shown(&self.gui.ctx, &self.store);
@@ -2096,7 +2291,9 @@ impl App {
             self.recover_after_launcher_present(present_failed);
         }
         for command in commands {
-            self.command(command);
+            if !self.link_keeps_quiet(&command) {
+                self.command(command);
+            }
         }
         // Apply post-frame HDR calibration screen transitions AFTER `paint_if_changed`/present so
         // recreating the swapchain never wipes egui's font atlas mid-frame.
@@ -2142,10 +2339,7 @@ impl App {
             self.launcher.color_lut_renderer_note = if self.launcher.settings.renderer
                 == config::Renderer::OpenGl
             {
-                Some(
-                    tr("3D LUT color calibration requires the GPU renderer. Set Renderer to Automatic or GPU (Vulkan).")
-                        .to_owned(),
-                )
+                Some(tr("3D LUT color calibration needs the GPU renderer.").to_owned())
             } else if kms::active() && !stream::lut::can_apply_lut_on_renderer(&renderer_name) {
                 Some(
                     tr("3D LUT color calibration requires the GPU renderer and is unavailable on KMS video planes.")
@@ -2281,7 +2475,7 @@ mod idle_gate_tests {
     use std::time::Duration;
 
     #[test]
-    fn a_duo_draws_a_coasting_page_at_every_refresh() {
+    fn a_coasting_page_is_drawn_at_every_refresh() {
         let frame = Duration::from_micros(8_333);
         let early = Duration::from_micros(400);
         assert!(repaint_is_due(early, frame, true));
@@ -2292,7 +2486,7 @@ mod idle_gate_tests {
         );
         assert!(
             !repaint_is_due(early, frame, false),
-            "other devices keep their pace"
+            "a computer keeps its pace"
         );
     }
 

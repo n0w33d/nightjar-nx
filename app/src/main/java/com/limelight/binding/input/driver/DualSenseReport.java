@@ -1,5 +1,6 @@
 /*
   Report layouts and calibration adapted from SDL_hidapi_ps5.c (altered Java implementation).
+  2026-12-26: Match SDL paddle numbering for DualSense Edge.
   Simple DirectMedia Layer
   Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
 
@@ -107,8 +108,8 @@ final class DualSenseReport {
             buttons |= (data[10] & 0x04) != 0 ? ControllerPacket.MISC_FLAG : 0;
             if (edge) {
                 // The other two Edge bits (0x10/0x20) are Fn, not back paddles.
-                buttons |= (data[10] & 0x40) != 0 ? ControllerPacket.PADDLE1_FLAG : 0;
-                buttons |= (data[10] & 0x80) != 0 ? ControllerPacket.PADDLE2_FLAG : 0;
+                buttons |= (data[10] & 0x40) != 0 ? ControllerPacket.PADDLE2_FLAG : 0;
+                buttons |= (data[10] & 0x80) != 0 ? ControllerPacket.PADDLE1_FLAG : 0;
             }
 
             for (int i = 0; i < 3; i++) {
@@ -252,6 +253,11 @@ final class DualSenseReport {
             // L/R to the headset, or the right speaker channel to the built-in speaker.
             state[8] = (byte)((state[8] & 0xcf) | (headphones ? 0 : 0x30));
             return buildInto(0, 0, out);
+        }
+        void releaseHostMicrophone(boolean muted) {
+            state[9] = 0;
+            state[10] &= ~0x10;
+            microphoneMuted = muted;
         }
         byte[] audioControl(byte[] packet) { return audioControlInto(packet, null); }
         byte[] audioControlInto(byte[] packet, byte[] out) {

@@ -83,6 +83,36 @@ fn separate_fences_only_order_overlapping_dpb_slots() {
 }
 
 #[test]
+fn completed_cross_queue_dependencies_skip_only_redundant_waits() {
+    let mut timeline = Timeline::default();
+    timeline.observe_completed(7, 4);
+    // Decode can read a slot copied by 4, while a copy past decode 7 must wait.
+    for (queue, target, expected) in [
+        (Queue::Decode, 4, None),
+        (Queue::Copy, 7, None),
+        (Queue::Decode, 5, Some(5)),
+        (Queue::Copy, 8, Some(8)),
+        (Queue::Decode, 5, None),
+        (Queue::Copy, 8, None),
+    ] {
+        timeline.observe_completed(7, 4);
+        let mut waited = None;
+        timeline
+            .submit(
+                queue,
+                target,
+                |value| {
+                    waited = Some(value);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(waited, expected);
+    }
+}
+
+#[test]
 fn queue_failures_keep_the_correct_drain_target_and_block_unfenced_reuse() {
     let mut timeline = Timeline::default();
     timeline
@@ -166,13 +196,14 @@ fn transient_ring_is_sized_slots_plus_two() {
 
 #[test]
 fn transient_ring_has_an_output_for_every_picture_the_pacer_holds() {
-    // An H.264 or HEVC session with one reference starts with four outputs. Pacing by the PC's
+    // An H.264 or HEVC session with one reference can hold four outputs. Pacing by the PC's
     // frame times holds 50 ms of pictures after a network hiccup, and the queue takes eight more
     // (`pipeline::pool_waiting` at 60, 120, 240 and 360 FPS).
     for waiting in [13, 16, 22, 28] {
         assert_eq!(
             transient_output_limit(2, waiting),
-            waiting + crate::media::HELD_BEYOND_WAITING
+            waiting + crate::media::HELD_BEYOND_WAITING + 1,
+            "and one to decode into while they are all held"
         );
     }
     assert_eq!(
@@ -183,8 +214,24 @@ fn transient_ring_has_an_output_for_every_picture_the_pacer_holds() {
     assert_eq!(
         transient_output_limit(17, 3),
         transient_output_count(17),
-        "never below what the session opens with"
+        "never below the reference pool plus two"
     );
+}
+
+#[test]
+fn required_output_failure_propagates_but_extra_pacer_growth_can_stop() {
+    let mut limit = 17;
+    let failed = || D3d12DecodeError::Windows("texture allocation".into());
+    // Four DPB slots entitle this session to six outputs, even if it starts with three.
+    for count in 3..6 {
+        assert!(matches!(
+            output_growth_failed(&mut limit, count, 4, failed()),
+            Err(D3d12DecodeError::Windows(reason)) if reason == "texture allocation"
+        ));
+        assert_eq!(limit, 17);
+    }
+    output_growth_failed(&mut limit, 6, 4, failed()).unwrap();
+    assert_eq!(limit, 6);
 }
 
 #[test]
@@ -222,6 +269,7 @@ fn dxva_struct_sizes_match_the_packed_sdk_layout() {
     // HEVC mirrors (dxva.h lines 1177-1332): the local structs must be the SDK's
     // packed bytes, or the driver reads past/through every following field.
     assert_eq!(std::mem::size_of::<PicParamsHevc>(), 232);
+    assert_eq!(std::mem::size_of::<PicParamsHevcRangeExt>(), 253);
     assert_eq!(std::mem::size_of::<QmatrixHevc>(), 1000);
     assert_eq!(std::mem::size_of::<SliceHevcShort>(), 10);
     assert_eq!(std::mem::align_of::<PicParamsHevc>(), 1);
@@ -510,6 +558,53 @@ fn pic_params_core_dxva_fields_match_the_sdk_conventions() {
     assert_eq!(pp_31.w_bit_fields & (1 << 14), 1 << 14);
 }
 
+/// Slices of one picture may have different types and reference counts, so the picture
+/// parameters describe none of them in particular.
+#[test]
+fn h264_pic_params_describe_every_slice_of_the_picture() {
+    let clip = crate::mp4::read(H264_CLIP).unwrap();
+    let mut parser = Parser::new();
+    let mut parse = |au: &[u8]| parser.parse_access_unit(Codec::H264, au).unwrap();
+    let intra_flag = |info: &PictureInfo| {
+        let pp = build_h264_pic_params(info, &[], 0, 4, &[], 1).unwrap();
+        pp.w_bit_fields & (1 << 15) != 0
+    };
+    let intra = parse(&clip.samples[0]);
+    assert!(
+        intra
+            .slices
+            .iter()
+            .all(|slice| slice.slice_type == SliceKind::I)
+    );
+    assert!(intra_flag(&intra));
+    let mut mixed = parse(&clip.samples[1]);
+    assert!(
+        mixed
+            .slices
+            .iter()
+            .all(|slice| slice.slice_type == SliceKind::P)
+    );
+    assert!(!intra_flag(&mixed));
+
+    // An intra slice first, then the picture's own P slices.
+    mixed.slice_type = SliceKind::I;
+    mixed.slices.insert(0, intra.slices[0].clone());
+    assert!(!intra_flag(&mixed), "the P slices predict from a reference");
+
+    // The first slice's own counts are not the picture's.
+    mixed.num_ref_idx_l0_active = 1;
+    mixed.num_ref_idx_l1_active = 1;
+    let params = mixed.params.h264.as_mut().unwrap();
+    params.num_ref_idx_l0_default_active_minus1 = 3;
+    params.num_ref_idx_l1_default_active_minus1 = 2;
+    let pp = build_h264_pic_params(&mixed, &[], 0, 4, &[], 1).unwrap();
+    let counts = (
+        pp.num_ref_idx_l0_active_minus1,
+        pp.num_ref_idx_l1_active_minus1,
+    );
+    assert_eq!(counts, (3, 2));
+}
+
 /// A synthetic reference picture cloned from the clip's shape for the DPB
 /// eviction tests (identity and marking overridden; params are the clip's).
 fn synthetic_picture(frame_num: u32, poc: i32) -> PictureInfo {
@@ -664,6 +759,33 @@ fn reference_texture_array_is_indexed_by_dpb_slot() {
 }
 
 #[test]
+fn driver_height_alignment_applies_only_to_the_requested_surfaces() {
+    let aligned = HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED;
+    let size = |h, flags| surface_size(1920, h, DECODE_FORMAT_NV12, flags).unwrap();
+    assert_eq!(size(1080, aligned), (1920, 1088));
+    assert_eq!(size(1088, aligned), (1920, 1088));
+    assert_eq!(
+        size(2160, aligned | REFERENCE_ONLY_ALLOCATIONS_REQUIRED),
+        (1920, 2176)
+    );
+    assert_eq!(
+        size(1080, REFERENCE_ONLY_ALLOCATIONS_REQUIRED),
+        (1920, 1080)
+    );
+    assert!(surface_size(1920, u32::MAX, DECODE_FORMAT_NV12, aligned).is_err());
+}
+
+#[test]
+fn odd_av1_sequence_sizes_get_whole_chroma_pairs_only_for_subsampled_textures() {
+    for format in [DECODE_FORMAT_NV12, DECODE_FORMAT_P010] {
+        assert_eq!(surface_size(1919, 1079, format, 0).unwrap(), (1920, 1080));
+    }
+    for format in [DECODE_FORMAT_AYUV, DECODE_FORMAT_Y410] {
+        assert_eq!(surface_size(1919, 1079, format, 0).unwrap(), (1919, 1079));
+    }
+}
+
+#[test]
 fn tier_refusal_and_reference_only_mode_selection() {
     assert!(decode_tier_refusal(0).is_some(), "tier NOT_SUPPORTED");
     assert!(decode_tier_refusal(1).is_some(), "tier 1 is below the gate");
@@ -788,6 +910,34 @@ fn poison_clears_only_when_a_recovery_picture_submits() {
 }
 
 #[test]
+fn presenter_retries_and_later_leases_never_reuse_a_fence_value() {
+    let signal = PresenterSignal::default();
+    let first = signal.reserve_read().unwrap();
+    let retry = signal.reserve_read().unwrap();
+    assert!(retry > first);
+    assert_eq!(signal.wait_target().unwrap(), Some(retry));
+    signal.record(0);
+    assert_eq!(signal.wait_target().unwrap(), None);
+    assert!(signal.reserve_read().unwrap() > retry);
+    signal.record(u64::MAX);
+    assert!(signal.reserve_read().is_err());
+    assert!(signal.wait_target().is_err());
+}
+
+#[test]
+fn presenter_never_issues_the_device_removed_sentinel() {
+    let signal = PresenterSignal::default();
+    signal.sequence.store(u64::MAX - 2, Ordering::Relaxed);
+    assert_eq!(signal.reserve_read().unwrap(), u64::MAX - 1);
+    assert!(matches!(
+        signal.reserve_read(),
+        Err(D3d12DecodeError::Overflow)
+    ));
+    assert!(signal.reserve_read().is_err());
+    assert!(signal.wait_target().is_err());
+}
+
+#[test]
 fn presenter_reuse_waits_only_a_signalled_copy() {
     let signal = PresenterSignal::default();
     assert_eq!(signal.wait_target().unwrap(), None);
@@ -795,7 +945,7 @@ fn presenter_reuse_waits_only_a_signalled_copy() {
     assert_eq!(signal.wait_target().unwrap(), Some(1));
     signal.record(0); // queue dropped the next lease without any read
     assert_eq!(signal.wait_target().unwrap(), None);
-    signal.record(7); // other transients use the intervening values
+    signal.record(7); // a later read of this transient
     assert_eq!(signal.wait_target().unwrap(), Some(7));
     // Signal failed after a read. No reuse attempt may submit a GPU wait
     // for a promise the presenter never made.
@@ -836,18 +986,18 @@ fn slice_packing_and_control_match_phase1_ranges() {
         assert_eq!(location, expect_offset);
         assert_eq!(
             bytes,
-            (4 + (slice.nal_range.end - slice.nal_range.start)) as u32
+            (3 + (slice.nal_range.end - slice.nal_range.start)) as u32
         );
         assert_eq!(bad, 0);
         let at = location as usize;
-        assert_eq!(&packed[at..at + 4], &[0, 0, 0, 1], "start code per slice");
+        assert_eq!(&packed[at..at + 3], &[0, 0, 1], "FFmpeg's start code");
         assert_eq!(
-            packed[at + 4],
+            packed[at + 3],
             0x65,
             "first slice is an IDR slice (nal_ref_idc=3, type 5)"
         );
         assert_eq!(
-            &packed[at + 4..at + bytes as usize],
+            &packed[at + 3..at + bytes as usize],
             &au[slice.nal_range.clone()],
             "packed bytes are the Phase-1 NAL range verbatim"
         );
@@ -1099,6 +1249,57 @@ fn hevc_ref_pic_list_names_pictures_kept_for_later_frames() {
     let list = pp.ref_pic_list;
     assert_eq!(list[0], anchor as u8);
     assert_eq!(list[1..], [0xFF; 14], "dropped pictures leave the list");
+}
+
+#[test]
+fn hevc_range_extensions_reach_the_driver_in_the_sdk_layout() {
+    use crate::native_decode::types::{HevcPpsRangeExtension, HevcSpsRangeExtension};
+    let (_, info) = hevc_clip_pictures().swap_remove(0);
+    let mut params = info.params.clone();
+    params.chroma_format_idc = 3;
+    params.range_extension = Some(HevcSpsRangeExtension {
+        transform_skip_rotation_enabled_flag: true,
+        transform_skip_context_enabled_flag: false,
+        implicit_rdpcm_enabled_flag: true,
+        explicit_rdpcm_enabled_flag: false,
+        extended_precision_processing_flag: false,
+        intra_smoothing_disabled_flag: true,
+        high_precision_offsets_enabled_flag: false,
+        persistent_rice_adaptation_enabled_flag: true,
+        cabac_bypass_alignment_enabled_flag: true,
+    });
+    params.pps_range_extension = Some(HevcPpsRangeExtension {
+        log2_max_transform_skip_block_size_minus2: 3,
+        cross_component_prediction_enabled_flag: true,
+        chroma_qp_offset_list_enabled_flag: true,
+        diff_cu_chroma_qp_offset_depth: 1,
+        chroma_qp_offset_list_len_minus1: 1,
+        cb_qp_offset_list: [-12, 12, 7, 7, 7, 7],
+        cr_qp_offset_list: [5, -5, 7, 7, 7, 7],
+        log2_sao_offset_scale_luma: 2,
+        log2_sao_offset_scale_chroma: 4,
+    });
+    let main = build_hevc_pic_params(&info, &[], 0, 4, 9).unwrap();
+    let ext = build_hevc_range_ext(main, &params).unwrap();
+    // SAFETY: a packed structure of plain integers has no padding.
+    let bytes = unsafe { std::mem::transmute::<PicParamsHevcRangeExt, [u8; 253]>(ext) };
+    // SAFETY: as above.
+    let main = unsafe { std::mem::transmute::<PicParamsHevc, [u8; 232]>(main) };
+    assert_eq!(bytes[..232], main);
+    let flags: u16 = 1 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 9 | 1 << 10;
+    assert_eq!(bytes[232..234], flags.to_le_bytes());
+    assert_eq!(bytes[234..238], [1, 2, 4, 3]);
+    assert_eq!(bytes[238..244], [-12i8 as u8, 12, 0, 0, 0, 0]);
+    assert_eq!(bytes[244..250], [5, -5i8 as u8, 0, 0, 0, 0]);
+    assert_eq!(bytes[250..], [1, 0, 0]);
+
+    refuse_untold_hevc_tools(&params).unwrap();
+    params.chroma_format_idc = 1;
+    assert!(
+        refuse_untold_hevc_tools(&params).is_err(),
+        "4:2:0 profiles have no such fields"
+    );
+    refuse_untold_hevc_tools(&info.params).unwrap();
 }
 
 #[test]
@@ -1479,6 +1680,69 @@ fn av1_pic_params_mirror_the_clip_sequence_and_frame() {
         );
     }
     let _ = info1;
+}
+
+#[test]
+fn av1_pictures_may_be_smaller_than_the_sequence_allows_but_not_larger() {
+    let (_, mut info) = av1_clip_pictures().swap_remove(0);
+    let (width, height) = (info.params.max_frame_width, info.params.max_frame_height);
+    let mirror = Av1SlotMirror::new(9);
+    let mut sizes = |upscaled, frame_width, frame_height| {
+        info.frame.upscaled_width = upscaled;
+        info.frame.frame_width = frame_width;
+        info.frame.frame_height = frame_height;
+        build_av1_pic_params(&info, &mirror, &[(0, 0); 9], 0)
+            .map(|pp| ((pp.width, pp.height), (pp.max_width, pp.max_height)))
+    };
+    let largest = (width, height);
+    let half = (width / 2, height / 2);
+    assert_eq!(sizes(half.0, half.0, half.1).unwrap(), (half, largest));
+    // Superres codes half the width and the driver gets the whole.
+    assert_eq!(sizes(width, half.0, height).unwrap(), (largest, largest));
+    for (wide, high) in [(width + 1, height), (width, height + 1)] {
+        assert!(matches!(
+            sizes(wide, wide, high),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("larger")
+        ));
+    }
+}
+
+/// The expected values are FFmpeg's `get_shear_params_valid` for the same matrices.
+#[test]
+fn av1_global_motion_the_warp_filter_cannot_follow_is_marked_invalid() {
+    const ONE: i32 = 1 << 16;
+    for (matrix, valid) in [
+        ([0, 0, ONE, 0, 0, ONE], true),
+        ([0, 0, 66_000, 500, -500, 66_000], true),
+        ([0, 0, ONE, 9_280, 0, ONE], true),
+        ([0, 0, ONE, 9_408, 0, ONE], false),
+        ([0, 0, ONE, 0, 16_000, ONE], true),
+        ([0, 0, ONE, 0, 16_384, ONE], false),
+        ([0, 0, ONE, 8_000, -8_191, ONE], true),
+        ([0, 0, 81_920, 0, 0, ONE], false),
+        ([0, 0, 0, 0, 0, ONE], false),
+        ([0, 0, i32::MAX, i32::MIN, i32::MIN, i32::MAX], false),
+    ] {
+        assert_eq!(
+            Av1GlobalMotionInfo::warp_valid(&matrix),
+            valid,
+            "{matrix:?}"
+        );
+    }
+
+    let (_, mut info) = av1_clip_pictures().swap_remove(1);
+    let last = 1;
+    let mut flags = |gm_type, matrix| {
+        info.frame.global_motion.gm_type[last] = gm_type;
+        info.frame.global_motion.gm_params[last] = matrix;
+        let mirror = Av1SlotMirror::new(9);
+        let pp = build_av1_pic_params(&info, &mirror, &[(0, 0); 9], 0).unwrap();
+        pp.frame_refs[0].global_motion_flags
+    };
+    let turn = |sine| [0, 0, ONE, sine, -sine, ONE];
+    assert_eq!(flags(2, turn(500)), 0b100);
+    assert_eq!(flags(2, turn(9_408)), 0b101, "too strong a turn");
+    assert_eq!(flags(0, turn(0)), 1, "no motion");
 }
 
 /// The `RefFrameMapTextureIndex` table for the mirror's current state.
@@ -2041,6 +2305,10 @@ fn decode_profile_guid_mappings() {
     assert_eq!(DECODE_FORMAT_P010, DXGI_FORMAT_P010.0 as u32);
     assert_eq!(DECODE_FORMAT_AYUV, DXGI_FORMAT_AYUV.0 as u32);
     assert_eq!(DECODE_FORMAT_Y410, DXGI_FORMAT_Y410.0 as u32);
+    assert_eq!(
+        mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED.0,
+        HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED,
+    );
     assert_eq!(
         mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED.0,
         REFERENCE_ONLY_ALLOCATIONS_REQUIRED,

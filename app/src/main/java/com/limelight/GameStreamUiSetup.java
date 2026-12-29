@@ -45,6 +45,7 @@ import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PackedFallback;
 import com.limelight.binding.video.PerformanceOverlay;
 import com.limelight.binding.video.Sdr10Policy;
+import com.limelight.binding.video.TclTvPolicy;
 import com.limelight.binding.video.VulkanRendererBridge;
 import com.limelight.computers.HostCapabilityCache;
 import com.limelight.computers.HostNotices;
@@ -59,6 +60,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.EmulatedControllerPolicy;
 import com.limelight.preferences.HdrFormatChoice;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.ControllersChoice;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.AppStreamSettings;
@@ -101,8 +103,17 @@ final class GameStreamUiSetup {
         return Math.round(desiredRefreshRate * 100);
     }
 
+    /**
+     * The rate x 100 the screen can show this stream at: what the app asks it for, which with VRR can
+     * be a rate chosen in Settings, and never more than the screen has.
+     */
+    static int screenRateX100(float askedHz, float panelMaxHz) {
+        return Math.round(100 * (panelMaxHz > 0 ? Math.min(askedHz, panelMaxHz) : askedHz));
+    }
+
     static boolean onCreate(Game game, GameConnection conn, Bundle savedInstanceState) {
         game.grabbedInput = false;
+        game.streamRecovery.takeHold();
         if (savedInstanceState != null) {
             LimeLog.info("Stream restored after process death");
             game.messages.alert(R.string.stream_restore_help, Toast.LENGTH_LONG);
@@ -125,13 +136,28 @@ final class GameStreamUiSetup {
                         | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
         game.getWindow().addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && TclTvPolicy.disablesMinimalPostProcessing(TclTvPolicy.readSoftwareVersion(),
+                        Build.HARDWARE, Build.BOARD)) {
+            // The stream window asks the TV for minimal post-processing (ALLM / game mode) in the
+            // manifest. TCL's G15 firmware before V048.000462 corrupts pictures above 1080p with it.
+            game.getWindow().setPreferMinimalPostProcessing(false);
+            LimeLog.info("TV game mode left off: this TCL G15 firmware corrupts video above 1080p");
+        }
         game.getWindow().getDecorView().setOnSystemUiVisibilityChangeListener(game);
         game.setVolumeControlStream(AudioManager.STREAM_MUSIC);
         game.setContentView(R.layout.activity_game);
         game.streamRecovery.readRecoveryBudget(SystemClock.elapsedRealtime());
         boolean recovering = game.streamRecovery.isRecoveryAttempt();
-        game.spinner = conn.showConnecting(game.getString(recovering ? R.string.conn_stage_finding : R.string.conn_establishing_title),
-                recovering ? game.streamRecovery.attemptText(game.streamRecovery.isTripResume()) : null);
+        // An automatic reconnect within its hold shows the last frame and a banner instead
+        // (RecoveryHold, shown once the overlay views exist below).
+        final boolean holdingLastFrame = game.streamRecovery.holdsPicture();
+        if (!holdingLastFrame) {
+            game.spinner = conn.showConnecting(game.getString(recovering ? R.string.conn_stage_finding : R.string.conn_establishing_title),
+                    recovering ? game.streamRecovery.attemptText(game.streamRecovery.isTripResume()) : null);
+        } else {
+            readCoverInto(game, conn, null);
+        }
 
         StreamLayers.Network startNetwork = null;
         String seenNetwork = game.getIntent().getStringExtra(Game.EXTRA_STREAM_NETWORK);
@@ -157,6 +183,13 @@ final class GameStreamUiSetup {
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
         }
+        if (SplitScreen.isSide(game.getIntent())) {
+            SplitScreen.configureSide(game.prefConfig, game.getIntent());
+        }
+        GameDeviceFrameGeneration.apply(game.prefConfig, game.getIntent());
+        game.tombstonePrefs = DualScreen.crashRecord(game);
+        CrashAccounting.promoteUncleanStreamExit(game.tombstonePrefs, android.os.Process.myPid());
+        GameVideoRecovery.apply(game, game.tombstonePrefs);
         conn.showMenuHint(game.spinner);
         game.prefConfig.packed444 = PackedFallback.effective(
                 game.prefConfig.packed444, game.getIntent().getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
@@ -186,10 +219,9 @@ final class GameStreamUiSetup {
                 game.prefConfig.vrr, game.prefConfig.fps,
                 DisplayFrameRatePolicy.maxRefreshRate(game.videoOutput.getVideoDisplay()));
         game.nativeTouchEnabled = game.prefConfig.touchMode == TouchMode.MULTI_TOUCH;
-        game.tombstonePrefs = DualScreen.crashRecord(game);
-        CrashAccounting.promoteUncleanStreamExit(game.tombstonePrefs, android.os.Process.myPid());
         game.streamOrientation = game.prefConfig.streamOrientation;
         game.lastWindowOrientation = game.getResources().getConfiguration().orientation;
+        game.lifecycle.followConfiguration();
 
         game.videoOutput.setPreferredOrientationForCurrentDisplay();
         game.videoOutput.configureStreamWindow();
@@ -227,6 +259,7 @@ final class GameStreamUiSetup {
                 backgroundTouchView);
 
         game.notificationOverlayView = game.findViewById(R.id.notificationOverlay);
+        if (holdingLastFrame) game.streamRecovery.showHold();
         game.streamMenuHint = game.findViewById(R.id.streamMenuHint);
         game.streamMenuHint.getViewTreeObserver().addOnGlobalLayoutListener(() ->
                 game.overlays.placeStreamMenuHint());
@@ -244,10 +277,9 @@ final class GameStreamUiSetup {
         }
 
         ConnectivityManager connMgr = (ConnectivityManager) game.getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (connMgr.isActiveNetworkMetered() && !game.prefConfig.disableWarnings) {
-            String metered = com.limelight.preferences.MeteredNotice.take(game, game.prefConfig);
-            if (metered != null) game.messages.alert(metered, Toast.LENGTH_LONG);
-        }
+        String metered = com.limelight.preferences.MeteredNotice.take(
+                game, game.prefConfig, com.limelight.preferences.StreamNetwork.read(game, false).metered);
+        if (metered != null) game.messages.alert(metered, Toast.LENGTH_LONG);
 
         game.pcName = game.getIntent().getStringExtra(Game.EXTRA_PC_NAME);
         String host = game.getIntent().getStringExtra(Game.EXTRA_HOST);
@@ -406,6 +438,7 @@ final class GameStreamUiSetup {
         if (game.prefConfig.onscreenController) gamepadMask |= 1;
         boolean secondScreen = DualScreen.isSecond(game.getIntent());
         if (secondScreen) gamepadMask = 0;
+
         LimeLog.info("Controllers: " + ControllersChoice.key(game.prefConfig.sendControllers, game.prefConfig.multiController)
                 + " from main settings, " + connectedControllers + " connected, gamepad mask 0x"
                 + Integer.toHexString(gamepadMask) + (secondScreen ? " (second screen)" : ""));
@@ -418,6 +451,7 @@ final class GameStreamUiSetup {
                 : (game.desiredRefreshRate = game.getWindowManager().getDefaultDisplay().getRefreshRate());
         int chosenFrameRate = conn.streamFrameRate(displayRefreshRate);
         if (mediaStream && game.decoderRenderer.applyOutputPacingFallback()
+                && !game.decoderRenderer.willHoldForExternalDisplay(chosenFrameRate, displayRefreshRate)
                 && game.prefConfig.videoFormat != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
             game.messages.note(game.getString(R.string.desktop_pacing_fallback));
         }
@@ -441,7 +475,12 @@ final class GameStreamUiSetup {
                 .setLaunchRefreshRateX100(launchRefreshRateX100)
                 .setRefreshRate(streamRefreshRate)
                 .setApp(game.app)
+                .setShortcutTitle(game.getIntent().getStringExtra(Game.EXTRA_SHORTCUT_TITLE))
+                .setPauseAndPlay(game.getIntent().getStringExtra(Game.EXTRA_PAUSE_AND_PLAY))
                 .setResumeOnly(game.streamRecovery.isResumeOnlyStream())
+                .setAutomaticReconnect(game.streamRecovery.isRecoveryAttempt())
+                // The second screen comes back with the first one, which starts the game for both.
+                .setReturnsAfterSessionSwitch(game.prefConfig.autoReconnect && !DualScreen.isSecond(game.getIntent()))
                 .setResumePacketSize(game.getIntent().getIntExtra(GameRecovery.EXTRA_RECOVERY_PACKET_SIZE, -1),
                         game.getIntent().getLongExtra(GameRecovery.EXTRA_RECOVERY_PACKET_NETWORK, 0))
                 .setJoinRunning(game.streamRecovery.isJoinRunningStream())
@@ -450,9 +489,11 @@ final class GameStreamUiSetup {
                 .setBitrate(smallStream ? NightjarPolicyJni.INPUT_ONLY_SMALL_BITRATE_KBPS : game.prefConfig.bitrate)
                 .setProbeFirstBitrate(false)
                 .setAutomaticBitrate(!smallStream && game.prefConfig.automaticBitrate)
-                .setBitrateLimit(StreamRateChanges.clientLimitKbps(
-                        game.prefConfig.layers == null ? null : game.prefConfig.layers.network, game.prefConfig.mobileBitrateLimit))
+                .setMeasuredStart(mediaStream && !game.prefConfig.keepBitrate && game.sessionManualBitrate <= 0
+                        && !DualScreen.isSecond(game.getIntent()) && !SplitScreen.isSide(game.getIntent()))
+                .setBitrateLimit(game.adaptation.bitrateLimitKbps())
                 .setFecChoice(game.prefConfig.fecChoice).setRateChange(!smallStream)
+                .setOtherScreen(mediaStream && !smallStream ? game.videoOutput.screens.otherScreenAtLaunch() : null)
                 .setHdrStaticOnly(game.prefConfig.hdrFormat == HdrFormatChoice.HDR10)
                 .setMovedPicture(mediaStream && game.prefConfig.frameWarp, mediaStream && game.prefConfig.motionCover)
                 .setEnableSops(false)
@@ -466,6 +507,8 @@ final class GameStreamUiSetup {
                 .setPlayStationGamepadMask(playStationGamepadMask)
                 .setEmulatedController(game.prefConfig.emulatedController)
                 .setClientRefreshRateX100(clientRefreshRateX100(launchRefreshRateX100, streamRefreshRate, game.desiredRefreshRate))
+                .setScreenRateX100(mediaStream && !smallStream
+                        ? screenRateX100(game.desiredRefreshRate, game.panelMaxRefreshRate) : 0)
                 .setVirtualDisplay(!smallStream && game.prefConfig.virtualDisplay, game.prefConfig.virtualDisplayScale)
                 .setVirtualDisplayDpi(game.prefConfig.virtualDisplayDpi)
                 .setImageEnhancements(game.prefConfig.rtxHdr, game.prefConfig.rtxVideo)
@@ -474,6 +517,8 @@ final class GameStreamUiSetup {
                         game.getIntent().getStringExtra(Game.EXTRA_SERVER_ID))
                 .setHostDisplay(game.prefConfig.hostDisplay)
                 .setAudioConfiguration(smallStream ? MoonBridge.AUDIO_CONFIGURATION_STEREO : game.prefConfig.audioConfiguration)
+                .setSpatialSound(game.prefConfig.spatialSound && !smallStream && !game.prefConfig.muteAudio,
+                        game.prefConfig.audioOutputDevice, game.prefConfig.soundAsMedia)
                 .setColorSpace(game.decoderRenderer.getPreferredColorSpace())
                 .setColorRange(game.decoderRenderer.getPreferredColorRange())
                 .setPersistGamepadsAfterDisconnect(!game.prefConfig.multiController)
@@ -485,6 +530,7 @@ final class GameStreamUiSetup {
                 game.getApplicationContext().createConfigurationContext(game.getResources().getConfiguration()),
                 new ComputerDetails.AddressTuple(host, port), httpsPort, uniqueId, config,
                 PlatformBinding.getCryptoProvider(game), serverCert);
+        game.conn.prefetch();
         // From here the stream (connecting) counts as active for the decoder benchmark's
         // deferral, and a call on this device gets the lifecycle's audio/mic watch.
         if (mediaStream) DecoderBenchmark.setStreamActive(game, true);
@@ -493,14 +539,23 @@ final class GameStreamUiSetup {
         game.streamRecovery.restoreMicrophoneMute();
         game.lifecycle.startCallAudioWatch();
         game.conn.setMicrophoneNoticeListener(() -> game.runOnUiThread(game.menuActions::showMicrophoneNotice));
-        game.controllerHandler = new ControllerHandler(game, game.conn, game, game.prefConfig);
+        game.controllerHandler = new ControllerHandler(game, game.conn, game, game.prefConfig,
+                ControllerMapLayers.Scope.of(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), game.app));
         game.controllerHandler.setControllerAddedListener(() -> game.sayControllersOff(1));
         game.controllerHandler.setPresenceListener(game::setPhysicalControllerConnected);
         game.physicalControllerConnected = game.controllerHandler.hasExternalControllers();
         if (DualScreen.isSecond(game.getIntent())) game.controllerHandler.stop();
         game.controllerHandler.setRadialWheelHost(game.radialWheel);
-        game.conn.setControllerPreparation(game.controllerHandler::prepareControllersForLaunch);
-        game.videoOutput.updateInputPollingRate();
+        game.controllerHandler.setPadShortcutHost(new ControllerHandler.PadShortcutHost() {
+            @Override public boolean takesPadShortcuts() { return game.keyboardInput.takesPadShortcuts(); }
+            @Override public void sendPadShortcut(int[] keys) { game.keyboardInput.sendPadShortcut(keys); }
+        });
+        game.conn.setControllerPreparation(() -> {
+            // The PC has just said what it runs, which a Resume tile goes back to.
+            game.controllerHandler.setMapScope(ControllerMapLayers.Scope.played(
+                    game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), game.app, game.conn.getHostDetails()));
+            return game.controllerHandler.prepareControllersForLaunch();
+        });
         ((android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE))
                 .registerDisplayListener(game.inputDisplayListener, game.bitrateHandler);
         game.videoOutput.registerExternalDisplayListener();
@@ -576,11 +631,13 @@ final class GameStreamUiSetup {
         // Always bind UsbDriverService for primary streams so plug-and-play Steam Controller (2026)
         // USB devices work with zero extra settings; UsbDriverService.shouldClaimDevice still gates
         // Xbox/DualSense/Switch Pro behind their existing preferences.
-        if (!DualScreen.isSecond(game.getIntent())
+        // The driver's service lives in the main process: a stream in a process of its own never binds it.
+        if (!DualScreen.isSecond(game.getIntent()) && !SplitScreen.isSide(game.getIntent())
                 && game.app.getRole() != NvApp.Role.REMOTE_MONITOR) {
             game.usbDriverReleased = false;
             game.usbDriverServiceBound = game.bindService(
                     new Intent(game, UsbDriverService.class), game.usbDriverServiceConnection, Service.BIND_AUTO_CREATE);
+            game.controllerHandler.usbDriverBound = game.usbDriverServiceBound;
             java.util.function.Predicate<android.hardware.usb.UsbDevice> isDeviceForwarded =
                     dev -> (game.usbForwarding != null && game.usbForwarding.isForwarded(dev))
                             || com.limelight.binding.usb.UsbForwarding.isForwardingDevice(dev);
@@ -618,8 +675,11 @@ final class GameStreamUiSetup {
             }
         }
         if (mediaStream && !game.decoderRenderer.isAvcSupported()) {
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            conn.dismissConnecting();
+            com.limelight.ui.UiSoundscape.suspendForStream(game);
+            com.limelight.ui.UiSoundscape.releaseForStream(game);
             conn.streamFailed = true;
+            conn.setEndedWithError(true);
             game.displayedFailureDialog = true;
             game.streamRecovery.showUnavailableStart(R.string.stream_h264_decoder_missing);
             return true;
@@ -629,10 +689,15 @@ final class GameStreamUiSetup {
         return true;
     }
 
+    /** Reads the game's cover for {@code screen}, and a small copy for the menu; without a screen only the copy. */
     static void readCoverInto(Game game, GameConnection conn, ConnectingScreen screen) {
-        if (screen == null) return;
-        if (conn.connectingCover != null) { screen.showCover(conn.connectingCover); return; }
+        if (screen != null && conn.connectingCover != null) { screen.showCover(conn.connectingCover); return; }
         Intent intent = game.getIntent();
+        Bitmap fromStage = screen == null ? null : com.limelight.console.GameLaunchArt.take(intent);
+        if (fromStage != null) {
+            conn.connectingCover = fromStage;
+            screen.showCover(fromStage);
+        }
         String uuid = intent.getStringExtra(Game.EXTRA_PC_UUID);
         String art = intent.getStringExtra(Game.EXTRA_APP_ART_KEY);
         if (uuid == null || art == null) return;
@@ -656,10 +721,11 @@ final class GameStreamUiSetup {
                 } else if (scaledMenu != null && scaledMenu != cover) {
                     scaledMenu.recycle();
                 }
-                if (!game.connected && !screen.isDismissed()) {
+                boolean shown = fromStage == null && screen != null && !screen.isDismissed();
+                if (!game.connected && shown) {
                     conn.connectingCover = cover;
                 }
-                if (!screen.isDismissed()) {
+                if (shown) {
                     screen.showCover(cover);
                 } else if (conn.menuCover != cover && conn.connectingCover != cover) {
                     cover.recycle();

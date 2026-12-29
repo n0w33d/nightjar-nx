@@ -1,4 +1,5 @@
 use super::*;
+use crate::apple_page_link::take_page_link;
 
 #[test]
 fn a_pairing_link_or_a_frontend_is_not_the_player_opening_nightjar() {
@@ -261,6 +262,51 @@ fn a_sign_in_start_waits_for_the_network_and_then_hears_from_the_pc_first() {
         "a poll's time to answer"
     );
     assert_eq!(run.next(&ready(), back + NETWORK_SETTLE), Step::Count(3));
+}
+
+#[test]
+fn only_a_paired_poll_started_after_the_latest_network_return_shortens_the_wait() {
+    let mut run = Run {
+        at_sign_in: true,
+        ..Run::new(target())
+    };
+    let mut seen = ready();
+    let now = Instant::now();
+    seen.network = false;
+    assert_eq!(run.next(&seen, now), Step::Wait);
+    seen.network = true;
+    seen.poll.seq = 5;
+    assert_eq!(run.next(&seen, now), Step::Repoll);
+    seen.poll.paired = true;
+    assert_eq!(run.next(&seen, now), Step::Wait, "old poll just landed");
+    seen.poll = Poll {
+        seq: 6,
+        paired: false,
+    };
+    assert_eq!(run.next(&seen, now), Step::Wait, "no confirmation");
+
+    seen.network = false;
+    assert_eq!(run.next(&seen, now), Step::Wait);
+    seen.network = true;
+    seen.poll.paired = true;
+    assert_eq!(run.next(&seen, now), Step::Repoll);
+    assert_eq!(
+        run.next(&seen, now),
+        Step::Wait,
+        "from the previous network"
+    );
+    seen.poll.seq = 7;
+    let answered = now + Duration::from_millis(100);
+    assert_eq!(run.next(&seen, answered), Step::Count(3));
+    let end = answered + Duration::from_millis(policy::COUNTDOWN_MS);
+    let free = reading(1, 1, SessionSeen::Free);
+    assert_eq!(
+        run.next(&free, end - Duration::from_millis(1)),
+        Step::Count(1)
+    );
+    assert!(!run.armed());
+    assert_eq!(run.next(&free, end), Step::Begin);
+    assert_eq!(run.next(&free, end), Step::ReadSession);
 }
 
 #[test]
@@ -900,6 +946,104 @@ fn recent() -> Recent {
 
 fn known(unique: &str) -> Option<(u64, String)> {
     (unique == "uid").then(|| (1, "Desk".to_owned()))
+}
+
+#[test]
+fn cold_widget_launch_stops_last_or_chosen_while_the_pin_still_holds_the_link() {
+    let (store, dir) = store("widget");
+    let chosen = target().game;
+    store
+        .save_open_play(&crate::config::OpenPlayState {
+            game: Some(chosen.clone()),
+            armed: false,
+        })
+        .unwrap();
+    for (open_on_start, url) in [
+        (OpenOnStart::Last, "rubylight://nightjar/pcs"),
+        (OpenOnStart::Chosen, "rubylight://nightjar/games"),
+    ] {
+        let settings = Settings {
+            open_on_start,
+            ..Settings::default()
+        };
+        let (run, notice) = at_start(&store, &settings, &[recent()], true, known);
+        let mut play = OpenPlay::new(run, notice, None);
+        let locked = Seen {
+            pin_screen: true,
+            ..ready()
+        };
+        assert_eq!(
+            play.run.as_mut().unwrap().next(&locked, Instant::now()),
+            Step::Wait
+        );
+        let links = crate::link_channel::Inbox::default();
+        let mut dialog = Dialog::None;
+        assert!(take_page_link(url, false, &links, &mut play, &mut dialog));
+        assert!(play.run.is_none() && matches!(dialog, Dialog::None));
+        assert_eq!(
+            crate::play_link::take_waiting_link(&links, false, || false),
+            None
+        );
+        assert_eq!(
+            crate::play_link::take_waiting_link(&links, true, || false).as_deref(),
+            Some(url)
+        );
+        assert!(!store.open_play().armed);
+        assert_eq!(store.open_play().game.as_ref(), Some(&chosen));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_late_widget_link_closes_only_its_pending_countdown_before_launcher_readiness() {
+    let url = "rubylight://nightjar/continue";
+    for (game, pc, closes) in [
+        ("Dota 2", "Desk", true),
+        ("Dota 2", "Other PC", false),
+        ("Other game", "Desk", false),
+    ] {
+        let mut run = Run::new(target());
+        assert_eq!(run.next(&ready(), Instant::now()), Step::Count(3));
+        let mut play = OpenPlay::new(Some(run), None, None);
+        let links = crate::link_channel::Inbox::default();
+        let mut dialog = Dialog::OpenPlay {
+            game: game.into(),
+            pc: pc.into(),
+            left: 3,
+        };
+        assert!(take_page_link(url, false, &links, &mut play, &mut dialog));
+        assert!(play.run.is_none());
+        assert_eq!(matches!(dialog, Dialog::None), closes);
+        assert_eq!(links.take().as_deref(), Some(url));
+    }
+}
+
+#[test]
+fn widget_delivery_preserves_active_streams_armed_starts_and_unrelated_links() {
+    let url = "rubylight://nightjar/games";
+    let links = crate::link_channel::Inbox::default();
+    let mut play = OpenPlay::new(Some(Run::new(target())), None, None);
+    let mut dialog = Dialog::None;
+    assert!(take_page_link(
+        "rubylight://nightjar/games?extra",
+        false,
+        &links,
+        &mut play,
+        &mut dialog
+    ));
+    assert!(play.run.as_ref().is_some_and(Run::holding));
+    play.run = Some(begun(Instant::now()));
+    dialog = Dialog::OpenPlay {
+        game: target().game.title,
+        pc: target().pc,
+        left: 0,
+    };
+    assert!(take_page_link(url, true, &links, &mut play, &mut dialog));
+    assert!(links.take().is_none());
+    assert!(take_page_link(url, false, &links, &mut play, &mut dialog));
+    assert_eq!(links.take().as_deref(), Some(url));
+    assert!(play.run.as_ref().is_some_and(Run::armed));
+    assert!(matches!(dialog, Dialog::OpenPlay { left: 0, .. }));
 }
 
 #[test]

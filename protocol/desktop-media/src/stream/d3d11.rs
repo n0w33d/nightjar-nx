@@ -2,21 +2,25 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::*, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{Interface, PCSTR, s};
 
+use super::frame_gen_d3d11::Source;
+use super::frame_gen_d3d11::draw::{self, Inputs, Moved};
 use super::gpu_planes::{Lease, Planes};
 use super::pyrowave_sdk::FenceWatchdog;
 use crate::media;
 
+mod compiled;
 mod filter;
 mod lut;
 mod packed;
 mod resources;
 mod surface_cache;
 
+pub(crate) use compiled::compile;
 pub use filter::Filter;
 pub use lut::LutPass;
 pub use packed::Packed;
@@ -29,11 +33,12 @@ pub type FilterStep = (usize, [u32; 8], Option<(u32, u32)>);
 #[cfg(test)]
 use packed::PRESENTATION_BYTES;
 use resources::{
-    BoundSurface, DirectShaders, FramePlanes, SurfaceCopy, direct_source, surface_source,
+    BoundSurface, DirectShaders, FramePlanes, MovingShaders, SurfaceCopy, direct_source,
+    surface_source,
 };
 use surface_cache::SurfaceCache;
 
-unsafe fn create_dynamic_cb(
+pub(crate) unsafe fn create_dynamic_cb(
     device: &ID3D11Device,
     byte_width: u32,
 ) -> windows::core::Result<ID3D11Buffer> {
@@ -55,7 +60,7 @@ unsafe fn create_dynamic_cb(
     Ok(buffer.unwrap())
 }
 
-pub(super) unsafe fn write_cb<T>(
+pub(crate) unsafe fn write_cb<T>(
     context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     value: &T,
@@ -122,6 +127,28 @@ pub struct PlanesPass {
     /// Frame Warp's HUD mask, and its view for the next `draw_direct` (`t6`, `warp_row`).
     mask: super::frame_warp::D3d11Mask,
     mask_view: Option<ID3D11ShaderResourceView>,
+    /// The next `draw_direct` is of a predicted picture; None draws the picture as it came.
+    pub(super) moved: Option<Moved>,
+    /// The shaders for those, made for the first.
+    moving: Option<MovingShaders>,
+}
+
+/// Which entry of `planes_direct.hlsl` reads a `DirectSource`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Planes,
+    Surface,
+    SurfaceArray,
+}
+
+/// A `DirectSource` as its entry reads it.
+struct Bound {
+    entry: Entry,
+    /// The first register of the views, and how many there are.
+    slot: u32,
+    views: [Option<ID3D11ShaderResourceView>; 3],
+    count: usize,
+    parameters: [u32; 8],
 }
 
 /// What `PlanesPass::draw_direct` reads.
@@ -136,6 +163,26 @@ pub enum DirectSource<'a> {
     Frame,
     /// The 4:4:4 surface `bind_surface` bound.
     Surface,
+}
+
+/// `entry` of the direct draw's shaders for a predicted picture, compiled once a process.
+fn compile_moving(entry: Entry) -> Result<windows::Win32::Graphics::Direct3D::ID3DBlob, String> {
+    let name = match entry {
+        Entry::Planes => s!("planesDirect"),
+        Entry::Surface => s!("surfaceDirect"),
+        Entry::SurfaceArray => s!("surfaceArrayDirect"),
+    };
+    // SAFETY: NUL-terminated literals.
+    unsafe { compile(&draw::source(&direct_source()), name, s!("ps_5_0")) }
+        .map_err(|e| format!("a predicted picture's shader does not compile: {e}"))
+}
+
+/// Compiles them all ahead of the first predicted picture. Never on the presenting thread.
+pub(super) fn compile_all_moving() -> Result<(), String> {
+    for entry in [Entry::Planes, Entry::Surface, Entry::SurfaceArray] {
+        compile_moving(entry)?;
+    }
+    Ok(())
 }
 
 impl PlanesPass {
@@ -214,6 +261,8 @@ impl PlanesPass {
                 surface_queries: 0,
                 mask: Default::default(),
                 mask_view: None,
+                moved: None,
+                moving: None,
             })
         }
     }
@@ -838,6 +887,132 @@ impl PlanesPass {
         Ok(())
     }
 
+    /// What a direct draw or frame generation's luma reads of `source`, ordered behind its decode.
+    fn read_source(
+        &mut self,
+        source: &DirectSource,
+        parameters: &[u32; 8],
+    ) -> Result<Bound, String> {
+        let read = |entry, slot, views, count, parameters| Bound {
+            entry,
+            slot,
+            views,
+            count,
+            parameters,
+        };
+        Ok(match source {
+            DirectSource::Lease {
+                lease,
+                fence_value,
+                deadline,
+            } => {
+                let planes = lease.planes().clone();
+                self.retarget(&planes);
+                self.decode_watchdog.check_fence(
+                    planes.decode_fence(),
+                    *fence_value,
+                    *deadline,
+                    "the PyroWave decode",
+                )?;
+                let views = self
+                    .views(&planes, lease.set())
+                    .map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
+                // SAFETY: The immediate context belongs to this (the presenting) thread; `decode_watchdog`
+                // checked liveness without CPU-stalling, and the GPU queue waits on `decode_fence`.
+                unsafe { self.queue.Wait(planes.decode_fence(), *fence_value) }.map_err(|e| {
+                    format!("cannot order the picture after the PyroWave decode: {e}")
+                })?;
+                read(Entry::Planes, 1, views, 3, *parameters)
+            }
+            DirectSource::Frame => {
+                let frame = self
+                    .frame
+                    .as_ref()
+                    .ok_or("no planar picture was uploaded")?;
+                read(Entry::Planes, 1, frame.views.clone(), 3, *parameters)
+            }
+            DirectSource::Surface => {
+                let bound = self.bound.as_ref().ok_or("no 4:4:4 picture is bound")?;
+                match &bound.view {
+                    Some(view) => read(
+                        Entry::SurfaceArray,
+                        5,
+                        [Some(view.clone()), None, None],
+                        1,
+                        bound.parameters,
+                    ),
+                    None => read(
+                        Entry::Surface,
+                        4,
+                        [
+                            self.surface
+                                .as_ref()
+                                .ok_or("no 4:4:4 picture was copied")?
+                                .view[0]
+                                .clone(),
+                            None,
+                            None,
+                        ],
+                        1,
+                        bound.parameters,
+                    ),
+                }
+            }
+        })
+    }
+
+    /// The luma of `source`, whose top left `visible` pixels are the picture, for frame generation.
+    /// Also makes the shaders that draw the picture moved on, so that a draw cannot fail with them.
+    pub fn luma(
+        &mut self,
+        source: &DirectSource,
+        parameters: &[u32; 8],
+        visible: (i32, i32),
+    ) -> Result<Source, String> {
+        self.make_moving()?;
+        let Bound {
+            entry,
+            views: [view, ..],
+            parameters,
+            ..
+        } = self.read_source(source, parameters)?;
+        // As `planesDirect` and `directSurfaceSamples` read them.
+        let flags = parameters[6];
+        let pick = match entry {
+            Entry::Planes if flags & 64 != 0 => [65535.0 / 1023.0, 0.0, 0.0, 0.0],
+            Entry::Planes => [1.0, 0.0, 0.0, 0.0],
+            _ if flags & 16 != 0 => [0.0, 1.0, 0.0, 0.0],
+            _ => [0.0, 0.0, 1.0, 0.0],
+        };
+        // SAFETY: a live view of a texture.
+        unsafe {
+            Source::new(
+                view.ok_or("the picture has no luma")?,
+                entry == Entry::SurfaceArray,
+                (visible.0.max(1) as u32, visible.1.max(1) as u32),
+                pick,
+            )
+        }
+    }
+
+    fn make_moving(&mut self) -> Result<(), String> {
+        if self.moving.is_none() {
+            // SAFETY: the pass's device.
+            self.moving = Some(unsafe {
+                MovingShaders {
+                    planes: draw::shader(&self.device, &compile_moving(Entry::Planes)?)?,
+                    surface: draw::shader(&self.device, &compile_moving(Entry::Surface)?)?,
+                    surface_array: draw::shader(
+                        &self.device,
+                        &compile_moving(Entry::SurfaceArray)?,
+                    )?,
+                    inputs: Inputs::new(&self.device)?,
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// Draws the picture `source` names straight into `target` (SDL's back buffer, a view of it
     /// from `back_buffer`) at `viewport` (x, y, width, height in pixels), converted and scaled in
     /// the one draw (`planes_direct.hlsl`). `parameters` are the plane pass's constants for the
@@ -860,79 +1035,28 @@ impl PlanesPass {
         {
             return Ok(());
         }
-        let (planes_entry, surface_entry, array_entry, buffer) = {
-            let shaders = self.direct_shaders()?;
-            (
-                shaders.planes.clone(),
-                shaders.surface.clone(),
-                shaders.surface_array.clone(),
-                shaders.constants.clone(),
-            )
-        };
-        let (fragment, slot, views, count, parameters): (
-            ID3D11PixelShader,
-            u32,
-            [Option<ID3D11ShaderResourceView>; 3],
-            usize,
-            [u32; 8],
-        ) = match source {
-            DirectSource::Lease {
-                lease,
-                fence_value,
-                deadline,
-            } => {
-                let planes = lease.planes().clone();
-                self.retarget(&planes);
-                self.decode_watchdog.check_fence(
-                    planes.decode_fence(),
-                    *fence_value,
-                    *deadline,
-                    "the PyroWave decode",
-                )?;
-                let views = self
-                    .views(&planes, lease.set())
-                    .map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-                // SAFETY: The immediate context belongs to this (the presenting) thread; `decode_watchdog`
-                // checked liveness without CPU-stalling, and the GPU queue waits on `decode_fence`.
-                unsafe { self.queue.Wait(planes.decode_fence(), *fence_value) }.map_err(|e| {
-                    format!("cannot order the picture after the PyroWave decode: {e}")
-                })?;
-                (planes_entry, 1, views, 3, *parameters)
-            }
-            DirectSource::Frame => {
-                let frame = self
-                    .frame
-                    .as_ref()
-                    .ok_or("no planar picture was uploaded")?;
-                (planes_entry, 1, frame.views.clone(), 3, *parameters)
-            }
-            DirectSource::Surface => {
-                let bound = self.bound.as_ref().ok_or("no 4:4:4 picture is bound")?;
-                match &bound.view {
-                    Some(view) => (
-                        array_entry,
-                        5,
-                        [Some(view.clone()), None, None],
-                        1,
-                        bound.parameters,
-                    ),
-                    None => (
-                        surface_entry,
-                        4,
-                        [
-                            self.surface
-                                .as_ref()
-                                .ok_or("no 4:4:4 picture was copied")?
-                                .view[0]
-                                .clone(),
-                            None,
-                            None,
-                        ],
-                        1,
-                        bound.parameters,
-                    ),
-                }
-            }
+        let shaders = self.direct_shaders()?;
+        let (planes, surface, surface_array, buffer) = (
+            shaders.planes.clone(),
+            shaders.surface.clone(),
+            shaders.surface_array.clone(),
+            shaders.constants.clone(),
+        );
+        let Bound {
+            entry,
+            slot,
+            views,
+            count,
+            parameters,
+        } = self.read_source(source, parameters)?;
+        let moved = self.moved.as_ref().zip(self.moving.as_ref());
+        let fragment = match (entry, moved) {
+            (Entry::Planes, None) => planes,
+            (Entry::Surface, None) => surface,
+            (Entry::SurfaceArray, None) => surface_array,
+            (Entry::Planes, Some((_, moving))) => moving.planes.clone(),
+            (Entry::Surface, Some((_, moving))) => moving.surface.clone(),
+            (Entry::SurfaceArray, Some((_, moving))) => moving.surface_array.clone(),
         };
         // SAFETY: The immediate context belongs to this (the presenting) thread; the deferred
         // context records the draw so SDL's cached immediate-context state is restored.
@@ -962,6 +1086,9 @@ impl PlanesPass {
             }
             c.PSSetSamplers(0, Some(&self.sampler));
             c.PSSetConstantBuffers(0, Some(&[self.constants[0].clone(), Some(buffer.clone())]));
+            if let Some((moved, moving)) = moved {
+                moving.inputs.bind(c, moved)?;
+            }
             c.Draw(3, 0);
             let mut commands = None;
             if let Err(e) = c.FinishCommandList(false, Some(&mut commands)) {
@@ -1056,50 +1183,6 @@ impl PlanesPass {
             );
         }
         Ok(())
-    }
-}
-
-/// Compiles `source`, with Frame Warp's shared HLSL spliced in where it includes it
-/// (`frame_warp::hlsl`).
-///
-/// # Safety
-/// `entry` and `profile` must be valid NUL-terminated `PCSTR` strings.
-pub(crate) unsafe fn compile(
-    source: &[u8],
-    entry: PCSTR,
-    profile: PCSTR,
-) -> windows::core::Result<ID3DBlob> {
-    let source = super::frame_warp::hlsl(source);
-    let mut code = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: `source` is in memory; `entry` and `profile` are valid NUL-terminated `PCSTR`s.
-    unsafe {
-        let result = D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            profile,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        );
-        if result.is_err()
-            && let Some(errors) = errors
-        {
-            eprintln!(
-                "nightjar shader: {}",
-                String::from_utf8_lossy(std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast(),
-                    errors.GetBufferSize()
-                ))
-            );
-        }
-        result?;
-        Ok(code.unwrap())
     }
 }
 

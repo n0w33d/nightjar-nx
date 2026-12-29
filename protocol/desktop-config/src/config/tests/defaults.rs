@@ -124,11 +124,11 @@ fn native_in_a_space_stops_below_a_macbooks_notch() {
         refresh_hz: 120.0,
         refresh_reported: true,
     };
-    // Own Space: a fullscreen Space stops below the notch's 64 rows (32 points at 2x).
+    // Own Space: the 64-row camera inset excludes the gap below the camera.
     let space = below_notch(mbp, 64);
     assert_eq!(
         (space.width, space.height),
-        (3024, 1900),
+        (3024, 1890),
         "the area below the notch"
     );
     assert_eq!(
@@ -138,7 +138,7 @@ fn native_in_a_space_stops_below_a_macbooks_notch() {
     let (w, h, fps, _) = stream_mode(&Settings::default(), space);
     assert_eq!(
         (w, h, fps),
-        (3024, 1900, 120),
+        (3024, 1890, 120),
         "Native streams the window's own size"
     );
     let (w, h, _, _) = stream_mode(
@@ -150,7 +150,7 @@ fn native_in_a_space_stops_below_a_macbooks_notch() {
     );
     assert_eq!(
         (w, h),
-        (1512, 950),
+        (1512, 946),
         "a Native step scales the area below the notch"
     );
     let fixed = Settings {
@@ -164,11 +164,14 @@ fn native_in_a_space_stops_below_a_macbooks_notch() {
         "a chosen size stays as chosen"
     );
     // Borderless covers the notch, and a display without one has nothing to leave out.
+    assert_eq!(below_notch(mbp, 74).height, 1890);
+    let other = Display { width: 3200, ..mbp };
+    assert_eq!(below_notch(other, 64).height, 1900);
     let whole = below_notch(mbp, 0);
     assert_eq!((whole.width, whole.height), (3024, 1964));
     assert_eq!(
-        below_notch(mbp, 65).height,
-        1898,
+        below_notch(mbp, 75).height,
+        1888,
         "an odd count keeps the height even, inside the area"
     );
     assert_eq!(
@@ -326,13 +329,14 @@ fn zoom_steps_stay_inside_the_range_and_odd_values_snap() {
     assert_eq!(step_zoom(100, -1), 85);
     assert_eq!(step_zoom(150, 1), 200, "150 % is no longer the top");
     assert_eq!(step_zoom(200, 1), 250);
-    assert_eq!(step_zoom(250, 1), 250, "the top step stays");
+    assert_eq!(step_zoom(300, 1), 400);
+    assert_eq!(step_zoom(400, 1), 400, "the top step stays");
     assert_eq!(step_zoom(250, -1), 200);
     assert_eq!(nearest_zoom(230), 250);
     assert_eq!(nearest_zoom(170), 150);
     assert_eq!(step_zoom(85, -1), 85, "the bottom step stays");
     assert_eq!(nearest_zoom(0), 0, "Auto stays Auto");
-    assert_eq!(nearest_zoom(9999), 250);
+    assert_eq!(nearest_zoom(9999), 400);
     assert_eq!(nearest_zoom(120), 115);
     assert_eq!(step_zoom(120, 1), 130);
     let set: Settings = serde_json::from_str("{\"ui_zoom\":250}").unwrap();
@@ -351,7 +355,7 @@ fn the_old_default_zoom_moves_to_auto_once() {
     std::fs::write(dir.join("settings.json"), r#"{"ui_zoom":100}"#).unwrap();
     let mut old = store.settings();
     assert_eq!(old.ui_zoom, 0, "the old default 100 % becomes Auto");
-    assert_eq!(old.settings_version, 4);
+    assert_eq!(old.settings_version, 6);
     old.ui_zoom = 100;
     store.save_settings(&old).unwrap();
     assert_eq!(
@@ -377,7 +381,7 @@ fn the_old_default_zoom_moves_to_auto_once() {
     assert_eq!(Settings::default().ui_zoom, 0, "new installs start on Auto");
     assert_eq!(
         Settings::default().settings_version,
-        4,
+        6,
         "and do not migrate their choice later"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -402,7 +406,7 @@ fn the_old_default_captured_mouse_mode_moves_to_automatic_once() {
         MouseMode::Automatic,
         "the old default Captured becomes Automatic"
     );
-    assert_eq!(old.settings_version, 4);
+    assert_eq!(old.settings_version, 6);
     old.mouse_mode = MouseMode::Capture;
     store.save_settings(&old).unwrap();
     assert_eq!(
@@ -448,7 +452,7 @@ fn the_old_default_hide_connection_warnings_moves_to_on_once() {
         old.hide_connection_warnings,
         "the old default false becomes true once on upgrade"
     );
-    assert_eq!(old.settings_version, 4);
+    assert_eq!(old.settings_version, 6);
     old.hide_connection_warnings = false;
     store.save_settings(&old).unwrap();
     assert!(
@@ -460,11 +464,11 @@ fn the_old_default_hide_connection_warnings_moves_to_on_once() {
         Settings::default().hide_connection_warnings,
         "new installs hide automatic stream warnings by default"
     );
-    assert_eq!(Settings::default().settings_version, 4);
+    assert_eq!(Settings::default().settings_version, 6);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Balanced is the default on Windows, Lowest latency elsewhere. On Windows a saved Lowest latency
+/// Balanced is the default on Windows, Low latency elsewhere. On Windows a saved Low latency
 /// stays, and only one that nothing explains is asked about.
 #[test]
 fn a_saved_lowest_latency_stays_and_is_asked_about_once_unless_it_was_chosen() {
@@ -487,7 +491,7 @@ fn a_saved_lowest_latency_stays_and_is_asked_about_once_unless_it_was_chosen() {
     let load = |json: &str| {
         std::fs::write(dir.join("settings.json"), json).unwrap();
         let settings = store.settings();
-        assert_eq!(settings.settings_version, 4, "{json}");
+        assert_eq!(settings.settings_version, 6, "{json}");
         (settings.frame_pacing, settings.balanced_pacing_notice)
     };
     let latency = FramePacing::Latency;
@@ -507,7 +511,7 @@ fn a_saved_lowest_latency_stays_and_is_asked_about_once_unless_it_was_chosen() {
             (latency, asks),
         ),
         (r#"{"frame_pacing":"Latency"}"#, (latency, asks)),
-        // Chosen: Lowest delay, V-Sync off, or picked by hand after another smoothness.
+        // Chosen: Low delay, V-Sync off, or picked by hand after another smoothness.
         (
             r#"{"settings_version":3,"frame_pacing":"Latency","simple_smoothness":"lowest-delay"}"#,
             (latency, false),
@@ -524,7 +528,7 @@ fn a_saved_lowest_latency_stays_and_is_asked_about_once_unless_it_was_chosen() {
             r#"{"settings_version":3,"frame_pacing":"Smoothness"}"#,
             (FramePacing::Smoothness, false),
         ),
-        // Chosen in this version, where Lowest latency is no default.
+        // Chosen in this version, where Low latency is no default.
         (
             r#"{"settings_version":4,"frame_pacing":"Latency"}"#,
             (latency, false),
@@ -549,6 +553,72 @@ fn a_saved_lowest_latency_stays_and_is_asked_about_once_unless_it_was_chosen() {
         (latency, false)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 8.0.0 to 8.0.2 had Keep Wi-Fi awake on by default and saved it with all settings.
+#[test]
+fn keep_wifi_awake_goes_off_once_unless_it_was_chosen_before_it_was_the_default() {
+    use crate::config::backup::{Contents, apply_pending, collect};
+    let folder = |name: &str| {
+        let dir = std::env::temp_dir().join(format!("nightjar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (dir.clone(), Store::at(dir).unwrap())
+    };
+    assert!(!Settings::default().wifi_keepawake, "a new install");
+
+    let (dir, store) = folder("wifi-awake");
+    let load = |json: &str| {
+        std::fs::write(dir.join("settings.json"), json).unwrap();
+        store.settings().wifi_keepawake
+    };
+    for (json, wanted) in [
+        // Before 7.9.6, which brought the setting.
+        (r#"{"settings_version":2,"fps":90}"#, false),
+        // 7.9.6 and 7.9.7 had it off: this one was chosen.
+        (r#"{"settings_version":2,"wifi_keepawake":true}"#, true),
+        (r#"{"settings_version":2,"wifi_keepawake":false}"#, false),
+        // 8.0.0 and 8.0.1, then 8.0.2.
+        (r#"{"settings_version":3,"wifi_keepawake":true}"#, false),
+        (r#"{"settings_version":4,"wifi_keepawake":true}"#, false),
+        (r#"{"settings_version":4,"wifi_keepawake":false}"#, false),
+    ] {
+        assert_eq!(load(json), wanted, "{json}");
+    }
+
+    // Turned on again, it stays on over every later start.
+    let of_802 = r#"{"settings_version":4,"wifi_keepawake":true}"#;
+    assert!(!load(of_802));
+    let mut settings = store.settings();
+    settings.wifi_keepawake = true;
+    store.save_settings(&settings).unwrap();
+    for _ in 0..2 {
+        settings = store.settings();
+        assert!(settings.wifi_keepawake);
+        store.save_settings(&settings).unwrap();
+    }
+
+    // A backup counts as the version that made it: one of 8.0.2 goes off, one with the choice stays.
+    let (old, _) = folder("wifi-awake-backup");
+    for (json, wanted) in [
+        (of_802, false),
+        (r#"{"settings_version":5,"wifi_keepawake":true}"#, true),
+    ] {
+        std::fs::write(old.join("settings.json"), json).unwrap();
+        let backup = collect(&old, false, "8.0.2", 1).unwrap();
+        let contents = Contents::parse(&backup, |_| true).unwrap();
+        contents.stage(&dir, false).unwrap();
+        assert!(apply_pending(&dir).unwrap());
+        assert_eq!(store.settings().wifi_keepawake, wanted, "{json}");
+    }
+
+    // What one PC was given is a choice of its own.
+    let host: HostRecord =
+        serde_json::from_str(r#"{"address":"pc.local","settings":{"wifi_keepawake":true}}"#)
+            .unwrap();
+    assert!(host.settings(&Settings::default()).wifi_keepawake);
+    for dir in [dir, old] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -598,7 +668,7 @@ fn retired_beam_race_fields_are_ignored_on_load_and_omitted_on_save() {
 
 #[test]
 fn pyrowave_decoder_uses_the_platform_default_and_reads_from_the_file() {
-    let default = if cfg!(target_os = "macos") {
+    let default = if cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
         PyroWaveDecoder::Cpu
     } else {
         PyroWaveDecoder::Gpu
@@ -625,6 +695,60 @@ fn pyrowave_decoder_uses_the_platform_default_and_reads_from_the_file() {
         overrides.apply(&Settings::default()).pyrowave_decoder,
         PyroWaveDecoder::Gpu
     );
+}
+
+#[test]
+fn a_mac_with_apple_silicon_moves_pyrowave_to_the_gpu_once() {
+    let dir = std::env::temp_dir().join(format!("nightjar-mac-pyrowave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::at(dir.clone()).unwrap();
+    let load = |json: &str| {
+        std::fs::write(dir.join("settings.json"), json).unwrap();
+        store.settings().pyrowave_decoder
+    };
+    let moved = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        PyroWaveDecoder::Gpu
+    } else {
+        PyroWaveDecoder::Cpu
+    };
+    // 8.1.2 saved its default with every other setting.
+    assert_eq!(
+        load(r#"{"settings_version":5,"pyrowave_decoder":"Cpu"}"#),
+        moved
+    );
+    assert_eq!(
+        load(r#"{"settings_version":5,"pyrowave_decoder":"Gpu"}"#),
+        PyroWaveDecoder::Gpu
+    );
+    // Chosen again, the CPU stays over every later start.
+    let mut settings = store.settings();
+    settings.pyrowave_decoder = PyroWaveDecoder::Cpu;
+    store.save_settings(&settings).unwrap();
+    for _ in 0..2 {
+        settings = store.settings();
+        assert_eq!(settings.pyrowave_decoder, PyroWaveDecoder::Cpu);
+        store.save_settings(&settings).unwrap();
+    }
+    // What one PC was given is a choice of its own.
+    let host: HostRecord =
+        serde_json::from_str(r#"{"address":"pc.local","settings":{"pyrowave_decoder":"Cpu"}}"#)
+            .unwrap();
+    assert_eq!(
+        host.settings(&Settings::default()).pyrowave_decoder,
+        PyroWaveDecoder::Cpu
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The rule itself, on every platform's tests.
+    for (saved, wanted) in [("Cpu", "Gpu"), ("Gpu", "Gpu")] {
+        let mut values = serde_json::Map::new();
+        values.insert("pyrowave_decoder".into(), saved.into());
+        super::super::migrate::pyrowave_on_the_gpu(&mut values);
+        assert_eq!(values["pyrowave_decoder"], wanted);
+    }
+    let mut none = serde_json::Map::new();
+    super::super::migrate::pyrowave_on_the_gpu(&mut none);
+    assert!(none.is_empty(), "no decoder saved, the default counts");
 }
 
 #[test]
@@ -693,6 +817,67 @@ fn motion_cover_is_off_by_default_and_a_pc_may_have_its_own() {
         .0
         .insert("motion_cover".into(), serde_json::json!(true));
     assert!(overrides.apply(&Settings::default()).motion_cover);
+}
+
+#[test]
+fn frame_generation_is_off_by_default_and_a_game_may_have_its_own() {
+    assert!(!Settings::default().frame_generation.on());
+    let old: Settings = serde_json::from_str("{\"frame_warp\": true}").unwrap();
+    assert!(!old.frame_generation.on(), "an older file gets the default");
+    let mut overrides = Overrides::default();
+    overrides
+        .0
+        .insert("frame_generation".into(), serde_json::json!("own"));
+    let on = overrides.apply(&Settings::default());
+    assert_eq!(on.frame_generation, FrameGeneration::Own);
+    assert!(!on.frame_warp && !on.motion_cover);
+    assert_eq!(
+        on.gpu_need(),
+        None,
+        "a stream runs without it, never refused"
+    );
+}
+
+#[test]
+fn frame_generation_is_stored_by_name_as_on_android() {
+    for (each, name) in [
+        (FrameGeneration::Off, "off"),
+        (FrameGeneration::Automatic, "automatic"),
+        (FrameGeneration::Own, "own"),
+        (FrameGeneration::Chip, "chip"),
+    ] {
+        assert_eq!(serde_json::to_value(each).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<FrameGeneration>(name.into()).unwrap(),
+            each
+        );
+    }
+    let later: FrameGeneration = serde_json::from_value("something newer".into()).unwrap();
+    assert_eq!(later, FrameGeneration::Off);
+}
+
+#[test]
+fn frame_generation_rests_with_the_lowest_delay_pacings_until_the_player_switches() {
+    let mut settings = Settings {
+        frame_generation: FrameGeneration::Automatic,
+        ..Settings::default()
+    };
+    for pacing in [FramePacing::Ultra, FramePacing::Latency] {
+        (settings.frame_pacing, settings.vsync) = (pacing, false);
+        assert!(settings.frame_generation_rests(false));
+        assert!(
+            !settings.frame_generation_rests(true),
+            "the pacing is not in charge"
+        );
+        let off = Settings {
+            frame_generation: FrameGeneration::Off,
+            ..settings.clone()
+        };
+        assert!(!off.frame_generation_rests(false));
+        settings.pace_for_frame_generation();
+        assert!(!settings.frame_generation_rests(false) && settings.vsync);
+        assert_eq!(settings.frame_pacing, FramePacing::Balanced);
+    }
 }
 
 #[test]
@@ -856,7 +1041,7 @@ fn files_round_trip() {
     // A settings file from an older version keeps the new fields' defaults.
     std::fs::write(dir.join("settings.json"), r#"{"fps": 90}"#).unwrap();
     assert_eq!(store.settings().fps, 90);
-    assert_eq!(store.settings().settings_version, 4);
+    assert_eq!(store.settings().settings_version, 6);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -899,6 +1084,119 @@ fn a_pcs_own_settings_count_each_game_once_and_clear_to_the_layers_below() {
     let untouched: HostRecord =
         serde_json::from_str(r#"{"address":"pc.local","settings":{}}"#).unwrap();
     assert_eq!(untouched.own_settings(), (false, 0));
+}
+
+#[test]
+fn a_games_controller_remaps_are_kept_beside_its_settings() {
+    use crate::controller_layers::{ControlLayer, ScopeMaps};
+    use nightjar_policy::controller::map_layers::Target;
+    const KEY: &str = "usb:1532:0717";
+    let paddle = |target| -> ScopeMaps {
+        let mut layer = ControlLayer::default();
+        layer.set_name("Pad");
+        layer.set_button(16, target);
+        BTreeMap::from([(KEY.to_owned(), layer)])
+    };
+    let mut host: HostRecord = serde_json::from_str(r#"{"address":"pc.local"}"#).unwrap();
+    assert!(host.mapping_layers("a", 1).is_empty());
+    host.save_pc_maps(paddle(Some(Target::To(0x1000))));
+    host.save_game_maps("a", 1, paddle(Some(Target::Own)));
+    host.save_game_maps("", 2, paddle(Some(Target::To(0))));
+    assert_eq!(host.own_settings(), (true, 2));
+
+    let host: HostRecord = serde_json::from_value(serde_json::to_value(&host).unwrap()).unwrap();
+    let mut launch = host.clone();
+    assert!(std::sync::Arc::ptr_eq(
+        &host.controller_maps,
+        &launch.controller_maps
+    ));
+    launch.save_game_maps("a", 1, ScopeMaps::new());
+    assert!(launch.game_maps("a", 1).is_none());
+    assert!(host.game_maps("a", 1).is_some());
+    let paddle1 = |uuid: &str, id| host.mapping_layers(uuid, id).resolve(KEY, None).buttons[16];
+    assert_eq!(paddle1("a", 1), None, "Default button in the game");
+    assert_eq!(
+        paddle1("", 1),
+        None,
+        "found by its number where the UUID is not known"
+    );
+    assert_eq!(
+        paddle1("b", 1),
+        Some(0x1000),
+        "a number used again for another game"
+    );
+    assert_eq!(paddle1("", 2), Some(0));
+    assert_eq!(paddle1("", 0), Some(0x1000), "the PC's");
+
+    // "Resume" and "Running Game" play the game the PC runs; every other tile plays its own.
+    use nightjar_policy::http::{App, AppControl, ServerInfo};
+    let tile = |uuid: &str, id, control| App {
+        name: "Tile".into(),
+        id,
+        hdr_supported: false,
+        uuid: uuid.into(),
+        host_index: None,
+        art_version: String::new(),
+        control,
+        monitor_resume: false,
+    };
+    let runs = |uuid: &str, id| ServerInfo::synthetic(true, id, uuid, false, false, false, None);
+    let plays = |app: &App, info: Option<&ServerInfo>| {
+        host.stream_layers(app, info).resolve(KEY, None).buttons[16]
+    };
+    for control in [AppControl::Resume, AppControl::RunningGame] {
+        let resume = tile("", 2, control);
+        assert_eq!(plays(&resume, Some(&runs("a", 1))), None, "{control:?}");
+        assert_eq!(plays(&resume, Some(&runs("b", 1))), Some(0x1000));
+        assert_eq!(plays(&resume, Some(&runs("", 0))), Some(0));
+        assert_eq!(plays(&resume, None), Some(0));
+    }
+    for control in [AppControl::None, AppControl::Input, AppControl::Monitor] {
+        let own = tile("", 2, control);
+        assert_eq!(plays(&own, Some(&runs("a", 1))), Some(0), "{control:?}");
+    }
+    let shortcut = tile("", 2, AppControl::None);
+    assert_eq!(plays(&shortcut, Some(&runs("a", 2))), None, "known UUID");
+    assert_eq!(
+        plays(&shortcut, Some(&runs("b", 2))),
+        Some(0x1000),
+        "reused ID"
+    );
+    assert_eq!(plays(&shortcut, Some(&runs("", 2))), Some(0), "ID only");
+    let monitor = App {
+        monitor_resume: true,
+        ..tile("", 2, AppControl::Resume)
+    };
+    assert_eq!(plays(&monitor, Some(&runs("a", 1))), Some(0));
+
+    // Nothing set any more leaves nothing behind, a controller's name neither.
+    let mut cleared = host.clone();
+    cleared.save_game_maps("a", 1, paddle(None));
+    assert_eq!(cleared.own_settings(), (true, 1));
+    cleared.clear_own_settings();
+    assert_eq!(cleared.own_settings(), (false, 0));
+    assert!(cleared.controller_maps.is_empty());
+}
+
+#[test]
+fn unreadable_controller_remaps_cost_neither_the_pc_nor_the_others() {
+    let maps = |maps: serde_json::Value| -> HostRecord {
+        serde_json::from_value(serde_json::json!({"address": "pc.local", "controller_maps": maps}))
+            .unwrap()
+    };
+    for bad in [
+        serde_json::json!(null),
+        serde_json::json!([1]),
+        serde_json::json!("x"),
+    ] {
+        assert!(maps(bad).controller_maps.is_empty());
+    }
+    let host = maps(serde_json::json!({
+        "pc": 3,
+        "id:1": {"usb:1:2": [], "usb:1:3": {"b16": 1, "later": {"x": 1}}},
+    }));
+    let kept = serde_json::json!({"id:1": {"usb:1:3": {"b16": 1, "later": {"x": 1}}}});
+    assert_eq!(serde_json::to_value(&host.controller_maps).unwrap(), kept);
 }
 
 #[test]
@@ -1044,8 +1342,20 @@ fn network_choices_fall_back_and_deleted_rules_do_not_select_reused_ids() {
     assert_eq!(profiles.selected(Kind::Other), Some(active));
     network.metered = true;
     assert_eq!(network.kind(&profiles.home_wifi), Kind::Mobile);
-    assert_eq!(profiles.bitrate_limit(Kind::Mobile), 5000);
-    assert_eq!(profiles.bitrate_limit(Kind::HomeWifi), 0);
+    let mut own = Settings::default();
+    assert_eq!(profiles.bitrate_limit(Kind::Mobile, &own), 5000);
+    // The iPhone's own setting is a limit like the profiles': the lower of the two counts.
+    for (own_kbps, profiles_kbps, limit) in [
+        (3000, 5000, 3000),
+        (10_000, 5000, 5000),
+        (10_000, 0, 10_000),
+        (0, 0, 0),
+    ] {
+        own.mobile_bitrate_kbps = own_kbps;
+        profiles.mobile_limit_kbps = profiles_kbps;
+        assert_eq!(profiles.bitrate_limit(Kind::Mobile, &own), limit);
+        assert_eq!(profiles.bitrate_limit(Kind::HomeWifi, &own), 0);
+    }
     network.metered = false;
     network.ssid = None;
     assert_eq!(network.kind(&profiles.home_wifi), Kind::Wifi);
@@ -1129,6 +1439,34 @@ fn swap_macos_modifiers_defaults_off_and_overrides() {
     let mut ov = Overrides::default();
     ov.capture(&on, &["swap_macos_modifiers"]);
     assert!(ov.apply(&Settings::default()).swap_macos_modifiers);
+}
+
+#[test]
+fn shift_wheel_vertical_defaults_off_and_overrides() {
+    assert!(!Settings::default().shift_wheel_vertical);
+    let old: Settings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+    assert!(!old.shift_wheel_vertical, "an older file gets it off");
+    let on: Settings = serde_json::from_str(r#"{"shift_wheel_vertical": true}"#).unwrap();
+    assert!(on.shift_wheel_vertical);
+    let saved = serde_json::to_value(&on).unwrap();
+    assert_eq!(saved["shift_wheel_vertical"], serde_json::json!(true));
+    let mut ov = Overrides::default();
+    ov.capture(&on, &["shift_wheel_vertical"]);
+    assert!(ov.apply(&Settings::default()).shift_wheel_vertical);
+}
+
+#[test]
+fn raw_mouse_defaults_off_and_overrides() {
+    assert!(!Settings::default().raw_mouse);
+    let old: Settings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+    assert!(!old.raw_mouse, "an older file gets it off");
+    let on: Settings = serde_json::from_str(r#"{"raw_mouse": true}"#).unwrap();
+    assert!(on.raw_mouse);
+    let saved = serde_json::to_value(&on).unwrap();
+    assert_eq!(saved["raw_mouse"], serde_json::json!(true));
+    let mut ov = Overrides::default();
+    ov.capture(&on, &["raw_mouse"]);
+    assert!(ov.apply(&Settings::default()).raw_mouse);
 }
 
 /// Android and desktop defaults for a shared boolean setting agree, except
@@ -1261,5 +1599,140 @@ fn emulated_controller_defaults_to_auto_and_overrides() {
             "emulated_controller"
         ),
         Some(false)
+    );
+}
+
+/// Apple's list goes without Ultra low latency: one saved elsewhere streams as Low latency there, and
+/// the list marks that.
+#[test]
+fn a_list_without_ultra_low_latency_marks_low_latency_for_it() {
+    use crate::config::FramePacing;
+    let without = &FramePacing::ALL[FramePacing::ALL.len() - 4..];
+    assert_eq!(FramePacing::Ultra.among(without), FramePacing::Latency);
+    for &each in without {
+        assert_eq!(each.among(without), each);
+    }
+    for &each in FramePacing::ALL {
+        assert_eq!(each.offered(), each);
+    }
+    assert!(FramePacing::ALL.contains(&FramePacing::Ultra.offered()));
+}
+
+/// A saved switch keeps its value. Only a missing setting gets Automatic and the Linux notice.
+#[test]
+fn the_native_decoders_switch_becomes_a_choice_and_says_once_that_the_default_changed() {
+    use super::super::NativeDecoding::{Automatic, Off, On};
+    let default_note = cfg!(target_os = "linux");
+    let dir = std::env::temp_dir().join(format!("nightjar-native-migrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::at(dir.clone()).unwrap();
+    let file = dir.join("settings.json");
+    let choice = |s: &Settings| (s.native_decoding, s.native_decoders_note);
+    assert_eq!(
+        choice(&store.settings()),
+        (Automatic, default_note),
+        "a new install"
+    );
+    for (saved, expected) in [
+        (r#"{"native_decoders":true}"#, (On, false)),
+        (r#"{"native_decoders":false}"#, (Off, false)),
+        (r#"{"native_decoders":false,"native_decoding":"On"}"#, (On, false)),
+        (r#"{"fps":90}"#, (Automatic, default_note)),
+        (
+            r#"{"native_decoders":true,"native_decoding":"Off"}"#,
+            (Off, false),
+        ),
+        (r#"{"native_decoding":"Automatic"}"#, (Automatic, false)),
+    ] {
+        std::fs::write(&file, saved).unwrap();
+        let loaded = store.settings();
+        assert_eq!(choice(&loaded), expected, "{saved}");
+        // Saved whole, or with the note cleared: neither asks for it again.
+        store.save_settings(&loaded).unwrap();
+        assert_eq!(store.settings(), loaded, "{saved}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains(r#""native_decoders":"#), "{text}");
+        let mut cleared = loaded.clone();
+        cleared.native_decoders_note = false;
+        store.save_settings(&cleared).unwrap();
+        assert_eq!(choice(&store.settings()), (expected.0, false), "{saved}");
+        std::fs::write(&file, saved).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let base = |native_decoding| Settings {
+        native_decoding,
+        ..Settings::default()
+    };
+    for (saved, over_on, over_off) in [
+        ("{}", On, Off),
+        (r#"{"native_decoders":true}"#, On, On),
+        (r#"{"native_decoders":false}"#, Off, Off),
+        (r#"{"native_decoding":"Automatic"}"#, Automatic, Automatic),
+    ] {
+        let layer: Overrides = serde_json::from_str(saved).unwrap();
+        assert_eq!(layer.apply(&base(On)).native_decoding, over_on, "{saved}");
+        assert_eq!(layer.apply(&base(Off)).native_decoding, over_off, "{saved}");
+    }
+}
+
+#[test]
+fn turn_off_native_reaches_the_effective_override() {
+    for choice in [NativeDecoding::Automatic, NativeDecoding::On] {
+        for depth in 0..=3 {
+            let mut main = Settings {
+                native_decoding: choice,
+                ..Settings::default()
+            };
+            let mut own = Overrides::default();
+            own.capture(&main, &["native_decoding"]);
+            let mut profile = Profile::new(1, "Travel", Overrides::default());
+            let mut pc = HostRecord::default();
+            if depth >= 1 {
+                profile.settings = own.clone();
+            }
+            if depth >= 2 {
+                pc.settings = Some(own.clone());
+            }
+            if depth == 3 {
+                pc.save_app_settings("game", 7, own.clone());
+            }
+            let file = turn_off_native(("game", 7), Some(&mut pc), Some(&mut profile), &mut main);
+            assert_eq!(
+                file,
+                match depth {
+                    0 => None,
+                    1 => Some(DecoderOverrideFile::Profiles),
+                    _ => Some(DecoderOverrideFile::Hosts),
+                }
+            );
+            assert_eq!(main.native_decoding, NativeDecoding::Off);
+            let base = pc.settings(&profile.settings.apply(&main));
+            let next = pc
+                .app_settings("game", 7)
+                .map_or_else(|| base.clone(), |game| game.apply(&base));
+            assert_eq!(next.native_decoding, NativeDecoding::Off);
+            if depth >= 2 {
+                assert_eq!(profile.settings, own);
+            }
+            if depth == 3 {
+                assert_eq!(pc.settings, Some(own));
+            }
+        }
+    }
+}
+
+#[test]
+fn siri_remote_pointer_defaults_off_and_round_trips() {
+    assert!(!Settings::default().siri_remote_pointer);
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert!(!old.siri_remote_pointer, "an older file gets it off");
+    let on: Settings = serde_json::from_str(r#"{"siri_remote_pointer": true}"#).unwrap();
+    assert!(on.siri_remote_pointer);
+    let saved = serde_json::to_value(&on).unwrap();
+    assert_eq!(saved["siri_remote_pointer"], serde_json::json!(true));
+    assert!(
+        !DESKTOP_OVERRIDE_KEYS.contains(&"siri_remote_pointer"),
+        "global"
     );
 }

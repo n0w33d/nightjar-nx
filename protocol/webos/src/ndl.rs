@@ -2,7 +2,8 @@
 //! the video plane under Nightjar's window. On webOS 5 and later (API v2) audio and video share
 //! one load and one clock, as in ss4s's `ndl-webos5` module that moonlight-tv streams with. TVs
 //! whose library has no v2 load (webOS 4 and earlier, API v1) fall back to the legacy path at
-//! the bottom of this file: H.264 video only, opened per stream, with audio elsewhere.
+//! the bottom of this file: H.264 video only, opened per stream, with audio elsewhere. One
+//! package serves both: the library a TV has decides, not the package.
 //!
 //! The v2 declarations follow webosbrew's `NDL_directmedia_v2.h` and `NDL_directmedia_types.h`
 //! after their correction of August 2026 (the sample rate order, the HDR struct's size and
@@ -10,7 +11,7 @@
 //! TV with v2 never takes the legacy path.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use libloading::Library;
@@ -172,8 +173,25 @@ static MODE_STEREO: &CStr = c"stereo";
 static MODE_MONO: &CStr = c"mono";
 static MODE_6CH: &CStr = c"6-channel";
 
-/// NDL's load takes a callback for its player's events; Nightjar acts on none of them.
-extern "C" fn load_callback(_kind: c_int, _value: i64, _text: *const c_char) {}
+/// The player's events Nightjar follows, as ss4s and Punktfunk's webOS client found them: the load
+/// is ready (`LOADCOMPLETED`), and the player gave up.
+const PLAYER_LOADED: c_int = 0x16;
+const PLAYER_ERROR: c_int = 0x12;
+const NO_ERROR: i64 = i64::MIN;
+
+/// What the callback of the current load said. It gets no context to find its [`Ndl`] with, and
+/// NDL has one load per process.
+static LOAD_CONFIRMED: AtomicBool = AtomicBool::new(false);
+static LAST_ERROR: AtomicI64 = AtomicI64::new(NO_ERROR);
+
+/// NDL's player tells its events on a thread of its own, some from inside the load: no locks here.
+extern "C" fn load_callback(kind: c_int, value: i64, _text: *const c_char) {
+    match kind {
+        PLAYER_LOADED => LOAD_CONFIRMED.store(true, Ordering::Release),
+        PLAYER_ERROR => LAST_ERROR.store(value, Ordering::Release),
+        _ => {}
+    }
+}
 
 /// Which media path this TV's NDL library supports, decided once by the symbols it exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,15 +527,34 @@ impl Ndl {
         info
     }
 
-    fn try_load(&self, state: &mut State, info: &mut DataInfo) -> Result<(), String> {
+    /// Whether the player said that the current load is ready.
+    pub fn load_confirmed(&self) -> bool {
+        LOAD_CONFIRMED.load(Ordering::Acquire)
+    }
+
+    /// The error the player reported since the last call.
+    pub fn take_player_error(&self) -> Option<i64> {
+        if LAST_ERROR.load(Ordering::Relaxed) == NO_ERROR {
+            return None;
+        }
+        let error = LAST_ERROR.swap(NO_ERROR, Ordering::AcqRel);
+        (error != NO_ERROR).then_some(error)
+    }
+
+    fn load_once(&self, info: &mut DataInfo) -> c_int {
+        LOAD_CONFIRMED.store(false, Ordering::Release);
+        LAST_ERROR.store(NO_ERROR, Ordering::Release);
         // SAFETY: `info` is a complete DataInfo; all pointers are 'static or null.
-        let mut rc = unsafe { (self.api.load)(info, Some(load_callback)) };
+        unsafe { (self.api.load)(info, Some(load_callback)) }
+    }
+
+    fn try_load(&self, state: &mut State, info: &mut DataInfo) -> Result<(), String> {
+        let mut rc = self.load_once(info);
         if rc != 0 {
             // NDL can refuse a load ("player is not loaded", as at the first stream); a
             // restarted NDL takes it.
             if self.restart(state) {
-                // SAFETY: as above.
-                rc = unsafe { (self.api.load)(info, Some(load_callback)) };
+                rc = self.load_once(info);
             }
             if rc != 0 {
                 return Err(format!(
@@ -858,9 +895,10 @@ impl Ndl {
     }
 }
 
-/// The legacy NDL v1 path (webOS 4 and earlier): video only, H.264 through 1080p, opened per
-/// stream and closed with it, as the webOS 4.4 fork streams. Audio does not go through here;
-/// the legacy renderer decodes Opus in software and plays stereo through SDL (`media.rs`).
+/// The legacy NDL v1 path (webOS 4 and earlier): video only, H.264 up to what the TV's decoder
+/// takes (`decoder_limit`), opened per stream and closed with it, as the webOS 4.4 fork streams.
+/// Audio does not go through here; the legacy renderer decodes Opus in software and plays stereo
+/// through SDL (`media.rs`).
 ///
 /// Signatures follow the v1 exports the LG 65UK6500 (webOS 4.4.3) carries: init takes a
 /// resource callback, video opens on its own with an area, and play takes no timestamp.
@@ -874,17 +912,35 @@ pub struct LegacyNdl {
     video_close: unsafe extern "C" fn() -> c_int,
     video_set_area: unsafe extern "C" fn(c_int, c_int, c_int, c_int) -> c_int,
     video_play: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
+    /// Play that reports each picture back, as SS4S plays on webOS 4 (`webos4/ndl_video.c`).
+    reports: Option<PictureReports>,
     state: Mutex<LegacyState>,
+}
+
+#[derive(Clone, Copy)]
+struct PictureReports {
+    set_callback: unsafe extern "C" fn(Option<extern "C" fn(u64)>) -> c_int,
+    /// The number at the end comes back in the callback.
+    play: unsafe extern "C" fn(*const c_void, u32, u64) -> c_int,
 }
 
 #[derive(Default)]
 struct LegacyState {
     initialized: bool,
-    video_open: bool,
+    picture: Option<LegacyPicture>,
     /// Monotonic token for the currently open legacy stream so a stale worker's
     /// cleanup or frame submission cannot interfere with a newer stream's video plane.
     owner: Option<u64>,
     next_owner: u64,
+    /// This stream's pictures are played with [`PictureReports`].
+    reporting: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LegacyPicture {
+    width: i32,
+    height: i32,
+    area: (i32, i32, i32, i32),
 }
 
 #[repr(C)]
@@ -901,6 +957,20 @@ static RESOURCE_RELEASED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn resource_released(_: *const c_char) {
     RESOURCE_RELEASED.store(true, Ordering::Release);
+}
+
+/// Negative while waiting, positive once shown. A callback can outlive its plane.
+/// Only the lower half of its nonzero token is reliable, as in SS4S's callback.
+static PICTURE_OWNER: AtomicI64 = AtomicI64::new(0);
+
+extern "C" fn picture_shown(owner: u64) {
+    let token = i64::from(owner as u32);
+    let _ = PICTURE_OWNER.compare_exchange(-token, token, Ordering::Release, Ordering::Relaxed);
+}
+
+/// The app can check a reporting plane without waiting for a blocked video play call.
+pub fn picture_reported(owner: u64) -> bool {
+    PICTURE_OWNER.load(Ordering::Acquire) == i64::from(owner as u32)
 }
 
 impl LegacyNdl {
@@ -922,6 +992,14 @@ impl LegacyNdl {
                 video_close: need!(b"NDL_DirectVideoClose\0"),
                 video_set_area: need!(b"NDL_DirectVideoSetArea\0"),
                 video_play: need!(b"NDL_DirectVideoPlay\0"),
+                reports: lib
+                    .get(b"NDL_DirectVideoSetCallback\0")
+                    .and_then(|set| Ok((set, lib.get(b"NDL_DirectVideoPlayWithCallback\0")?)))
+                    .ok()
+                    .map(|(set_callback, play)| PictureReports {
+                        set_callback: *set_callback,
+                        play: *play,
+                    }),
                 state: Mutex::new(LegacyState::default()),
                 _lib: None,
             })
@@ -953,18 +1031,69 @@ impl LegacyNdl {
         state.owner == Some(owner) && RESOURCE_RELEASED.load(Ordering::Acquire)
     }
 
+    /// Whether the TV can say that it shows a stream's pictures.
+    pub fn reports_pictures(&self) -> bool {
+        self.reports.is_some()
+    }
+
+    /// Whether the TV has reported a picture of `owner`'s stream; `None` if the stream was opened
+    /// without `report` or the TV refused to report.
+    pub fn shows_pictures(&self, owner: u64) -> Option<bool> {
+        let state = self.lock();
+        (state.owner == Some(owner) && state.reporting).then(|| picture_reported(owner))
+    }
+
+    /// Whether the TV opens a 1080p picture. Asked after it refused a larger one: if it opens
+    /// neither, the size was not the reason.
+    pub fn opens_1080p(&self, app_id: &str) -> bool {
+        self.open_video(app_id, 1920, 1080, (0, 0, 1920, 1080), false)
+            .inspect(|&owner| self.close_video_if_owner(owner))
+            .is_ok()
+    }
+
     /// Starts NDL v1 and opens the video plane for a picture of this size, drawn in `area`
     /// (x, y, width, height on the TV's 1920x1080 plane). One stream at a time: a previous
-    /// open is closed first. Returns a unique ownership token for subsequent calls.
+    /// open is closed first. With `report` the TV tells what it shows ([`Self::shows_pictures`]).
+    /// Returns a unique ownership token for subsequent calls.
     pub fn open_video(
         &self,
         app_id: &str,
         width: i32,
         height: i32,
         area: (i32, i32, i32, i32),
+        report: bool,
     ) -> Result<u64, String> {
+        let picture = LegacyPicture {
+            width,
+            height,
+            area,
+        };
+        self.open_locked(&mut self.lock(), app_id, picture, report)
+    }
+
+    /// Keep ownership checks and the entire restart under one lock. A late decoder worker
+    /// must never close a newer plane or take back one the TV has reclaimed.
+    pub fn reopen_video(&self, owner: u64, app_id: &str) -> Result<Option<u64>, String> {
         let mut state = self.lock();
-        self.close_locked(&mut state);
+        let Some(picture) = state.picture.filter(|_| state.owner == Some(owner)) else {
+            return Ok(None);
+        };
+        if RESOURCE_RELEASED.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // Register the callback again for the new plane, even if the first registration failed.
+        self.open_locked(&mut state, app_id, picture, true)
+            .map(Some)
+    }
+
+    fn open_locked(
+        &self,
+        state: &mut LegacyState,
+        app_id: &str,
+        picture: LegacyPicture,
+        report: bool,
+    ) -> Result<u64, String> {
+        self.close_locked(state);
         RESOURCE_RELEASED.store(false, Ordering::Release);
         let id = std::env::var("APPID").unwrap_or_else(|_| app_id.to_owned());
         let id = CString::new(id).unwrap_or_default();
@@ -978,21 +1107,36 @@ impl LegacyNdl {
             unsafe { set_state(0) };
         }
         let mut info = LegacyVideoInfo {
-            width,
-            height,
+            width: picture.width,
+            height: picture.height,
             source: 1,
         };
         // SAFETY: `info` is a complete v1 VideoInfo.
         if unsafe { (self.video_open)(&mut info) } != 0 {
             let message = format!("The TV's decoder refused the stream: {}", self.error());
-            self.close_locked(&mut state);
+            self.close_locked(state);
             return Err(message);
         }
-        state.video_open = true;
-        state.next_owner = state.next_owner.wrapping_add(1).max(1);
+        state.picture = Some(picture);
+        state.next_owner = state.next_owner.wrapping_add(1);
+        if state.next_owner as u32 == 0 {
+            state.next_owner += 1;
+        }
         let owner = state.next_owner;
         state.owner = Some(owner);
-        let (x, y, w, h) = area;
+        state.reporting = false;
+        if let Some(reports) = self.reports.filter(|_| report) {
+            PICTURE_OWNER.store(-i64::from(owner as u32), Ordering::Release);
+            // SAFETY: a plain callback that only stores a number; NDL v1 wants it after the open.
+            state.reporting = unsafe { (reports.set_callback)(Some(picture_shown)) } == 0;
+            if !state.reporting {
+                logf!(
+                    "ndl v1: DirectVideoSetCallback: {}; the TV can't say what it shows",
+                    self.error()
+                );
+            }
+        }
+        let (x, y, w, h) = picture.area;
         // SAFETY: plain call with the area on the 1080p plane.
         if unsafe { (self.video_set_area)(x, y, w, h) } != 0 {
             logf!("ndl v1: DirectVideoSetArea: {}", self.error());
@@ -1005,11 +1149,16 @@ impl LegacyNdl {
     /// plane down mid-frame.
     pub fn play_video(&self, owner: u64, data: &[u8]) -> Result<(), String> {
         let state = self.lock();
-        if !state.video_open || state.owner != Some(owner) {
+        if state.owner != Some(owner) {
             return Err("not open".into());
         }
-        // SAFETY: NDL reads `data.len()` bytes and copies them before returning.
-        let rc = unsafe { (self.video_play)(data.as_ptr().cast_mut().cast(), data.len() as u32) };
+        let (picture, size) = (data.as_ptr(), data.len() as u32);
+        let rc = match self.reports.filter(|_| state.reporting) {
+            // SAFETY: NDL reads `size` bytes and copies them before returning.
+            Some(reports) => unsafe { (reports.play)(picture.cast(), size, owner) },
+            // SAFETY: as above.
+            None => unsafe { (self.video_play)(picture.cast_mut().cast(), size) },
+        };
         if rc != 0 {
             return Err(self.error());
         }
@@ -1033,10 +1182,9 @@ impl LegacyNdl {
 
     fn close_locked(&self, state: &mut LegacyState) {
         state.owner = None;
-        if state.video_open {
+        if state.picture.take().is_some() {
             // SAFETY: plain call; the plane was opened by `open_video`.
             unsafe { (self.video_close)() };
-            state.video_open = false;
         }
         if state.initialized {
             // SAFETY: plain call, once per init.
@@ -1049,7 +1197,7 @@ impl LegacyNdl {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
     pub static LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static LAST_AUDIO_TYPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -1079,8 +1227,16 @@ pub(crate) mod test_support {
     unsafe extern "C" fn fake_get_error() -> *const c_char {
         c"fake error".as_ptr()
     }
-    unsafe extern "C" fn fake_load(info: *mut DataInfo, _cb: Option<LoadCallback>) -> c_int {
+    /// The TV's player tells `event` to the callback of the last load.
+    pub fn player_says(event: c_int, value: i64) {
+        let callback = *CALLBACK.lock().unwrap_or_else(|p| p.into_inner());
+        callback.expect("no load")(event, value, c"".as_ptr());
+    }
+    static CALLBACK: std::sync::Mutex<Option<LoadCallback>> = std::sync::Mutex::new(None);
+
+    unsafe extern "C" fn fake_load(info: *mut DataInfo, cb: Option<LoadCallback>) -> c_int {
         LOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+        *CALLBACK.lock().unwrap_or_else(|p| p.into_inner()) = cb;
         // SAFETY: `info` is a live `DataInfo` passed by `Ndl::try_load`.
         let audio_kind = unsafe { (*info).audio.kind };
         LAST_AUDIO_TYPE.store(audio_kind, Ordering::SeqCst);
@@ -1137,6 +1293,70 @@ pub(crate) mod test_support {
         0
     }
 
+    /// The widest picture the fake older TV opens; 0 opens none.
+    pub static LEGACY_OPENS: AtomicI32 = AtomicI32::new(0);
+    pub static LEGACY_PLAY_FAIL: AtomicBool = AtomicBool::new(false);
+
+    pub fn report_picture(owner: u64) {
+        picture_shown(owner);
+    }
+
+    pub fn legacy_without_reports() -> LegacyNdl {
+        LegacyNdl {
+            reports: None,
+            ..fake_legacy(1920)
+        }
+    }
+
+    unsafe extern "C" fn legacy_init(
+        _: *const c_char,
+        _: Option<extern "C" fn(*const c_char)>,
+    ) -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_open(info: *mut LegacyVideoInfo) -> c_int {
+        // SAFETY: `info` is a live `LegacyVideoInfo` passed by `LegacyNdl::open_video`.
+        let width = unsafe { (*info).width };
+        -c_int::from(width > LEGACY_OPENS.load(Ordering::SeqCst))
+    }
+    unsafe extern "C" fn legacy_close() -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_area(_: c_int, _: c_int, _: c_int, _: c_int) -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_play(_: *mut c_void, _: u32) -> c_int {
+        -c_int::from(LEGACY_PLAY_FAIL.load(Ordering::SeqCst))
+    }
+    unsafe extern "C" fn legacy_set_callback(_: Option<extern "C" fn(u64)>) -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_reported_play(_: *const c_void, _: u32, _: u64) -> c_int {
+        -c_int::from(LEGACY_PLAY_FAIL.load(Ordering::SeqCst))
+    }
+
+    /// An older TV that opens pictures up to [`LEGACY_OPENS`] wide and reports none of them.
+    pub fn fake_legacy(opens: i32) -> LegacyNdl {
+        LEGACY_OPENS.store(opens, Ordering::SeqCst);
+        LEGACY_PLAY_FAIL.store(false, Ordering::SeqCst);
+        LegacyNdl {
+            _lib: None,
+            init: legacy_init,
+            quit: fake_quit,
+            get_error: fake_get_error,
+            set_app_state: None,
+            video_open: legacy_open,
+            video_close: legacy_close,
+            video_set_area: legacy_area,
+            video_play: legacy_play,
+            reports: Some(PictureReports {
+                set_callback: legacy_set_callback,
+                play: legacy_reported_play,
+            }),
+            state: Mutex::new(LegacyState::default()),
+        }
+    }
+
     pub fn fake_ndl() -> Ndl {
         LOAD_CALLS.store(0, Ordering::SeqCst);
         LAST_AUDIO_TYPE.store(0, Ordering::SeqCst);
@@ -1175,6 +1395,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn each_load_waits_for_its_own_answer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ndl = fake_ndl();
+        ndl.load(1920, 1080, VIDEO_H265, 2).expect("load");
+        assert!(!ndl.load_confirmed());
+        // Other events are not the answer.
+        player_says(0x17, 0);
+        assert!(!ndl.load_confirmed());
+        player_says(PLAYER_LOADED, 0);
+        assert!(ndl.load_confirmed());
+        player_says(PLAYER_ERROR, 600);
+        assert_eq!(ndl.take_player_error(), Some(600));
+        assert_eq!(ndl.take_player_error(), None);
+        player_says(PLAYER_ERROR, 0);
+        ndl.load(1920, 1080, VIDEO_H265, 2).expect("load");
+        assert!(!ndl.load_confirmed());
+        assert_eq!(ndl.take_player_error(), None);
+    }
 
     #[test]
     fn quit_unloads_active_media_and_calls_direct_media_quit_once() {
@@ -1551,6 +1791,8 @@ mod tests {
         static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
         static PLAY_CALLS: AtomicUsize = AtomicUsize::new(0);
         static QUIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static REPORTED_PLAY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CALLBACK: Mutex<Option<extern "C" fn(u64)>> = Mutex::new(None);
 
         unsafe extern "C" fn ok_init(
             _: *const c_char,
@@ -1580,12 +1822,27 @@ mod tests {
             0
         }
 
+        unsafe extern "C" fn ok_set_callback(callback: Option<extern "C" fn(u64)>) -> c_int {
+            *CALLBACK.lock().unwrap() = callback;
+            0
+        }
+        unsafe extern "C" fn no_set_callback(_: Option<extern "C" fn(u64)>) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn ok_reported_play(_: *const c_void, _: u32, owner: u64) -> c_int {
+            REPORTED_PLAY_CALLS.fetch_add(1, Ordering::SeqCst);
+            if let Some(callback) = *CALLBACK.lock().unwrap() {
+                callback(owner);
+            }
+            0
+        }
+
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         CLOSE_CALLS.store(0, Ordering::SeqCst);
         PLAY_CALLS.store(0, Ordering::SeqCst);
         QUIT_CALLS.store(0, Ordering::SeqCst);
 
-        let legacy = LegacyNdl {
+        let mut legacy = LegacyNdl {
             _lib: None,
             init: ok_init,
             quit: ok_quit,
@@ -1595,14 +1852,19 @@ mod tests {
             video_close: ok_close,
             video_set_area: ok_area,
             video_play: ok_play,
+            reports: Some(PictureReports {
+                set_callback: ok_set_callback,
+                play: ok_reported_play,
+            }),
             state: Mutex::new(LegacyState::default()),
         };
+        assert!(legacy.reports_pictures());
 
         let first = legacy
-            .open_video("app", 1920, 1080, (0, 0, 1920, 1080))
+            .open_video("app", 1920, 1080, (0, 0, 1920, 1080), false)
             .unwrap();
         let second = legacy
-            .open_video("app", 1920, 1080, (0, 0, 1920, 1080))
+            .open_video("app", 1920, 1080, (0, 0, 1920, 1080), false)
             .unwrap();
         assert_ne!(first, second);
         // Opening second closed first once.
@@ -1610,6 +1872,7 @@ mod tests {
 
         // Stale owner cannot submit frames or close the newer stream's video plane.
         assert!(legacy.play_video(first, &[1, 2, 3]).is_err());
+        assert_eq!(legacy.reopen_video(first, "app"), Ok(None));
         assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 0);
         legacy.close_video_if_owner(first);
         assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 1);
@@ -1622,6 +1885,7 @@ mod tests {
         assert!(!legacy.resource_lost(second));
         resource_released(std::ptr::null());
         assert!(legacy.resource_lost(second));
+        assert_eq!(legacy.reopen_video(second, "app"), Ok(None));
         assert!(!legacy.resource_lost(first));
 
         // Active owner closes cleanly; repeated close is a no-op.
@@ -1629,5 +1893,42 @@ mod tests {
         assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 2);
         legacy.close_video_if_owner(second);
         assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 2);
+
+        // A stream that asks for reports gets its own only.
+        assert_eq!(REPORTED_PLAY_CALLS.load(Ordering::SeqCst), 0);
+        let third = legacy
+            .open_video("app", 3840, 2160, (0, 0, 1920, 1080), true)
+            .unwrap();
+        assert_eq!(legacy.shows_pictures(third), Some(false));
+        assert!(legacy.play_video(third, &[1]).is_ok());
+        assert_eq!(legacy.shows_pictures(third), Some(true));
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(REPORTED_PLAY_CALLS.load(Ordering::SeqCst), 1);
+        let fourth = legacy
+            .open_video("app", 3840, 2160, (0, 0, 1920, 1080), true)
+            .unwrap();
+        assert_eq!(legacy.shows_pictures(fourth), Some(false));
+        picture_shown(third);
+        assert_eq!(legacy.shows_pictures(fourth), Some(false));
+        // Only the lower half of the number that comes back counts.
+        picture_shown(0xFFFF_FFFF_0000_0000 | fourth);
+        assert_eq!(legacy.shows_pictures(fourth), Some(true));
+        // A late completion from the closed plane cannot erase the new plane's report.
+        picture_shown(third);
+        assert_eq!(legacy.shows_pictures(fourth), Some(true));
+
+        // A TV that refuses the callback can't say what it shows, and plays the picture plainly.
+        legacy.reports.as_mut().unwrap().set_callback = no_set_callback;
+        let fifth = legacy
+            .open_video("app", 3840, 2160, (0, 0, 1920, 1080), true)
+            .unwrap();
+        assert_eq!(legacy.shows_pictures(fifth), None);
+        assert!(legacy.play_video(fifth, &[1]).is_ok());
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 2);
+        let next = legacy.reopen_video(fifth, "app").unwrap().unwrap();
+        assert_eq!(legacy.shows_pictures(next), None);
+        assert!(legacy.play_video(next, &[1]).is_ok());
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 3);
+        legacy.close_video();
     }
 }

@@ -97,6 +97,44 @@ fn text_input_and_layout_messages_reach_the_wire() {
 }
 
 #[test]
+fn a_screen_change_keeps_its_wire_values_both_ways() {
+    use rubylight_protocol::screen_change::Reason;
+    let select = screen_change_message(1, 1, 2448, 1848).unwrap();
+    assert_eq!(
+        select.payload(),
+        [1, 1, 1, 0, 1, 0, 0, 0, 0x90, 0x09, 0x38, 0x07]
+    );
+    let cancel = screen_change_message(-1, NO_PANEL, 0, 0).unwrap();
+    assert_eq!(
+        cancel.payload(),
+        [1, 2, 255, 0, 255, 255, 255, 255, 0, 0, 0, 0]
+    );
+    for (sequence, panel, width, height) in [
+        (0, 1, 2448, 1848),
+        (0, NO_PANEL, 0, 0),
+        (1, 2, 2448, 1848),
+        (1, -1, 2448, 1848),
+        (1, 0, 0, 1848),
+        (1, 0, 70_000, 1848),
+        (1, 0, 2448, -1),
+    ] {
+        assert_eq!(screen_change_message(sequence, panel, width, height), None);
+    }
+    let applied = Outcome {
+        sequence: 7,
+        reason: Reason::Applied,
+        display: Some((Panel::A, 1972, 1248)),
+    };
+    assert_eq!(screen_change_args(&applied), [7, 0, 0]);
+    let lost = Outcome {
+        sequence: u32::MAX,
+        reason: Reason::RollbackUnverified,
+        display: None,
+    };
+    assert_eq!(screen_change_args(&lost), [-1, 12, NO_PANEL]);
+}
+
+#[test]
 fn rate_changes_go_out_as_asked_and_refuse_what_the_host_would() {
     let both = rate_change_message(-2, 40_000, 120_000).unwrap();
     assert_eq!(
@@ -166,7 +204,9 @@ fn stream_dvr_requests_reach_the_wire_and_answers_reach_java() {
 
 #[test]
 fn quick_suspend_query_and_host_state_reach_the_wire_and_java() {
-    use rubylight_protocol::quick_suspend::{ClientRequest, HostState, Message, Op, Reason, State};
+    use rubylight_protocol::quick_suspend::{
+        ClientRequest, HostState, Message, Name, Op, Reason, State,
+    };
     let query = quick_suspend_query();
     assert!(query.is_valid());
     assert_eq!(
@@ -185,6 +225,7 @@ fn quick_suspend_query_and_host_state_reach_the_wire_and_java() {
         reason: Reason::AntiCheatDetected,
         suspended_count: 4,
         suspended_since_unix_ms: u64::MAX,
+        anti_cheat: Name::default(),
     };
     assert_eq!(quick_suspend_args(&state), ([-1, 2, 3, 4], i64::MAX));
 }

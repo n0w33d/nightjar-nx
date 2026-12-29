@@ -34,6 +34,29 @@ pub(super) fn library_running_for_quit(pc: Option<&hosts::Host>) -> bool {
 }
 
 impl App {
+    fn running_app_changed(&mut self) {
+        self.launcher.message(
+            tr("The running app changed"),
+            tr("The PC runs another app now. Check the screen and try again."),
+        );
+    }
+
+    /// Saves the keyboard shortcuts with the controller combos that still fit them, and tells the
+    /// controllers, which a running stream listens to.
+    pub(super) fn save_shortcuts(&mut self) -> std::io::Result<()> {
+        let before = self.store.shortcuts_before_change();
+        if self.launcher.follow_wheel_shortcuts(&before.data) {
+            self.command(Command::SaveSettings);
+        }
+        self.launcher.keep_fitting_combos();
+        self.pads.set_shortcuts(self.launcher.combo_shortcuts());
+        self.store.save_shortcuts(&self.launcher.shortcuts)?;
+        match &self.launcher.pad_shortcuts {
+            Some(combos) => self.store.save_pad_shortcuts(combos),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn command(&mut self, command: Command) {
         match command {
             Command::PinPassed => match self.pin_pending.take() {
@@ -44,18 +67,41 @@ impl App {
                     kind,
                     from,
                 }) => self.launch(host, app, resume, kind, from),
-                Some(PinPending::QuitAndLaunch { host, app, named }) => {
-                    self.command(Command::QuitAndLaunch { host, app, named })
+                Some(PinPending::QuitAndLaunch {
+                    host,
+                    app,
+                    named,
+                    target,
+                }) => {
+                    // A PIN can stay open through a switch, even back to the same game.
+                    if self
+                        .hosts
+                        .get(host)
+                        .is_some_and(|pc| pc.quit_target().is_ok_and(|now| now == target))
+                    {
+                        self.command(Command::QuitAndLaunch { host, app, named });
+                    } else {
+                        self.forget_pin_grant();
+                        self.running_app_changed();
+                    }
                 }
                 Some(PinPending::ContinueHere { host, app }) => self.hosts.continue_here(host, app),
+                Some(PinPending::Split { setup, side }) => {
+                    // The answer is kept with the start, which asks for the other side's PC next.
+                    self.forget_pin_grant();
+                    self.start_split_or_say(*setup, side + 1);
+                }
                 None => {}
             },
             Command::PinCancelled => {
                 eprintln!("nightjar: stream start cancelled at the PIN");
-                if let Some(PinPending::Launch {
-                    from: LaunchFrom::CommandLine,
-                    ..
-                }) = self.pin_pending.take()
+                if let Some(
+                    PinPending::Launch {
+                        from: LaunchFrom::CommandLine,
+                        ..
+                    }
+                    | PinPending::Split { .. },
+                ) = self.pin_pending.take()
                     && let Some(cli) = self.cli.as_mut()
                 {
                     cli.cancel();
@@ -64,6 +110,23 @@ impl App {
             Command::Quit => self.running = false,
             Command::OpenOnStart(game) => self.open_play_choose(game),
             Command::SetSignIn(on) => self.sign_in_set(on),
+            Command::CopyPlayLink(game) => self.copy_play_link(&game),
+            Command::CreateShortcut { host, app } => {
+                if let Some(pc) = self.hosts.get(host) {
+                    let target = crate::game_shortcut::Target {
+                        pc: pc.display_name().to_owned(),
+                        host: pc.record.unique_id.clone(),
+                        app: if app.uuid.is_empty() {
+                            app.name.clone()
+                        } else {
+                            app.uuid
+                        },
+                        title: app.name,
+                    };
+                    self.game_shortcut =
+                        Some(crate::game_shortcut::create(target, self.waker.clone()));
+                }
+            }
             Command::SetGameInfoKeys(keys) => {
                 if keys != self.hosts.game_info_keys() {
                     // Never the keys themselves in the log.
@@ -77,6 +140,7 @@ impl App {
                 }
             }
             Command::WantFacts(games) => self.hosts.want_facts(games),
+            Command::StoreFacts { id, fetch } => self.hosts.store_lookup(id, fetch),
             Command::Power(offer) => {
                 // One at a time: a second confirm while logind waits on its password is dropped.
                 if self.power_request.is_none() {
@@ -116,9 +180,16 @@ impl App {
             ),
             Command::MicOnly { host } => self.launch(
                 host,
-                MIC_ONLY_APP_ID,
+                AUDIO_ONLY_APP_ID,
                 false,
-                LaunchKind::MicOnly,
+                LaunchKind::AudioOnly(stream::AudioOnly::Microphone),
+                LaunchFrom::Launcher,
+            ),
+            Command::SpeakersOnly { host } => self.launch(
+                host,
+                AUDIO_ONLY_APP_ID,
+                false,
+                LaunchKind::AudioOnly(stream::AudioOnly::Speakers),
                 LaunchFrom::Launcher,
             ),
             Command::ToggleFavourite(entry) => {
@@ -139,13 +210,14 @@ impl App {
                 let now = pc.and_then(|h| h.running_app());
                 let library_running = library_running_for_quit(pc);
                 match console::recheck_quit(named, now, library_running) {
-                    console::Running::Changed => self.launcher.message(
-                        tr("The running app changed"),
-                        tr("The PC runs another app now. Check the screen and try again."),
-                    ),
+                    console::Running::Changed => self.running_app_changed(),
                     // It quit meanwhile: read the PC again so its Quit game goes too.
                     console::Running::Gone => self.hosts.poll_one(host),
-                    console::Running::Same => self.hosts.quit_app(host),
+                    console::Running::Same => {
+                        if let Some(pc) = pc {
+                            self.hosts.quit_app(host, pc.quit_target());
+                        }
+                    }
                 }
             }
             Command::RememberHome { host, work } => {
@@ -171,29 +243,40 @@ impl App {
             }
             Command::ControlAction { host, app } => self.hosts.control_action(host, app),
             Command::QuitAndLaunch { host, app, named } => {
-                // Quitting the running game is part of this start: the PIN comes first.
-                if self.pin_holds(host, PinPending::QuitAndLaunch { host, app, named }) {
-                    return;
-                }
                 // The PC may run another app than the prompt named: look again before closing anything.
                 let pc = self.hosts.get(host);
                 let now = pc.and_then(|h| h.running_app());
                 let library_running = library_running_for_quit(pc);
                 match console::recheck_quit(named, now, library_running) {
-                    console::Running::Changed => self.launcher.message(
-                        tr("The running app changed"),
-                        tr("The PC runs another app now. Check the screen and try again."),
-                    ),
+                    console::Running::Changed => self.running_app_changed(),
                     console::Running::Gone => {
-                        self.launch(host, app, false, LaunchKind::Stream, LaunchFrom::Replace)
+                        // No quit granted the PIN, so the ordinary launch still asks for it.
+                        self.launch(host, app, false, LaunchKind::Stream, LaunchFrom::Launcher)
                     }
                     console::Running::Same => {
+                        let Some(pc) = pc else { return };
+                        let Ok(target) = pc.quit_target() else {
+                            self.running_app_changed();
+                            return;
+                        };
+                        // Quitting is part of this start, so keep its confirmation through the PIN.
+                        if self.pin_holds(
+                            host,
+                            PinPending::QuitAndLaunch {
+                                host,
+                                app,
+                                named,
+                                target: target.clone(),
+                            },
+                        ) {
+                            return;
+                        }
                         self.pending_launch = Some((host, app));
-                        self.hosts.quit_app(host);
+                        self.hosts.quit_app(host, Ok(target));
                     }
                 }
             }
-            Command::ConfirmReplace => {
+            Command::ConfirmReplace | Command::PauseAndPlay => {
                 if let Some(mut plan) = self.pending_replace.take() {
                     if self.launch_pending() {
                         eprintln!(
@@ -202,11 +285,18 @@ impl App {
                         );
                         return;
                     }
-                    eprintln!(
-                        "nightjar: launching app {} again, closing the running app as confirmed",
-                        plan.app.id
-                    );
-                    plan.confirm_replace = true;
+                    if matches!(command, Command::PauseAndPlay) {
+                        if plan.pause_and_play.is_none() {
+                            return;
+                        }
+                        // A guarded launch can neither resume nor approve quitting the first game.
+                        plan.confirm_replace = false;
+                        plan.resume = false;
+                        plan.start_or_resume = false;
+                    } else {
+                        plan.pause_and_play = None;
+                        plan.confirm_replace = true;
+                    }
                     self.refresh_plan(&mut plan);
                     let stopping = self.take_stopping();
                     self.begin_attempt(*plan, stopping);
@@ -233,6 +323,30 @@ impl App {
                     pin: pin.clone(),
                 });
                 self.hosts.pair(host, pin, None);
+            }
+            Command::PairAgain(host) => {
+                let Some(pc) = self.hosts.get(host) else {
+                    return;
+                };
+                // A card of its own, so the pairing with the old PC stays until the new one is
+                // made: this can be another PC after all.
+                let (address, port) = (pc.record.address.clone(), pc.record.http_port);
+                let new = self.hosts.add_typed(&address, Some(port));
+                let known = self
+                    .hosts
+                    .get(new)
+                    .filter(|pc| pc.paired() && pc.reach == hosts::Reach::Online);
+                if let Some(known) = known {
+                    let words = trf("{} is online.", &[&known.display_name()]);
+                    self.launcher.toast(words);
+                    // It may have paired before without taking this card's place.
+                    self.hosts.refresh_native(new, true);
+                    self.take_over_soon(host, new);
+                    return;
+                }
+                self.pair_again = Some((host, new));
+                self.pair_when_answered(new);
+                self.save_hosts();
             }
             Command::PairOtp {
                 host,
@@ -375,6 +489,7 @@ impl App {
                     self.hosts.poll_one(host);
                 }
             }
+            Command::Tip(action) => self.tip_action(action),
             Command::HostSettings(id) => {
                 if let Some(host) = self.hosts.get(id) {
                     self.launcher.open_host_settings(id, &host.ui_view());
@@ -384,7 +499,9 @@ impl App {
                 if let Some(host) = self.hosts.get_mut(id) {
                     host.record.settings = (!self.launcher.edit_overrides.is_empty())
                         .then(|| self.launcher.edit_overrides.clone());
+                    host.record.save_pc_maps(self.launcher.edit_maps.clone());
                     self.save_hosts();
+                    self.refresh_tip();
                 }
             }
             Command::AppSettings { host: id, app } => {
@@ -401,6 +518,8 @@ impl App {
                         app.id,
                         self.launcher.edit_overrides.clone(),
                     );
+                    let maps = self.launcher.edit_maps.clone();
+                    host.record.save_game_maps(&app.uuid, app.id, maps);
                     self.save_hosts();
                 }
             }
@@ -428,6 +547,9 @@ impl App {
                 }
             }
             Command::SaveProfiles => {
+                for profile in &mut self.launcher.profiles.entries {
+                    profile.settings.clear_client_commands();
+                }
                 if let Err(e) = self.store.save_profiles(&self.launcher.profiles) {
                     self.launcher
                         .message(tr("Could not save profiles"), e.to_string());
@@ -511,25 +633,20 @@ impl App {
             }
             Command::ControllerSettings => {
                 self.command(Command::SaveSettings);
-                self.launcher.open(Screen::Controllers);
-                if self.launcher.controller_key.is_empty()
-                    && let Some(pad) = self.pads.pads.first()
-                {
-                    self.command(Command::EditController {
-                        key: pad.key.clone(),
-                        name: pad.name.clone(),
-                    });
-                }
+                let pads = self.pads.view();
+                self.launcher
+                    .open_controllers(ui::ControllerScope::Main, &pads);
             }
             Command::EditController { key, name } => {
                 self.command(Command::SaveControllerMapping);
-                self.launcher.controller_mapping =
-                    self.pads.mappings.get(&key).cloned().unwrap_or_default();
-                self.launcher.controller_mapping.name = name;
-                self.launcher.controller_key = key;
+                let main = self.pads.mappings.get(&key).cloned();
+                self.launcher.edit_controller(key, name, main);
             }
             Command::SaveControllerMapping => {
-                if !self.launcher.controller_key.is_empty() {
+                // A PC's or game's remaps are saved with its settings, never as the main mapping.
+                if let Some(save) = self.launcher.controller_scope.save_command() {
+                    self.command(save);
+                } else if !self.launcher.controller_key.is_empty() {
                     let key = &self.launcher.controller_key;
                     let mapping = &self.launcher.controller_mapping;
                     self.pads.apply_pad_mapping(key, mapping);
@@ -544,7 +661,7 @@ impl App {
                 self.launcher.open(Screen::Shortcuts);
             }
             Command::SaveShortcuts => {
-                if let Err(e) = self.store.save_shortcuts(&self.launcher.shortcuts) {
+                if let Err(e) = self.save_shortcuts() {
                     self.launcher
                         .message(tr("Could not save shortcuts"), e.to_string());
                 }
@@ -574,6 +691,11 @@ impl App {
                 #[cfg(any(target_os = "ios", target_os = "tvos"))]
                 drop(dir);
             }
+            command @ (Command::Backup
+            | Command::SaveBackup { .. }
+            | Command::ChooseBackup
+            | Command::OpenBackup { .. }
+            | Command::RestoreBackup { .. }) => self.backup_command(command),
             Command::OpenLogs => {
                 if let Err(e) = logfile::open_folder() {
                     self.launcher
@@ -584,7 +706,7 @@ impl App {
             // the renderer and decoder; crash dumps are named, never included.
             Command::ReportProblem => {
                 let decoder = match self.hardware(&self.launcher.settings) {
-                    Hardware::None => "software",
+                    Hardware::None => strings::en("software"),
                     Hardware::D3d11(_) => "Direct3D 11",
                     Hardware::Auto(..) => "automatic",
                     Hardware::Vaapi => "VA-API",
@@ -743,6 +865,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     self.latency_csv_file = Some(sdl::choose_csv_file(self.window));
                 }
             }
+            Command::Assist(click) => self.assist_click(&click),
             Command::RetryMcpBridge => {
                 self.retry_mcp_bridge();
             }
@@ -863,9 +986,27 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     .choose(|done| sdl::choose_files(window, done));
             }
             Command::ShareFile(path) => {
-                let window = crate::ios_bridge::uikit_window(self.window);
-                if !crate::ios_bridge::share_file(window, &path) {
-                    eprintln!("nightjar: no share sheet for {}", path.display());
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                {
+                    let window = crate::ios_bridge::uikit_window(self.window);
+                    if !crate::ios_bridge::share_file(window, &path) {
+                        self.launcher.toast(tr("The clip could not be shared."));
+                    }
+                }
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+                if path.is_file()
+                    && nightjar_desktop_media::clipboard_files::write_os_files(
+                        std::slice::from_ref(&path),
+                    )
+                    .is_ok()
+                {
+                    self.launcher
+                        .toast(tr("Clip copied. Paste it into another app."));
+                } else {
+                    self.launcher.toast(tr("The clip could not be shared."));
+                    if let Some(dir) = path.parent() {
+                        let _ = logfile::show_folder(dir);
+                    }
                 }
             }
             Command::OpenWebUi(url) => {
@@ -895,6 +1036,8 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             }
             Command::CancelPair => self.hosts.cancel_pairing(),
             Command::AddHost(text) => self.add_entry(&text),
+            Command::FromMoonlight => self.read_moonlight(None),
+            Command::ChooseMoonlightFile => self.choose_moonlight_file(),
             Command::PairLink(link) => self.pair_link(*link),
             Command::RedeemInvite(link) => self.redeem_invite(*link),
             Command::AddFromClipboard => match gui::clipboard_text() {
@@ -954,6 +1097,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             Command::ReadAppsAgain(host) => {
                 self.hosts.poll_one(host);
                 self.hosts.load_apps(host);
+                self.hosts.refresh_native(host, true);
             }
             Command::RequestArt { host, app, version } => {
                 self.hosts.request_art(host, app, &version, &self.store)
@@ -962,11 +1106,23 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 self.hosts
                     .request_hero_art(host, app, &version, &self.store)
             }
+            Command::RequestAutomaticArt { host, app, version } => self
+                .hosts
+                .request_automatic_art(host, app, &version, &self.store),
+            Command::ChoosePicture {
+                ask,
+                copies,
+                picked,
+            } => self.choose_picture(ask, copies, picked),
             Command::CloseGame(host) => self.hosts.session_action(host, ActionId::CloseGame),
+            Command::UpdateGame { host, app } => self.hosts.update_game(host, app),
             Command::LoadApps(host) => {
                 if matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::NotLoaded)) {
                     self.hosts.load_apps(host);
                 }
+            }
+            Command::StartSplit(setup) => {
+                self.start_split_or_say(*setup, 0);
             }
             Command::OpenApps(host) => {
                 if !matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::Loaded(_))) {
@@ -993,6 +1149,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     .set_wake_on_lan(self.launcher.wake_enabled_for(None));
                 self.sync_wake_relay();
                 self.sync_tray();
+                self.refresh_tip();
             }
             Command::WakeRelayReenroll => self.wake_relay_worker.reenroll(),
             Command::WakeRelayLeave => {
@@ -1019,6 +1176,13 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 }
             }
             Command::CancelConnect => {
+                // The input that ended a split screen side does not cancel the other's reconnect.
+                if self.split_taking_over() {
+                    eprintln!(
+                        "nightjar: split screen: a cancel right after the other side ended is ignored"
+                    );
+                    return;
+                }
                 if let Some(cli) = self.cli.as_mut() {
                     cli.cancel();
                 }
@@ -1040,6 +1204,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     );
                     self.ending_probes.push(probe);
                 }
+                self.pending_client_commands = None;
                 if self.attempts.cancel() {
                     self.ui_feedback.resume_after_stream();
                     eprintln!(
@@ -1087,6 +1252,7 @@ mod tests {
                 last_played: None,
                 playtime_minutes: None,
                 collections: Vec::new(),
+                update: None,
             }],
         }));
         hosts

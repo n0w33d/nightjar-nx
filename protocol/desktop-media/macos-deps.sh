@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the five dylibs shipped inside the Mac app. The last stdout line is their prefix.
+# Build the five dylibs shipped inside the Mac app. Standard output is their prefix alone.
 set -euo pipefail
 cache=${1:?usage: macos-deps.sh <absolute build cache> [arm64|x86_64]}
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
@@ -13,13 +13,18 @@ esac
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Nightjar's changes to FFmpeg on macOS (VideoToolbox into Metal-compatible buffers, Nightjar issue
 # 141) and SDL3 (Metal shared MTLCommandQueue for MetalFX, cross-thread event-wakeup race fix for
-# Cocoa_WaitEventTimeout, and live display HDR property updates); any changed patch selects a new
+# Cocoa_WaitEventTimeout, live display HDR property updates, a video texture's headroom read on
+# each draw, and the back buttons Apple's framework names); any changed patch selects a new
 # prefix, as a changed script does.
 ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
 sdl_patches=(
   "$here"/../vendor/sdl3-src/patches/metal-command-queue.patch
   "$here"/../vendor/sdl3-src/patches/event-wakeup-race.patch
   "$here"/../vendor/sdl3-src/patches/display-hdr-state.patch
+  "$here"/../vendor/sdl3-src/patches/texture-headroom.patch
+  "$here"/../vendor/sdl3-src/patches/gamesir-hid.patch
+  "$here"/../vendor/sdl3-src/patches/mfi-back-buttons.patch
+  "$here"/../vendor/sdl3-src/patches/8bitdo-reconnect.patch
 )
 inputs=("$0" "${ffmpeg_patches[@]}")
 if [[ ${NIGHTJAR_PYROWAVE_METAL:-0} == 1 ]]; then
@@ -42,6 +47,8 @@ if [[ -f "$prefix/.complete" ]]; then
   echo "$prefix"
   exit 0
 fi
+# Callers take the prefix from standard output, so everything the builds print goes to standard error.
+exec 3>&1 1>&2
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 for tool in cmake meson ninja pkg-config; do
   command -v "$tool" >/dev/null || { echo "$tool is required to build Nightjar.app" >&2; exit 1; }
@@ -160,4 +167,4 @@ cp "$work/opus/COPYING" "$prefix/licenses/Opus/"
 cp "$work/dav1d/COPYING" "$prefix/licenses/dav1d/"
 cp "$work/de265/COPYING" "$prefix/licenses/libde265/"
 touch "$prefix/.complete"
-echo "$prefix"
+echo "$prefix" >&3

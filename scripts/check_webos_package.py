@@ -6,7 +6,8 @@ Usage: check_webos_package.py <file.ipk> --max-glibc <2.24> [--version <version>
 A TV's loader refuses a program or library that was built for another processor or calling
 convention, needs a newer glibc, or needs a library the TV doesn't have, and it does so before
 Nightjar can say anything. A bundled library that lacks a function Nightjar looks up fails the
-same way. This reads the packed files themselves, so it also catches a wrong library or a stale
+same way. A program that exports functions hands them to LG's libraries in place of the TV's own.
+This reads the packed files themselves, so it also catches a wrong library or a stale
 file that got into the package after the build.
 """
 
@@ -17,6 +18,7 @@ import io
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -26,12 +28,11 @@ import gen_webos_repo
 PROGRAM = "nightjar"
 SDL = "lib/backports/libSDL2-2.0.so.0"
 OPUS = "lib/libopus.so.0"
+NETWORKS = ("lib/librltsnet.so", "lib/libzt.so")
 LOADER = "/lib/ld-linux.so.3"
 # The C library's own parts. Everything else Nightjar uses on a TV (SDL, NDL, Opus, OpenGL ES) it
 # opens itself when it runs, so another name here means something was linked by accident.
 C_LIBRARY = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux.so.3"}
-# webOS 5 has glibc 2.28 and its own Opus; older TVs have neither.
-FIRST_GLIBC_WITH_OPUS = (2, 28)
 
 
 def app_files(ipk: Path) -> dict[str, bytes]:
@@ -44,7 +45,9 @@ def app_files(ipk: Path) -> dict[str, bytes]:
     with tarfile.open(fileobj=io.BytesIO(gen_webos_repo.extract_ar_member(data, "data.tar.gz")), mode="r:gz") as tar:
         for member in tar.getmembers():
             match = re.fullmatch(r"(?:\./)?usr/palm/applications/[^/]+/(.+)", member.name)
-            if match and member.isfile():
+            if match and not member.isdir():
+                if not member.isfile() or match[1] in files or ".." in Path(match[1]).parts:
+                    raise ValueError(f"{ipk.name}: invalid or duplicate entry {member.name}")
                 files[match[1]] = tar.extractfile(member).read()
     return files
 
@@ -89,16 +92,20 @@ def exported(report: str) -> set[str]:
     return {name for section, name in symbols if section != "UND"}
 
 
-def package_problems(files: dict[str, bytes], max_glibc: str, *, inspect=readelf) -> list[str]:
+def package_problems(files: dict[str, bytes], *, inspect=readelf, networks=False) -> list[str]:
     programs = {name: data for name, data in files.items() if data.startswith(b"\x7fELF")}
-    expected = {PROGRAM, SDL}
-    if tuple(int(part) for part in max_glibc.split(".")) < FIRST_GLIBC_WITH_OPUS:
-        expected.add(OPUS)
+    # TVs before webOS 5 have no Opus of their own.
+    expected = {PROGRAM, SDL, OPUS}
+    if networks:
+        expected.update(NETWORKS)
     problems = [f"{name} is missing" for name in sorted(expected - programs.keys())]
     problems += [f"{name} does not belong in this package" for name in sorted(programs.keys() - expected)]
     reports = {name: inspect(data) for name, data in sorted(programs.items())}
     for name, report in reports.items():
         problems += elf_problems(name, report)
+    if handed_out := sorted(exported(reports.get(PROGRAM, ""))):
+        problems.append(f"{PROGRAM} exports {len(handed_out)} functions that would replace the TV's own, "
+                        f"such as {', '.join(handed_out[:3])}")
     for name, prefix in ((SDL, b"SDL_"), (OPUS, b"opus_")):
         if name not in reports or PROGRAM not in programs:
             continue
@@ -111,9 +118,10 @@ def package_problems(files: dict[str, bytes], max_glibc: str, *, inspect=readelf
     return problems
 
 
-def check(ipk: Path, max_glibc: str, version: str | None = None) -> None:
+def check(ipk: Path, max_glibc: str, version: str | None = None, *, networks=False, sysroot=None) -> None:
     """Raises ValueError with everything that is wrong with the package."""
-    problems = package_problems(app_files(ipk), max_glibc)
+    files = app_files(ipk)
+    problems = package_problems(files, networks=networks)
     packed = gen_webos_repo.read_ipk_metadata(ipk)[0].get("version")
     if version is not None and packed != version:
         problems.append(f"it says version {packed}, not {version}")
@@ -123,6 +131,24 @@ def check(ipk: Path, max_glibc: str, version: str | None = None) -> None:
         problems.append(str(error))
     if problems:
         raise ValueError(f"{ipk.name}: " + "; ".join(problems))
+    if networks:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol/traverse"))
+        from verify_networks import check_payload
+        if b"Project Nayuki" not in files.get("licenses/CONTRIBUTORS.md", b""):
+            raise ValueError("Missing TV sign-in QR code license")
+        for name in NETWORKS:
+            notice = files.get(f"licenses/{Path(name).name}.notices.txt", b"")
+            check_payload(name, files[name], notice, "arm", "webos")
+        # Only the build job executes its own binaries. Promotion checks bytes only.
+        if sysroot:
+            from webos_networks import check_load
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "lib").mkdir()
+                for name in (PROGRAM, *NETWORKS):
+                    (root / name).write_bytes(files[name])
+                (root / PROGRAM).chmod(0o755)
+                check_load(root, sysroot)
 
 
 def main() -> None:
@@ -130,9 +156,12 @@ def main() -> None:
     parser.add_argument("ipk", type=Path)
     parser.add_argument("--max-glibc", required=True, help="the glibc of the oldest TV the package is for, such as 2.24")
     parser.add_argument("--version", help="the version the package must have")
+    parser.add_argument("--networks", action="store_true", help="require both providers and matching notices")
+    parser.add_argument("--sysroot", type=Path, help="run this build's provider load check under QEMU")
     args = parser.parse_args()
     try:
-        check(args.ipk, args.max_glibc, args.version)
+        check(args.ipk, args.max_glibc, args.version, networks=args.networks or bool(args.sysroot),
+              sysroot=args.sysroot)
     except ValueError as error:
         raise SystemExit(f"::error::{error}")
     print(f"{args.ipk.name}: programs and libraries fit TVs with glibc {args.max_glibc}")

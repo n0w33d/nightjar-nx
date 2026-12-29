@@ -562,10 +562,16 @@ public class AddComputerInputTest {
         try (var controller = Robolectric.buildActivity(Screen.class).setup()) {
             Screen activity = controller.get();
             java.util.concurrent.CountDownLatch asked = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch answer = new java.util.concurrent.CountDownLatch(1);
             ReflectionHelpers.setField(activity, "managerBinder", manager.new ComputerManagerBinder() {
                 @Override public com.limelight.computers.ComputerManagerService.LinkAdd addTypedComputer(
                         com.limelight.nvstream.http.ComputerDetails details) {
                     asked.countDown();
+                    try {
+                        answer.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                     return com.limelight.computers.ComputerManagerService.LinkAdd.CERTIFICATE_MISMATCH;
                 }
             });
@@ -573,14 +579,49 @@ public class AddComputerInputTest {
             activity.<TextView>findViewById(R.id.hostTextView).setText("pc.local");
             activity.findViewById(R.id.addPcButton).performClick();
             assertTrue(asked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            controller.pause().stop().restart().resume();
+            android.app.Dialog connecting = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertTrue(connecting.isShowing());
+            answer.countDown();
             String words = activity.getString(R.string.pc_another_answers);
+            String summary = "Another PC or program answers at this PC’s address.";
+            awaitMessage(summary);
+            android.app.Dialog explanation = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            explanation.findViewById(R.id.conn_error_details).performClick();
             awaitMessage(words);
+            assertFalse("the reply closes the replacement spinner", connecting.isShowing());
             assertFalse(activity.isFinishing());
             // Turned before it was read: the screen in its place says it again.
             android.app.Dialog first = org.robolectric.shadows.ShadowDialog.getLatestDialog();
             controller.recreate();
+            awaitMessage(summary);
+            android.app.Dialog recreated = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertNotSame(first, recreated);
+            recreated.findViewById(R.id.conn_error_details).performClick();
             awaitMessage(words);
-            assertNotSame(first, org.robolectric.shadows.ShadowDialog.getLatestDialog());
+        }
+    }
+
+    /** Only an address without a port is also asked beside its usual one. */
+    @Test public void aTypedAddressSaysWhetherItNamedAPort() throws Exception {
+        for (String typed : new String[] {"192.0.2.10", "192.0.2.10:47989"}) {
+            com.limelight.computers.ComputerManagerService manager = new com.limelight.computers.ComputerManagerService();
+            try (var controller = Robolectric.buildActivity(Screen.class).setup()) {
+                Screen activity = controller.get();
+                java.util.concurrent.LinkedBlockingQueue<Boolean> asked = new java.util.concurrent.LinkedBlockingQueue<>();
+                ReflectionHelpers.setField(activity, "managerBinder", manager.new ComputerManagerBinder() {
+                    @Override public com.limelight.computers.ComputerManagerService.LinkAdd addTypedComputer(
+                            com.limelight.nvstream.http.ComputerDetails details) {
+                        asked.add(details.typedWithoutPort);
+                        return com.limelight.computers.ComputerManagerService.LinkAdd.CERTIFICATE_MISMATCH;
+                    }
+                });
+                ReflectionHelpers.callInstanceMethod(activity, "startAddThread");
+                activity.<TextView>findViewById(R.id.hostTextView).setText(typed);
+                activity.findViewById(R.id.addPcButton).performClick();
+                assertEquals(typed, typed.indexOf(':') < 0, asked.poll(5, java.util.concurrent.TimeUnit.SECONDS));
+            }
         }
     }
 
@@ -621,6 +662,8 @@ public class AddComputerInputTest {
 
             android.app.Dialog spinner = org.robolectric.shadows.ShadowDialog.getLatestDialog();
             assertTrue(spinner.isShowing());
+            controller.pause().resume();
+            assertSame("a pause alone keeps the same spinner", spinner, org.robolectric.shadows.ShadowDialog.getLatestDialog());
             spinner.onBackPressed();
             org.robolectric.shadows.ShadowLooper.idleMainLooper();
             assertFalse(spinner.isShowing());
@@ -678,7 +721,7 @@ public class AddComputerInputTest {
             assertEquals("Desk", ((TextView) pin.findViewById(R.id.pairing_cinema_pc)).getText().toString());
             assertFalse("the form waits under the PIN", activity.isFinishing());
 
-            pin.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick();
+            pin.findViewById(R.id.pairing_cinema_cancel).performClick();
             org.robolectric.shadows.ShadowLooper.idleMainLooper();
             worker.join(5000);
             assertFalse(worker.isAlive());

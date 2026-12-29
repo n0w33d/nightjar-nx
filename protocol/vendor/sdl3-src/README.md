@@ -19,7 +19,9 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   property names their families), `SDL_PROP_GPU_DEVICE_CREATE_VULKAN_COMPUTE_QUEUE_BOOLEAN`,
   which gives it one compute queue for PyroWave's decodes (Granite's pick: a family with compute
   but not graphics first, else a second queue of a compute family; device properties name it,
-  its family and index), `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_NUMBER`, which
+  its family and index), `SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTICAL_FLOW_BOOLEAN`, which gives it
+  a queue for `VK_NV_optical_flow` and that extension's feature, for frame generation,
+  `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_NUMBER`, which
   wraps an image the app owns in an `SDL_GPUTexture` (never cycled, moved, transitioned or freed
   by SDL), and `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_ASPECT_NUMBER`, which selects a
   plane aspect (`COLOR` or `PLANE_0..2`) when wrapping a multi-planar `VkImage`. The comments it adds to `SDL_gpu.h` are the contract.
@@ -60,6 +62,46 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `SDL.ios.main_callbacks.display_link`. SDL asks for two thirds of the screen's maximum at least,
   so a ProMotion screen stayed at 80 to 120 Hz on a still home screen. The view controller's second
   link, which calls nothing when the app uses SDL's main callbacks, is no longer made then.
+- `patches/ios-dualsense-triggers.patch` (Apple's GameController driver, iOS and tvOS only) keeps
+  the framework's controller in the joystick property `SDL.joystick.ios.gc_controller` while it is
+  connected. SDL sends no controller effects there, so Nightjar sets a DualSense's trigger effects
+  on the framework's own object (`desktop-media/src/ios_bridge.m`).
+- `patches/ios-audio-session-close.patch` (CoreAudio, iOS and tvOS via `desktop-media/ios-deps.sh`;
+  dated 2026-12-28, by Nightjar) excludes the closing physical device from `CountOpenAudioDevices`
+  in `UpdateAudioSession`, skips `setCategory` when no devices remain open, deactivates
+  `AVAudioSession` with `NotifyOthersOnDeactivation`, and leaves `AVAudioSession` untouched
+  (managing `SDLInterruptionListener` only) when `SDL_HINT_AUDIO_CATEGORY` is `"external"` or a
+  device closes while SDL's session is already inactive. SDL 3.4.20 called `UpdateAudioSession`
+  before freeing `device->hidden` (switching a closing ambient launcher session to
+  `Playback | DuckOthers` and reactivating it) and unconditionally ORed `AllowBluetooth` (`0x4`) on
+  record/play-and-record opens, clobbering `ios_bridge.m`'s stream `AVAudioSession`.
+- `patches/mfi-back-buttons.patch` (Apple's GameController driver; iOS and tvOS via
+  `desktop-media/ios-deps.sh`, macOS via `desktop-media/macos-deps.sh`; dated 2026-12-26, by
+  Nightjar) gives a controller without Xbox paddles its back buttons as SDL's paddles. SDL 3.4.20
+  knows only the names Apple gives Xbox paddles (`Paddle 1` to `Paddle 4`). Since iOS 17.4 and macOS
+  14.4 others are named `Back Left Button 0`, `Back Right Button 0` (paddles 2 and 1), the same with
+  1 (paddles 4 and 3), and `Left Bumper` and `Right Bumper` for buttons between a shoulder button
+  and the middle (paddles 4 and 3 where no second back button has them). A bumper is taken only
+  beside a shoulder button of its own, and a controller with an Xbox paddle is left as it was.
+- `patches/tvos-back-leaves.patch` (UIKit, tvOS only) lets Back leave the app for the Home Screen.
+  UIKit does that once the press reaches the application, but SDL 3.4.20's view keeps every press.
+  On 2026-12-28 Nightjar narrowed freender's patch to the Siri Remote. The Boolean window property
+  `SDL.window.uikit.back_leaves` lets a remote Menu press go to UIKit at the root. Gamepads stay
+  on the GameController path. Only while passing that specific press up the responder chain does
+  the view enable controller UI interaction. Each press keeps its original route until it ends,
+  is cancelled or the view loses its window or active state.
+- `patches/tvos-remote-keys.patch` follows the Back patch. It keeps physical keyboard keys
+  separate from Siri Remote presses and sends clickpad contacts and clicks to Nightjar while
+  the optional pointer is active. Back and Play/Pause stay on the local route.
+- `patches/metal-command-queue.patch` (Metal renderer and Metal GPU backend; macOS, iOS and tvOS)
+  puts the renderer's `MTLCommandQueue` in its property `SDL.renderer.metal.command_queue`, for
+  MetalFX and a connected monitor. Changed 2026-12-22: it also calls the function in the global
+  pointer property `SDL.metal.presenting` with each drawable just before its present. Nightjar asks
+  the drawable there when it was shown (`desktop-media/src/stream/macos_metal_present.m`).
+- `patches/metal-texture-pointer.patch` (Metal renderer, iOS only) puts a texture's `MTLTexture` in
+  its property `SDL.texture.metal.texture`, as SDL's Direct3D and OpenGL renderers do with theirs.
+  A stream on a connected monitor is drawn into a target texture and copied from there into the
+  monitor's own layer.
 - `patches/window-target.patch` (GPU renderer only) draws a frame straight into its swapchain
   image instead of the backbuffer, which SDL 3.4.20 blits to the swapchain at present. The image
   is acquired on the frame's first draw into the window's target (a clear before it is folded into
@@ -110,6 +152,27 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   there) and about 2.5 times too bright on Mesa's scRGB swapchain, where 1.0 already is the
   reference white. `handheld::renderer_sdr_white` says which output gets which. Check it again
   when upstream SDL changes what the Wayland backend reports (its `main` sets 1.0 there).
+- `patches/gamesir-hid.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`;
+  dated 2026-12-24) is SDL's own driver for the GameSir G7 Pro 8K in its HID mode (`3537:10b8`),
+  `src/joystick/hidapi/SDL_hidapi_gamesir.c` of SDL's `main` at commit `1c9049e0e`, by Sam Lantinga,
+  chenzw, walle and XRenWu. It reads the buttons, the four back buttons, the share button, the
+  sticks and triggers and the gyro, and sends rumble. SDL 3.4.20 has no gamepad layout for that mode
+  on Linux. Unlike `main`, `SDL_IsJoystickGameSirController` names this one controller only, so the
+  G7 Pro over Bluetooth and the Tarantula 8K keep what SDL 3.4.20 does with them. The driver needs
+  the controller's `/dev/hidraw*` node; the patch also logs, for every controller with a driver of
+  SDL's, when that node cannot be opened. Drop the patch with SDL 3.6, whose driver this is.
+- `patches/8bitdo-reconnect.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`;
+  dated 2026-12-28) is SDL's fix from commit `68c1e451a05e060d94f7884549cbd206d5fdefeb` (in
+  SDL 3.4.22), by Sam Lantinga. For the Ultimate 2 Wireless over Bluetooth only, it checks for the
+  first report with 5 reads of up to 100 ms instead of 3 of 80 ms, so the 34-byte v1.03 report after
+  hotplugging is seen and gyro, rumble and battery stay available. Drop the patch with SDL 3.4.22
+  or later. A slow reconnect can hold SDL's joystick lock up to 0.5 s instead of 0.24 s.
+- `patches/texture-headroom.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`)
+  makes a draw read the texture's `SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT` again, so SDL's own tone map
+  follows the peak of each HDR10+ picture. SDL 3.4.20 reads the headroom once, as it makes the
+  texture. sRGB textures and textures made without a headroom are left alone. The renderer property
+  `SDL.renderer.texture_headroom_follows` says the patch is in; without it Nightjar keeps the static
+  metadata's peak (`stream::tone_map`).
 - `patches/wayland-scanout.patch` (Vulkan backend only) adds two window properties for Wayland.
   `SDL.window.gpu.vulkan.hdr10_pass_through` makes an HDR10 swapchain of Mesa's driver take
   `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so Mesa's WSI attaches no colour description and the app

@@ -272,6 +272,14 @@ pub struct WorkstationCapabilities {
     /// Host supports full-desktop presentation mode in addition to individual app windows.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop_presentation: bool,
+    /// Host says when it stops sending one window (`RWVD` with an `RWVE` payload), if the
+    /// video request asked for it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub window_end: bool,
+    /// The PC's owner wants Work in the size of the controlling device's screen: the device
+    /// sends `match_client` when it takes control.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub match_screen: bool,
 }
 
 impl WorkstationCapabilities {
@@ -285,6 +293,8 @@ impl WorkstationCapabilities {
             && !self.multi_app
             && !self.microphone
             && !self.desktop_presentation
+            && !self.window_end
+            && !self.match_screen
     }
 }
 
@@ -319,6 +329,26 @@ pub struct Status {
     /// older fixtures and hosts stay byte-for-byte compatible.
     #[serde(default, skip_serializing_if = "WorkstationCapabilities::is_empty")]
     pub capabilities: WorkstationCapabilities,
+    /// Why the host disconnected the caller's last visit to this workstation. Omitted while
+    /// the caller is attached, and by hosts that don't say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected: Option<Disconnected>,
+    /// The workstation is being signed out: `phase` is `ended` and nothing starts
+    /// until this is gone. Older hosts answer an End only once it is done.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ending: bool,
+}
+
+/// Something at the PC that ended a visit. The workstation goes on, and the device may come
+/// back when its user asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disconnected {
+    /// Somebody locked the PC, and the console's setting disconnects devices then.
+    PcLocked,
+    /// A newer host's reason.
+    #[serde(other)]
+    Unknown,
 }
 
 // ---------------------------------------------------------------------------
@@ -534,6 +564,10 @@ pub enum SessionReply {
         reason: RefusalReason,
         /// Plain English the client can show as it is.
         message: String,
+        /// Which sentence that is ([`crate::workstation_refusals`]), for a client
+        /// that has it in its user's language. Older hosts send none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     #[serde(other)]
     Unknown,
@@ -1584,7 +1618,9 @@ mod tests {
             "files_download": true,
             "multi_app": true,
             "microphone": true,
-            "desktop_presentation": true
+            "desktop_presentation": true,
+            "window_end": true,
+            "match_screen": true
         });
         let full: Status = serde_json::from_value(value.clone()).unwrap();
         assert!(!full.capabilities.security_key);
@@ -1595,6 +1631,8 @@ mod tests {
         assert!(full.capabilities.multi_app);
         assert!(full.capabilities.microphone);
         assert!(full.capabilities.desktop_presentation);
+        assert!(full.capabilities.window_end);
+        assert!(full.capabilities.match_screen);
         assert!(!full.capabilities.is_empty());
         assert_eq!(serde_json::to_value(&full).unwrap(), value);
     }
@@ -1630,12 +1668,24 @@ mod tests {
             request_id,
             reason,
             message,
+            code,
         } = &refused
         else {
             panic!("expected a refusal");
         };
         assert_eq!((*request_id, *reason), (3, RefusalReason::ConfirmRequired));
-        assert!(!message.is_empty());
+        assert_eq!(
+            code.as_deref(),
+            crate::workstation_refusals::code_for(message)
+        );
+        assert_eq!(code.as_deref(), Some("confirm_end"));
+        // An older host's refusal has no code.
+        let mut older = serde_json::to_value(&refused).unwrap();
+        older.as_object_mut().unwrap().remove("code");
+        assert!(matches!(
+            serde_json::from_value(older).unwrap(),
+            SessionReply::Refused { code: None, .. }
+        ));
         // A newer host's reply shape still decodes, never fails.
         let newer: SessionReply = serde_json::from_value(json!({
             "result": "ticket",

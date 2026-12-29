@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use nightjar_core::connect::jumbo_memory::JumboPath;
 use nightjar_core::control::ClientMessage;
 use nightjar_core::control::clipboard_sync::{
     ClipboardItem, ClipboardSync, PreparedLocal, Received,
@@ -15,8 +16,9 @@ use nightjar_core::rtsp::MicrophoneState;
 use nightjar_core::sdp::{self, StreamConfig};
 use nightjar_core::session::{
     AudioGauges, HostInfo, InputHandle, Interrupt, NetworkChange, NetworkHint, Session,
-    SessionConfig, VideoGauges,
+    SessionConfig, Timeline, VideoGauges,
 };
+use nightjar_policy::controller::gyro_button::GyroButton;
 use rubylight_protocol::capture_latency::{
     CaptureClockReply, CaptureClockTracker, CaptureLatencyStats, CaptureLatencyTracker,
 };
@@ -161,6 +163,9 @@ struct Engine {
     /// it moved, so a stop that landed during the handshake cannot be overwritten by the
     /// publish that follows it.
     stop_generation: AtomicU64,
+    /// Bumped by every [`start`]; a failed start only clears shared stream state (Frame Warp)
+    /// when no newer start has begun since its own.
+    start_sequence: AtomicU64,
     /// Held across a publish (and across `stop`'s clear), so generation check, input,
     /// session and active id move together with stop's clear — never interleaved.
     publish: Mutex<()>,
@@ -190,8 +195,14 @@ struct Engine {
     /// The packed 4:4:4 modes the host's DESCRIBE offered, -1 until the handshake has them.
     /// Set with `host_messages`, so the video setup can read it before the session is stored.
     host_packed444_modes: AtomicI32,
+    /// The Dolby codecs the host would send for this stream's channels, 0 until the handshake.
+    host_dolby: AtomicI32,
     /// The HDR format this stream's ANNOUNCE asked for, 0 until the handshake has it.
     announced_hdr_format: AtomicI32,
+    /// The path the packet size was picked for, from the preflight to the start that follows it.
+    jumbo_path: Mutex<Option<JumboPath>>,
+    /// The launch in progress, from the app's first request to its first frame.
+    launch: Mutex<Arc<Timeline>>,
     /// Clipboard sync (0x5508) from `clipboardSyncStart` until the stream stops. Locked before
     /// `session` when both are.
     clipboard: Mutex<Option<ClipboardSync>>,
@@ -203,6 +214,7 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     sessions: AtomicU64::new(0),
     active_session_id: AtomicU64::new(0),
     stop_generation: AtomicU64::new(0),
+    start_sequence: AtomicU64::new(0),
     publish: Mutex::new(()),
     interrupt: Mutex::new(Interrupt::default()),
     phase_lock: Mutex::new(PhaseLockState {
@@ -226,9 +238,19 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     host_messages: Mutex::new(Vec::new()),
     phase_lock_supported: AtomicBool::new(false),
     host_packed444_modes: AtomicI32::new(-1),
+    host_dolby: AtomicI32::new(0),
     announced_hdr_format: AtomicI32::new(0),
+    jumbo_path: Mutex::new(None),
+    launch: Mutex::default(),
     clipboard: Mutex::new(None),
 });
+
+/// The player's "Gyro button", for the next stream.
+static GYRO_BUTTON: Mutex<GyroButton> = Mutex::new(GyroButton::Always);
+
+pub fn set_gyro_button(key: &str) {
+    *lock(&GYRO_BUTTON) = GyroButton::from_key(key);
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
@@ -236,6 +258,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn now_ms() -> u64 {
     platform::monotonic_us() / 1000
+}
+
+/// A launch begins: its steps go to one line when its first frame is decoded.
+pub fn begin_launch() {
+    *lock(&ENGINE.launch) = Arc::default();
+}
+
+/// The launch in progress.
+pub fn launch() -> Arc<Timeline> {
+    lock(&ENGINE.launch).clone()
+}
+
+/// Keeps the path the next stream's packet size was picked for.
+pub fn set_jumbo_path(path: Option<JumboPath>) {
+    *lock(&ENGINE.jumbo_path) = path;
+}
+
+/// Hands that path to the stream which starts now.
+pub fn take_jumbo_path() -> Option<JumboPath> {
+    lock(&ENGINE.jumbo_path).take()
 }
 
 /// Runs `f` on the running session, or returns `default` without one.
@@ -337,6 +379,9 @@ pub fn stream_config(
 
 /// `LiStartConnection`: blocks until the stream runs (0) or a stage failed (its code).
 pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
+    // Mark this start before stopping, so a previous failed start cannot clear Frame Warp
+    // after this one begins.
+    let start_sequence = ENGINE.start_sequence.fetch_add(1, Ordering::SeqCst) + 1;
     // A stream still stored here was never stopped; stop it first like a new C start would
     // find a stopped core.
     stop();
@@ -353,6 +398,7 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     *lock(&ENGINE.interrupt) = interrupt.clone();
     set_host_messages(&[]);
     ENGINE.host_packed444_modes.store(-1, Ordering::SeqCst);
+    ENGINE.host_dolby.store(0, Ordering::SeqCst);
     ENGINE.announced_hdr_format.store(0, Ordering::SeqCst);
     ENGINE.capture_timing.store(false, Ordering::SeqCst);
     lock(&ENGINE.capture_latency).reset();
@@ -405,8 +451,13 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
         Ok(session) => session,
         Err(error) => {
             platform::error(&format!("Stream start failed: {error}"));
-            set_host_messages(&[]);
-            crate::frame_warp::end();
+            {
+                let _publish = lock(&ENGINE.publish);
+                if ENGINE.start_sequence.load(Ordering::SeqCst) == start_sequence {
+                    set_host_messages(&[]);
+                    crate::frame_warp::end();
+                }
+            }
             bridge.with_env(|env| {
                 let message = env.new_string(format!("Stream start failed: {error}"))?;
                 bridge.void(
@@ -434,65 +485,75 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
         outcome.wifi_keepawake_ms,
         outcome.host_control_messages
     ));
-    let microphone_state = match outcome.microphone {
-        _ if !microphone_requested => MIC_STATE_OFF,
-        MicrophoneState::Off => MIC_STATE_OFF,
-        MicrophoneState::NotOffered => MIC_STATE_NOT_OFFERED,
-        MicrophoneState::Unavailable => MIC_STATE_UNAVAILABLE,
+    let (microphone, microphone_state) = match outcome.microphone {
+        _ if !microphone_requested => (None, MIC_STATE_OFF),
+        MicrophoneState::Off => (None, MIC_STATE_OFF),
+        MicrophoneState::NotOffered => (None, MIC_STATE_NOT_OFFERED),
+        MicrophoneState::Unavailable => (None, MIC_STATE_UNAVAILABLE),
         MicrophoneState::On if session.microphone_available() => {
             match opus::Encoder::new_microphone() {
-                Ok(encoder) => {
-                    *lock(&ENGINE.microphone) = Some(Microphone {
+                Ok(encoder) => (
+                    Some(Microphone {
                         encoder,
                         last_frame: None,
                         sent: 0,
                         errors: 0,
-                    });
-                    platform::info("Microphone: ready (encrypted)");
-                    MIC_STATE_READY
-                }
+                    }),
+                    MIC_STATE_READY,
+                ),
                 Err(code) => {
                     platform::error(&format!("Microphone: Opus encoder creation failed: {code}"));
-                    MIC_STATE_UNAVAILABLE
+                    (None, MIC_STATE_UNAVAILABLE)
                 }
             }
         }
-        MicrophoneState::On => MIC_STATE_UNAVAILABLE,
+        MicrophoneState::On => (None, MIC_STATE_UNAVAILABLE),
     };
-    ENGINE
-        .microphone_state
-        .store(microphone_state, Ordering::SeqCst);
     // Before the session is published: no controller arrives before the queue knows.
-    session.input(|q| q.set_controller_identity(controller_identity));
+    session.input(|q| {
+        q.set_controller_identity(controller_identity);
+        q.set_gyro_button(*lock(&GYRO_BUTTON));
+    });
     // Both gates, as on desktop: serverinfo's `PenBarrelRollVersion` (passed
     // in `StartParams`) and the DESCRIBE host capability from the handshake.
     // Android pens carry no roll axis today (`jni_input` sends
     // `ROLL_UNKNOWN`), so this wires the capability without sending rolls.
     session.input(|q| q.set_pen_barrel_roll(pen_barrel_roll && outcome.host_pen_barrel_roll));
     let input_handle = session.input_handle();
-    *ENGINE
-        .video_gauges
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = session.video_gauges();
-    *ENGINE
-        .audio_gauges
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = Some(gauges);
+    let video_gauges = session.video_gauges();
     // One publish, under the lock `stop` clears under: `stop` either lands wholly before
     // this (the generation moved, and the just-started session is stopped here instead
     // of being orphaned live) or wholly after it (and takes this session out itself).
     let replaced = {
         let publish = lock(&ENGINE.publish);
         if ENGINE.stop_generation.load(Ordering::SeqCst) != start_generation {
+            if ENGINE.start_sequence.load(Ordering::SeqCst) == start_sequence {
+                crate::frame_warp::end();
+            }
             drop(publish);
             platform::warn(
                 "Stream start finished after stop landed; stopping the just-started \
                  session instead of publishing it",
             );
-            session.stop();
-            crate::frame_warp::end();
+            session.stop_checked();
             return -1;
         }
+        let microphone_ready = microphone.is_some();
+        *lock(&ENGINE.microphone) = microphone;
+        ENGINE
+            .microphone_state
+            .store(microphone_state, Ordering::SeqCst);
+        if microphone_ready {
+            platform::info("Microphone: ready (encrypted)");
+        }
+        *ENGINE
+            .video_gauges
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = video_gauges;
+        *ENGINE
+            .audio_gauges
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gauges);
         *ENGINE.input.write().unwrap_or_else(|p| p.into_inner()) = Some((id, input_handle));
         let replaced = lock(&ENGINE.session).replace((id, session));
         ENGINE.active_session_id.store(id, Ordering::SeqCst);
@@ -500,7 +561,7 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     };
     if let Some((old_id, old_session)) = replaced {
         crate::usb::end(old_id);
-        old_session.stop();
+        old_session.stop_checked();
     }
     crate::frame_warp::after_start();
     if events.started.load(Ordering::SeqCst) {
@@ -547,7 +608,9 @@ pub fn stop() {
     *lock(&ENGINE.clipboard) = None;
     set_host_messages(&[]);
     crate::frame_warp::end();
+    reset_phase_lock();
     ENGINE.host_packed444_modes.store(-1, Ordering::SeqCst);
+    ENGINE.host_dolby.store(0, Ordering::SeqCst);
     ENGINE.announced_hdr_format.store(0, Ordering::SeqCst);
     ENGINE.capture_timing.store(false, Ordering::SeqCst);
     lock(&ENGINE.capture_latency).reset();
@@ -563,7 +626,7 @@ pub fn stop() {
     // Detaches what is attached here; the host detaches its side as the stream ends.
     if let Some((id, session)) = session {
         crate::usb::end(id);
-        session.stop();
+        session.stop_checked();
         platform::info("Stream stopped");
     }
 }
@@ -597,6 +660,19 @@ pub fn announce_host_packed444_modes(modes: u8) {
 /// `MoonBridge.getHostPacked444Modes`: what this stream's DESCRIBE offered, -1 before it.
 pub fn host_packed444_modes() -> i32 {
     ENGINE.host_packed444_modes.load(Ordering::SeqCst)
+}
+
+/// The listener's side of [`host_dolby`], kept like [`announce_host_packed444_modes`].
+pub fn announce_host_dolby(codecs: u8) {
+    if lock(&ENGINE.interrupt).is_interrupted() {
+        return;
+    }
+    ENGINE.host_dolby.store(i32::from(codecs), Ordering::SeqCst);
+}
+
+/// `MoonBridge.getHostDolby`: the `audio_ext::CODEC_AC3` and `CODEC_EAC3` bits on offer.
+pub fn host_dolby() -> i32 {
+    ENGINE.host_dolby.load(Ordering::SeqCst)
 }
 
 /// The listener's side of [`announced_hdr_format`], kept like [`announce_host_packed444_modes`].

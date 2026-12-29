@@ -393,6 +393,7 @@ impl Evidence {
             // returns to its own slot; each session says why it cannot take a free one.
             Feature::Coop => self.native_feature(self.coop_offered, None),
             Feature::MicOnly => self.native_feature(self.mic_only_offered, None),
+            Feature::SpeakersOnly => self.native_feature(self.speakers_only_offered, None),
             Feature::ContinueHere => self.native_feature(self.continue_here_offered, None),
             Feature::PcRestart => self.native_feature(
                 self.restart_offered,
@@ -413,15 +414,31 @@ impl Evidence {
             ),
             // Serverinfo first: a host with the setting off lists neither, and says so before
             // its native capabilities are read.
-            Feature::QuickSuspend => {
+            Feature::QuickSuspend | Feature::PauseAndPlay => {
                 let version = self.serverinfo_version_known(
                     self.quick_suspend_version,
                     i32::from(rubylight_protocol::quick_suspend::SERVERINFO_VERSION),
                 );
                 if version.is_supported() {
-                    self.native_feature(self.quick_suspend_offered, None)
+                    let offered = match feature {
+                        Feature::PauseAndPlay => self.pause_and_play_offered,
+                        _ => self.quick_suspend_offered,
+                    };
+                    self.native_feature(offered, None)
                 } else {
                     version
+                }
+            }
+            Feature::TargetedQuit | Feature::TargetedEnd => {
+                if self.paired && self.game_quit_target.is_some() {
+                    let offered = if feature == Feature::TargetedEnd {
+                        self.targeted_end_offered
+                    } else {
+                        self.targeted_quit_offered
+                    };
+                    self.native_feature(offered, None)
+                } else {
+                    Availability::NEVER
                 }
             }
             // Both: serverinfo says the host keeps clips, the native API that this device may.
@@ -450,6 +467,9 @@ impl Evidence {
             // Read before a launch, from serverinfo; the native feature says the same.
             Feature::LaunchCurtain if self.launch_curtain_offered => Availability::Supported,
             Feature::LaunchCurtain => self.serverinfo_version(self.launch_curtain_version),
+            Feature::HeadphoneSurround => {
+                self.native_feature(self.headphone_surround_offered, None)
+            }
             Feature::HubSync => self.native_feature(self.hub_sync_offered, None),
             // Proven by both serverinfo PartyAudioVersion 1 (the known version) and native `audio.party`.
             Feature::PartyAudio => {
@@ -478,6 +498,7 @@ impl Evidence {
                 rubylight_protocol::session_cipher::MASK_AEAD_AUDIO_MIC,
             ),
             Feature::AckedLtr => self.serverinfo_version(self.ltr_ack_version),
+            Feature::InputRepeat => self.serverinfo_version(self.input_repeat_version),
             Feature::HdrCalibration => self.serverinfo_version(self.hdr_calibration_version),
             Feature::GamepadOverride => self.serverinfo_version(self.gamepad_override_version),
             // Informational pre-pairing guidance copy: the explicit known serverinfo version
@@ -499,8 +520,14 @@ impl Evidence {
             Feature::WifiKeepAwake => self.serverinfo_version(self.wifi_keepawake_version),
             Feature::PrivacyCurtain => self.native_feature(self.privacy_curtain_offered, None),
             Feature::MonitorSwitch => self.native_feature(self.monitor_switch_offered, None),
+            Feature::FrameGeneration => self.native_feature(self.frame_generation_offered, None),
             Feature::DvrDownload => self.native_feature(self.dvr_download_offered, None),
             Feature::WorkstationAgent => self.native_feature(self.workstation_agent_offered, None),
+            Feature::GameUpdates => self.native_feature(self.game_updates_offered, None),
+            Feature::ScreenChange => self.serverinfo_version_known(
+                self.screen_change_version,
+                i32::from(rubylight_protocol::screen_change::SERVERINFO_VERSION),
+            ),
         }
     }
 

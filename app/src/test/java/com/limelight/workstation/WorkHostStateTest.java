@@ -202,9 +202,39 @@ public class WorkHostStateTest {
         assertNotNull(state.lastTicket());
         assertEquals("opaque-attachment", state.lastTicket().token);
         assertEquals(2, state.generation());
-        assertEquals("Started the workstation.", state.lastMessage());
+        assertEquals("Started Work.", state.lastMessage());
         assertFalse(state.toString().contains("opaque-attachment"));
         assertFalse(state.lastTicket().toString().contains("opaque-attachment"));
+    }
+
+    /** A code from the PC is said in the app's words; without one, or unknown, in the PC's. */
+    @Test
+    public void refusalCodesAreSaidInTheAppsWords() {
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        WorkHostState state = state();
+        state.setTextProvider((key, args) ->
+                "ws_refused_not_running".equals(key) ? "app words" : null);
+        state.start();
+        for (String[] each : new String[][] {
+                {"not_running", "app words"}, {"from_a_newer_pc", "PC words"}}) {
+            transport.reply("pc", "workstation.session", NativeApiFixtures.ok(
+                    "{\"result\":\"refused\",\"request_id\":2,\"reason\":\"not_active\","
+                            + "\"message\":\"PC words\",\"code\":\"" + each[0] + "\"}"));
+            state.restart(false);
+            assertEquals(each[1], state.lastError());
+        }
+    }
+
+    /** The PC answers an End at once; its status says when the sign-out is over. */
+    @Test
+    public void anEndingWorkIsSaidToBeEndingUntilItIsOver() {
+        WorkHostState state = state();
+        String status = "{\"revision\":2,\"generation\":2,\"phase\":\"ended\",\"ready\":false";
+        state.applyStatusJson(Json.parseObject(status + ",\"ending\":true}"));
+        assertEquals("Signing out of Work…", state.lastMessage());
+        assertTrue(state.isPcEnding());
+        state.applyStatusJson(Json.parseObject(status + "}"));
+        assertEquals("Signed out of Work.", state.lastMessage());
     }
 
     @Test
@@ -229,6 +259,46 @@ public class WorkHostStateTest {
         assertEquals("opaque-attachment", body(2).getString("attachment"));
     }
 
+    /** The PC counts each program start and display change, and refuses to end Work for a device behind it. */
+    @Test
+    public void endNamesTheStateThePcAnsweredWithLast() {
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        WorkHostState state = state();
+        state.applyStatusJson(Json.parseObject(STATUS_JSON));
+        state.start();
+
+        transport.reply("pc", "workstation.apps",
+                NativeApiFixtures.ok(APPS_JSON.replace("\"revision\":4", "\"revision\":9")));
+        state.launchApp(101);
+        state.end(true);
+        assertEquals("a program was started", 9, body(2).getUnsignedLong("expected_revision"));
+
+        state.applyDisplaysJson(Json.parseObject(
+                DISPLAYS_JSON.replace("\"revision\":5", "\"revision\":11")));
+        assertEquals("a display was changed", 11, state.revision());
+
+        state.applyAppsJson(Json.parseObject(APPS_JSON));
+        state.applyDisplaysJson(Json.parseObject(DISPLAYS_JSON));
+        assertEquals("an older answer counts nothing back", 11, state.revision());
+    }
+
+    @Test
+    public void applyDisplaysNamesTheStateThePcAnsweredWithLast() {
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        WorkHostState state = state();
+        state.applyStatusJson(Json.parseObject(STATUS_JSON));
+        state.start();
+        state.applyDisplaysJson(Json.parseObject(
+                DISPLAYS_JSON.replace("\"revision\":5", "\"revision\":8")));
+
+        transport.reply("pc", "workstation.apps",
+                NativeApiFixtures.ok(APPS_JSON.replace("\"revision\":4", "\"revision\":9")));
+        state.launchApp(101);
+        state.applyDisplays(Collections.singletonList(state.displays().get(0)));
+        assertEquals("a program was started since the displays were read", 9,
+                operation(2).getUnsignedLong("expected_revision"));
+    }
+
     @Test
     public void actionsNeedingAnAttachmentFailLocallyWithoutContactingTheHost() {
         WorkHostState state = state();
@@ -242,7 +312,7 @@ public class WorkHostStateTest {
         state.refreshPeripherals();
         state.issueBrowserGrant(300);
         assertTrue(transport.calls.isEmpty());
-        assertEquals("Connect to the workstation first.", state.lastError());
+        assertEquals("Connect to Work first.", state.lastError());
     }
 
     @Test
@@ -353,13 +423,13 @@ public class WorkHostStateTest {
         assertEquals(5, state.displaysRevision());
         assertEquals("portrait", state.displays().get(1).orientation);
         assertTrue(state.displays().get(0).primary);
-        // Rubylight 8.0 supports one virtual monitor and refuses >1 with a clear message.
+        // Rubylight 8.0 supports one virtual display and refuses >1 with a clear message.
         state.applyDisplays(state.displays());
         assertEquals(4, transport.arguments.size());
-        assertTrue(state.lastError().contains("one virtual monitor"));
+        assertTrue(state.lastError().contains("one virtual display"));
         state.applyDisplays(Collections.singletonList(state.displays().get(0)));
         assertEquals("apply", operation(4).getString("op"));
-        assertEquals(5, operation(4).getUnsignedLong("expected_revision"));
+        assertEquals("the newest number, from the viewers", 8, operation(4).getUnsignedLong("expected_revision"));
         assertEquals(1, operation(4).getArray("displays").length());
         // Rubylight 8.0 single virtual display rejects HDR locally before hitting the wire.
         state.matchClientDisplay(1920, 1080, 60000, true);
@@ -572,7 +642,7 @@ public class WorkHostStateTest {
 
         state.setPeripheralClassEnabled("webcam", true);
         assertTrue(transport.calls.isEmpty());
-        assertEquals("The webcam peripheral class is not granted.", state.lastError());
+        assertEquals("“webcam” is off for this device on the PC.", state.lastError());
 
         transport.reply("pc", "workstation.manage", NativeApiFixtures.ok(MANAGE_JSON));
         state.attachPeripheral(13);
@@ -585,7 +655,7 @@ public class WorkHostStateTest {
         transport.arguments.clear();
         state.openTerminal();
         assertTrue(transport.calls.isEmpty());
-        assertEquals("The terminal grant is required for the integrated terminal.", state.lastError());
+        assertEquals("“Integrated terminal” must be on for this device to use the terminal.", state.lastError());
 
         state.applyStatusJson(Json.parseObject(STATUS_JSON));
         state.openTerminal();
@@ -665,7 +735,7 @@ public class WorkHostStateTest {
         assertFalse(state.clipboardReadEnabled());
         assertFalse(state.clipboardWriteEnabled());
         state.setClipboardWriteEnabled(true);
-        assertEquals("Clipboard write is not granted on the host.", state.lastError());
+        assertEquals("“Write clipboard” is off for this device on the PC.", state.lastError());
         assertFalse(state.clipboardWriteEnabled());
         assertTrue(state.notificationsEnabled());
         state.setNotificationsEnabled(false);
@@ -892,7 +962,7 @@ public class WorkHostStateTest {
         assertFalse(state.sendClipboardFile("out.txt", 3, sha,
                 noClipStage.getAbsolutePath(), state.currentAttachmentIdentity()));
         assertFalse(noClipStage.exists());
-        assertTrue(state.lastError(), state.lastError().contains("Clipboard write"));
+        assertTrue(state.lastError(), state.lastError().contains("“Write clipboard”"));
         assertTrue(uploads.isEmpty());
 
         // Revoking Files write also blocks upload and deletes staging.
@@ -903,7 +973,7 @@ public class WorkHostStateTest {
         assertFalse(state.sendClipboardFile("out.txt", 3, sha,
                 noFilesStage.getAbsolutePath(), state.currentAttachmentIdentity()));
         assertFalse(noFilesStage.exists());
-        assertTrue(state.lastError(), state.lastError().contains("Files write"));
+        assertTrue(state.lastError(), state.lastError().contains("“Write files”"));
         assertTrue(uploads.isEmpty());
 
         // With both live grants, the explicit upload reaches the transfer handler.
@@ -928,7 +998,7 @@ public class WorkHostStateTest {
                 android.net.Uri.parse(
                         "content://com.android.externalstorage.documents/document/primary:clip.pdf")));
         assertTrue(downloads.isEmpty());
-        assertTrue(state.lastError(), state.lastError().contains("Clipboard read"));
+        assertTrue(state.lastError(), state.lastError().contains("“Read clipboard”"));
         state.applyStatusJson(Json.parseObject(both));
         assertTrue(state.acceptFileOffer(offer.id, true,
                 android.net.Uri.parse(
@@ -1739,6 +1809,17 @@ public class WorkHostStateTest {
         state.resume();
         assertTrue(state.transfers().isEmpty());
         assertFalse(state.hasRetainedResumeState());
+    }
+
+    @Test
+    public void aLockedPcIsTheReasonForTheEndOfTheVisit() {
+        WorkHostState state = state();
+        String away = STATUS_JSON.replace("\"phase\":\"active\"", "\"phase\":\"detached\"");
+        state.applyStatusJson(Json.parseObject(away));
+        assertFalse("The PC was locked.".equals(state.lastMessage()));
+        state.applyStatusJson(Json.parseObject(away.replace("\"revision\":7",
+                "\"revision\":8,\"disconnected\":\"pc_locked\"")));
+        assertEquals("The PC was locked.", state.lastMessage());
     }
 
     @Test

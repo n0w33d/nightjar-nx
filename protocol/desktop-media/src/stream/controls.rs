@@ -3,6 +3,15 @@
 use super::mouse_mode::{self, CursorMode};
 use super::*;
 
+/// Whether a session's controller input and feedback go to the PC.
+pub(super) fn sends_controllers_to_host(
+    audio_only: bool,
+    settings: &Settings,
+    role: AppRole,
+) -> bool {
+    !audio_only && sends_controllers(settings, role)
+}
+
 impl Streaming {
     /// The route toward the PC went away: a frozen picture is never silent. The notice stays
     /// until a network returns; `away`: the window is minimized or hidden.
@@ -102,7 +111,7 @@ impl Streaming {
         nightjar_policy::recovery::video_started(self.first_frame, self.plan.video_shown)
     }
 
-    /// Lowest latency really paced this stream's pictures: they waited for a refresh, and VRR and
+    /// Low latency really paced this stream's pictures: they waited for a refresh, and VRR and
     /// V-Sync off left the pacing in charge.
     pub fn paced_by_lowest_latency(&self) -> bool {
         self.video_started() && self.pacer.paced(crate::config::FramePacing::Latency)
@@ -138,7 +147,8 @@ impl Streaming {
             plan.video_shown = false;
             plan
         };
-        plan.microphone_muted = self.microphone_muted;
+        plan.microphone_muted =
+            input::muted_by_player(self.muted_before_lock, self.microphone_muted);
         // What the player picked in the stream menu holds after a reconnect.
         MenuSettings::of(&self.settings).apply(&mut plan.settings);
         // The packets the running session negotiated: a resume of it asks for the same size and
@@ -171,6 +181,8 @@ impl Streaming {
                     .as_ref()
                     .and_then(|auto| auto.policy.locked()),
             );
+            system_keys::carry(self.host_id, self.plan.app.id, self.system_keys_toggled);
+            self.carry_remote_pointer();
         }
         Some(plan)
     }
@@ -187,8 +199,12 @@ impl Streaming {
     }
 
     /// [`LaunchPlan::start_bitrate`] of this stream; None too where the PC takes the number for
-    /// its encoder's own (over HTTP, or an older one), as a start with it would look worse.
+    /// its encoder's own (over HTTP, or an older one), as a start with it would look worse, and in
+    /// split screen, where it is a side's share of the whole screen's.
     pub fn start_bitrate(&self) -> Option<StartBitrate> {
+        if self.split.is_some() {
+            return None;
+        }
         self.rate_change
             .as_ref()
             .filter(|rates| rates.counts_as_start())?;
@@ -248,10 +264,10 @@ impl Streaming {
             && self.settings.controller_audio
     }
 
-    /// Whether this session tells the host about controllers: not with Controllers off, and never
-    /// from a view-only remote monitor.
+    /// Whether this session tells the host about controllers: not with Controllers off, never
+    /// from a view-only remote monitor, and never in an audio-only stream.
     pub fn sends_controllers(&self) -> bool {
-        sends_controllers(&self.settings, self.facts.role)
+        sends_controllers_to_host(self.audio_only(), &self.settings, self.facts.role)
     }
 
     /// The notice that Controllers is Off while `connected` controllers are on this device: once a
@@ -273,7 +289,9 @@ impl Streaming {
     }
 
     pub(super) fn route_microphones(&mut self, pads: &mut Gamepads) {
-        let permitted = self.settings.microphone && self.facts.role != AppRole::RemoteMonitor;
+        let permitted = !self.plan.speakers_only()
+            && self.settings.microphone
+            && self.facts.role != AppRole::RemoteMonitor;
         let mut controller_route = false;
         for pad in &mut pads.pads {
             let Some(audio) = &mut pad.audio else {
@@ -327,7 +345,7 @@ impl Streaming {
         } else if self.microphone.is_none() && self.session.microphone_available() {
             match microphone::Microphone::open(
                 self.shared.clone(),
-                microphone::echo_for(self.plan.mic_only, self.settings.mic_echo_cancel),
+                microphone::echo_for(self.plan.mic_only(), self.settings.mic_echo_cancel),
                 self.settings.mic_gain,
                 mic_dsp::Choice::of(&self.settings),
                 &self.settings.mic_input_device,
@@ -338,30 +356,32 @@ impl Streaming {
                 }
                 Err(error) => {
                     self.microphone_muted = true;
-                    self.microphone_unavailable = self.plan.mic_only;
+                    self.microphone_unavailable = self.plan.mic_only();
                     self.show_toast(error);
                 }
             }
         }
-        for pad in &mut pads.pads {
-            // The gamepad number the PC knows the controller as (player 1 for each with One
-            // player), and none for a controller this host has no slot for.
-            let Some(sent_as) = pad.slot() else {
-                continue;
-            };
-            let sent_as = u16::from(sent_as);
-            let Some(audio) = &mut pad.audio else {
-                continue;
-            };
-            while let Some(packet) = audio.microphone_packet(sent_as) {
-                if let Err(error) = self
-                    .session
-                    .send(ClientMessage::ControllerMicrophone(packet))
-                {
-                    self.shared.notify(Notice::MicrophoneFailed(format!(
-                        "Controller microphone forwarding stopped: {error}"
-                    )));
-                    break;
+        if self.sends_controllers() {
+            for pad in &mut pads.pads {
+                // The gamepad number the PC knows the controller as (player 1 for each with One
+                // player), and none for a controller this host has no slot for.
+                let Some(sent_as) = pad.slot() else {
+                    continue;
+                };
+                let sent_as = u16::from(sent_as);
+                let Some(audio) = &mut pad.audio else {
+                    continue;
+                };
+                while let Some(packet) = audio.microphone_packet(sent_as) {
+                    if let Err(error) = self
+                        .session
+                        .send(ClientMessage::ControllerMicrophone(packet))
+                    {
+                        self.shared.notify(Notice::MicrophoneFailed(format!(
+                            "Controller microphone forwarding stopped: {error}"
+                        )));
+                        break;
+                    }
                 }
             }
         }
@@ -421,7 +441,9 @@ impl Streaming {
     /// go, unless they play on in the background.
     pub fn controllers_lost(&mut self, pads: &mut Gamepads) {
         self.guide_menu = false;
-        if !self.settings.background_controllers {
+        if self.audio_only() {
+            pads.clear_local_chords(self.curtain_down());
+        } else if !self.settings.background_controllers {
             pads.stop_rumble();
             self.session.input(|q| pads.release(q));
         } else {
@@ -448,7 +470,7 @@ impl Streaming {
             focused,
             grab,
             self.menu_visible,
-            self.plan.mic_only,
+            self.audio_only(),
         );
         self.direct_motion.tab_guard(window, on);
     }
@@ -456,11 +478,59 @@ impl Streaming {
     /// "Send system keys" as it holds now: with "System keys only in full screen", only while
     /// the window is full screen, which the Fullscreen and the Borderless window mode both are.
     pub(super) fn system_keys(&self) -> bool {
-        system_keys::sent(
+        system_keys::sent_now(
+            self.system_keys_toggled,
             self.settings.capture_system_keys,
             self.settings.system_keys_fullscreen_only,
             self.fullscreen,
         )
+    }
+
+    /// Whether there is anything to keep here: not where the stream takes no keys, and not in
+    /// gamescope, on a bare display or on an iPhone, iPad or Apple TV.
+    pub fn system_keys_offered(&self) -> bool {
+        self.takes_input()
+            && !crate::handheld::gamescope()
+            && !crate::kms::active()
+            && !cfg!(any(target_os = "ios", target_os = "tvos"))
+    }
+
+    /// The hotkey and the Control Center row: system keys to the PC, or kept here.
+    pub fn toggle_system_keys(&mut self, window: *mut SDL_Window) {
+        let to_pc = !self.system_keys();
+        // What is held goes up, an Alt or Win without opening anything on the PC.
+        self.mask_lone_modifier();
+        self.raise_all_keys();
+        self.system_keys_toggled = Some(to_pc);
+        if self.focused {
+            self.set_capture(window, self.captured);
+        }
+        self.show_toast(if to_pc {
+            tr("System keys such as Alt+Tab now go to the PC.")
+        } else {
+            tr("System keys such as Alt+Tab now stay on this computer.")
+        });
+    }
+
+    /// Where the system keys go now, for the Control Center's row.
+    pub fn system_keys_go_out(&self) -> bool {
+        self.system_keys()
+    }
+
+    /// Before a lone Alt or Win goes up on the PC: the key it ignores, so no menu opens.
+    pub(super) fn mask_lone_modifier(&mut self) {
+        let Some((code, _)) = self.lone_modifier.take() else {
+            return;
+        };
+        let held = if matches!(code, 0xA4 | 0xA5) {
+            modifier::ALT
+        } else {
+            modifier::META
+        };
+        self.session.input(|q| {
+            let _ = q.send_keyboard(0x8000 | system_keys::NEUTRAL_VK, true, held, 0);
+            let _ = q.send_keyboard(0x8000 | system_keys::NEUTRAL_VK, false, held, 0);
+        });
     }
 
     /// Once per pass: with "System keys only in full screen", the window going full screen or
@@ -482,12 +552,15 @@ impl Streaming {
     /// Whether this stream captures the mouse and keyboard: not a view-only remote monitor, and
     /// not Microphone only, which sends nothing but the microphone.
     pub(super) fn takes_input(&self) -> bool {
-        self.facts.role != AppRole::RemoteMonitor && !self.plan.mic_only
+        self.facts.role != AppRole::RemoteMonitor && !self.audio_only()
     }
 
     /// What the cursor request (`0x5540`) depends on now.
     pub(super) fn cursor_ask(&self, window: *mut SDL_Window) -> mouse_mode::CursorAsk {
-        let sdl_cursor_shows = if crate::kms::active() {
+        // iOS draws its pointer on the device, never on the monitor that has the picture.
+        let sdl_cursor_shows = if self.mobile.on_monitor {
+            false
+        } else if crate::kms::active() {
             // SAFETY: a live window; its renderer, if any, lives as long.
             let renderer = unsafe { SDL_GetRenderer(window) };
             renderer.is_null()
@@ -502,6 +575,7 @@ impl Streaming {
             host_shapes: self.facts.cursor_shapes,
             host_position: self.facts.cursor_position,
             sdl_cursor_shows,
+            overlay_only: self.cursor.overlay_only,
             kms_engaged: self.kms_engaged(),
             automatic: self.mouse_auto.is_some(),
         }
@@ -556,6 +630,12 @@ impl Streaming {
         {
             let was_automatic = self.cursor.automatic;
             self.cursor.clear();
+            if ask.overlay_only {
+                eprintln!(
+                    "nightjar: cursor overlay: local {}, automatic {}, absolute input {}",
+                    request.enabled, request.automatic, self.absolute
+                );
+            }
             self.cursor.enabled = request.enabled;
             self.cursor.overlay_mode = request.overlay_mode;
             self.cursor.want_position = request.want_position;
@@ -576,7 +656,8 @@ impl Streaming {
     /// stream's own display link accepts 60 a second, SDL's 80.
     #[cfg(target_os = "ios")]
     pub fn needs_full_rate(&self) -> bool {
-        self.facts.fps > 60
+        // A monitor's pictures follow its own display link.
+        self.facts.fps > 60 && !self.on_monitor()
     }
 
     /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
@@ -630,7 +711,29 @@ impl Streaming {
     pub fn set_capture(&mut self, window: *mut SDL_Window, on: bool) {
         self.focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
         let on = on && self.takes_input() && !self.agent_approval_holds_cursor;
+        if let Some(press) = self.mouse_auto.as_mut().and_then(|auto| {
+            let origin =
+                auto.capture_changed(recovery::now_ms(), on, self.focused, self.menu_visible);
+            self.direct_motion
+                .set_camera_drag(matches!(auto.camera, mouse_mode::CameraDrag::Captured(_)));
+            origin
+        }) {
+            // Never warp into another window or send a position after releasing input.
+            if self.focused {
+                self.return_to_absolute(window, Some(press.origin));
+            } else {
+                self.absolute = true;
+            }
+        }
         self.captured = on;
+        self.close_remote_pointer_if_blocked(window);
+        #[cfg(target_os = "macos")]
+        if !on || !self.focused {
+            self.release_trackpad();
+        }
+        if !on {
+            *self.direct_motion.stick() = None;
+        }
         // Automatic mouse mode: motion held for a click from before is stale now.
         if let Some(auto) = self.mouse_auto.as_mut() {
             auto.after_clicks.clear();
@@ -693,7 +796,12 @@ impl Streaming {
     }
 
     pub(super) fn raise_all_keys_with_pad_mask(&mut self, active_pads_mask: u16) {
+        self.close_remote_pointer();
         self.release_shortcut();
+        self.lone_modifier = None;
+        if cfg!(target_os = "tvos") && std::mem::take(&mut self.physical_left_in_mouse_down) {
+            self.mouse_down.remove(&mouse_button::LEFT);
+        }
         let (direct_keys, direct_buttons) = self.direct_motion.take_sent_down();
         let ref_size = (
             self.facts.width.clamp(1, i32::from(i16::MAX)) as i16,
@@ -701,7 +809,7 @@ impl Streaming {
         );
         let mut mobile_actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
         mobile_actions.clear();
-        self.mobile.touch_sm.reset_contacts(&mut mobile_actions);
+        self.mobile.reset_touch(&mut mobile_actions);
         #[cfg(target_os = "ios")]
         self.text_field.cancel_tap();
         let flush_pad = self.mobile.pad_runtime.state
@@ -725,10 +833,17 @@ impl Streaming {
         });
         mobile_actions.clear();
         self.mobile.touch_actions_scratch = mobile_actions;
-        // Every button is up now: automatic mouse mode no longer holds a return to absolute
-        // input for one (the next pass applies it, `follow_mouse`).
-        if let Some(auto) = self.mouse_auto.as_mut() {
-            auto.policy.set_buttons_held(recovery::now_ms(), false);
+        // Every synthetic release goes through here, even when the same
+        // window keeps capture (fullscreen or the system-keys shortcut).
+        self.direct_motion.set_camera_drag(false);
+        if let Some(press) = self
+            .mouse_auto
+            .as_mut()
+            .and_then(|auto| auto.release_buttons(recovery::now_ms()))
+        {
+            // SAFETY: main thread. A window that has gone away returns null.
+            let window = unsafe { SDL_GetWindowFromID(SDL_WindowID(press.window)) };
+            self.restore_camera_drag(window, press.origin);
         }
     }
 
@@ -828,22 +943,25 @@ impl Streaming {
         self.direct_motion.trigger_panic_kill();
     }
 
-    /// Records a pending in-stream SC26 `SDL_WarpMouseInWindow` target in the shared
-    /// [`direct_motion::Sc26PendingWarps`] guard so delayed warp echoes are dropped before
-    /// reaching the remote PC — even after relative capture is restored (`nightjar#418`).
-    pub fn record_sc26_warp(&self, x: f32, y: f32) {
-        self.direct_motion.record_sc26_warp(x, y);
+    /// Moves this device's pointer to `(x, y)` in window units. The motion events that makes are
+    /// dropped before they reach the remote PC — even after relative capture is restored
+    /// (`nightjar#418`, [`direct_motion::PendingWarps`]).
+    pub fn warp_pointer(&self, window: *mut SDL_Window, x: f32, y: f32) {
+        self.direct_motion.warp(x, y, || {
+            // SAFETY: a live window, on the main thread.
+            unsafe { SDL_WarpMouseInWindow(window, x, y) }
+        });
     }
 
-    /// Consumes a matching pending SC26 warp echo on the main-loop path (shared with
+    /// Consumes a matching pending warp echo on the main-loop path (shared with
     /// `DirectMotion`'s event filter so whichever path sees the echo first consumes it once).
-    pub fn consume_sc26_warp_echo(&self, event: &SDL_Event) -> bool {
-        self.direct_motion.consume_sc26_warp_echo(event)
+    pub fn consume_warp_echo(&self, event: &SDL_Event) -> bool {
+        self.direct_motion.consume_warp_echo(event)
     }
 
-    /// Clears any pending in-stream SC26 warp-echo targets (called on stream begin/end).
-    pub fn clear_sc26_pending_warps(&self) {
-        self.direct_motion.clear_sc26_pending_warps();
+    /// Clears any pending in-stream warp-echo targets (called on stream begin/end).
+    pub fn clear_pending_warps(&self) {
+        self.direct_motion.clear_pending_warps();
     }
 
     /// Returns the active display geometry mapping logical window units to stream pixels.
@@ -1405,10 +1523,27 @@ impl Streaming {
 
     /// Whether incoming host rumble/haptic feedback should drive local motors right now.
     pub(super) fn rumble_allowed(&self) -> bool {
-        !self.menu_visible
+        (!self.menu_visible || self.split_pads_play())
+            && !self.split_input_held()
             && !self.quick_suspend.paused()
             && !self.network_lost
             && (self.pads_focused() || self.settings.background_controllers)
+    }
+
+    /// What the menu had open ends with it.
+    pub(super) fn end_menu_pages(&mut self, window: *mut SDL_Window) {
+        self.flush_party_audio();
+        self.session_page_open = false;
+        self.session_page_busy = false;
+        self.close_session_page_requested = false;
+        self.shortcut_sheet = None;
+        // The menu's own text field takes no more text once it closes.
+        // SAFETY: a live window on the main thread.
+        unsafe {
+            if SDL_TextInputActive(window) && !SDL_StopTextInput(window) {
+                eprintln!("nightjar: could not stop the menu's text input");
+            }
+        }
     }
 
     pub fn toggle_menu(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
@@ -1417,6 +1552,9 @@ impl Streaming {
             return;
         }
         self.menu_visible = !self.menu_visible;
+        let planes = self.kms_overlay_engaged();
+        self.menu_turn
+            .turned(self.menu_visible, planes, Instant::now());
         if self.menu_visible {
             // Keep the keyboard closed until the next tap, even if Start keeps focus.
             if cfg!(target_os = "ios") {
@@ -1424,23 +1562,16 @@ impl Streaming {
             }
             pads.stop_rumble();
             self.refresh_host_audio();
+            self.look_at_output();
         } else {
-            self.flush_party_audio();
-            self.session_page_open = false;
-            self.session_page_busy = false;
-            self.close_session_page_requested = false;
-            self.shortcut_sheet = None;
-            // The menu's own text field takes no more text once it closes.
-            // SAFETY: a live window on the main thread.
-            unsafe {
-                if SDL_TextInputActive(window) && !SDL_StopTextInput(window) {
-                    eprintln!("nightjar: could not stop the menu's text input");
-                }
-            }
+            self.end_menu_pages(window);
         }
         self.text_field.apply(window, self.menu_visible);
         self.raise_all_keys_with_pad_mask(pads.active_mask());
-        self.session.input(|q| pads.release(q));
+        // Split screen: these controllers played on under a menu the other side's drove.
+        if !self.split_pads_play() && !self.audio_only() {
+            self.session.input(|q| pads.release(q));
+        }
         // The launch curtain's buttons keep the pointer until it lifts (`follow_curtain`), and
         // nested overlays (built-in PC virtual keyboard, MCP agent banner, or pre-menu released
         // input) keep capture off until all overlays close and restore the saved pre-overlay state.
@@ -1462,6 +1593,19 @@ impl Streaming {
         lock(&self.shared.host_client).clone()
     }
 
+    /// A guest may leave but has no game to quit on the PC.
+    pub fn can_quit_game(&self) -> bool {
+        let target = lock(&self.shared.game_target);
+        !target.0 || target.1.is_some()
+    }
+
+    /// Only an older PC without targeted Quit uses an unscoped request.
+    pub fn quit_target(
+        &self,
+    ) -> Result<Option<nightjar_core::http::native_api::session::GameTarget>, HttpError> {
+        self.shared.quit_target()
+    }
+
     /// Marks the stream to quit the remote app on leave and exit cleanly.
     pub fn quit_app_and_leave(&mut self) {
         self.quit_on_leave = true;
@@ -1469,7 +1613,7 @@ impl Streaming {
     }
 
     /// The stream menu's header on its first page: the game's name over the stream's mode
-    /// (`1440p · 144 FPS · HEVC HDR`, nightjar_policy::stream_menu::mode_line), the PC's name while
+    /// (`2560 × 1440 · 144 fps · HEVC HDR`, nightjar_policy::stream_menu::mode_line), the PC's name while
     /// the mode is not known. A remote monitor or input session keeps the menu's title.
     pub fn menu_header(&self) -> (String, String) {
         let place = format!("{} · {}", self.facts.app_name, self.facts.host_name);
@@ -1491,7 +1635,7 @@ impl Streaming {
         )
     }
 
-    /// Ctrl+Alt+Shift+H, or Shortcuts & help in the stream controls: the shortcut sheet opens over
+    /// Ctrl+Alt+Shift+H, or Help in the stream controls: the shortcut sheet opens over
     /// the stream (from the controls when they or the Session page are open), and the chord again
     /// closes it and the controls. It draws only while shown, like the controls.
     pub fn toggle_shortcut_sheet(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
@@ -1510,6 +1654,7 @@ impl Streaming {
                 }
                 if self.menu_visible && !self.session_page_open {
                     self.shortcut_sheet = Some(from);
+                    self.close_remote_pointer();
                     self.needs_redraw = true;
                 }
             }
@@ -1527,9 +1672,10 @@ impl Streaming {
 
     pub fn send_shortcut(&mut self, shortcut: &crate::shortcuts::Shortcut) {
         let ready = self.focused && self.captured && self.facts.role != AppRole::RemoteMonitor;
-        if let Some(why) =
-            shortcut_refusal(ready, self.settings.capture_system_keys, &shortcut.keys)
-        {
+        let system_keys = self
+            .system_keys_toggled
+            .unwrap_or(self.settings.capture_system_keys);
+        if let Some(why) = shortcut_refusal(ready, system_keys, &shortcut.keys) {
             self.show_toast(tr(why));
             return;
         }
@@ -1553,6 +1699,17 @@ impl Streaming {
                 ));
             }
             Err(error) => self.show_toast(trf(MSG_SHORTCUT_NOT_SENT, &[&error])),
+        }
+    }
+
+    /// The saved shortcut of a controller combo, unless it was deleted since the button was pressed.
+    pub(super) fn send_pad_shortcut(
+        &mut self,
+        pads: &Gamepads,
+        combo: nightjar_policy::controller::pad_shortcut::Combo,
+    ) {
+        if let Some(shortcut) = pads.shortcut_of(combo) {
+            self.send_shortcut(&shortcut);
         }
     }
 
@@ -1621,6 +1778,14 @@ impl Streaming {
         })
     }
 
+    /// The overlay size the user chose in the Control Center since the settings last kept it.
+    pub fn take_overlay_size_change(&mut self) -> Option<u32> {
+        (self.overlay_size != self.overlay_size_kept).then(|| {
+            self.overlay_size_kept = self.overlay_size;
+            self.overlay_size
+        })
+    }
+
     /// Whether the stream has shown its first picture.
     pub fn has_picture(&self) -> bool {
         self.first_frame
@@ -1629,6 +1794,11 @@ impl Streaming {
     /// [`LaunchPlan::http_port`] of this stream's PC.
     pub fn http_port(&self) -> u16 {
         self.plan.http_port()
+    }
+
+    /// Why the PC ended this stream, when the session asked it after a silence.
+    pub fn host_reason(&self) -> Option<String> {
+        lock(&self.shared.host_reason).clone()
     }
 
     /// The app this stream started or joined.
@@ -1647,15 +1817,15 @@ impl Streaming {
         self.plan.small_stream_input_only
     }
 
-    /// Only this device's microphone goes to the PC.
-    pub fn mic_only(&self) -> bool {
-        self.plan.mic_only
+    /// Input stays local in both one-way audio modes.
+    pub fn audio_only(&self) -> bool {
+        self.plan.audio_only.is_some()
     }
 
     /// Microphone only: starts asking the PC every few seconds whether another device's
     /// microphone plays (`GET /session`); `wake` redraws when that changes.
     pub fn watch_microphone_busy(&mut self, wake: Waker) {
-        if !self.plan.mic_only || !self.plan.info.capabilities.has(Feature::MicOnly) {
+        if !self.plan.mic_only() || !self.plan.info.capabilities.has(Feature::MicOnly) {
             return;
         }
         let identity = self.plan.identity.clone();

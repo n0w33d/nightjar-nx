@@ -76,6 +76,7 @@ fn a_worker_s_message_waits_for_the_pin_and_the_replace_prompt_but_not_for_a_run
         app: "Hades".into(),
         running: "Celeste".into(),
         played_on: None,
+        can_pause: false,
     });
     l.notify(tr("Could not quit the game"), "busy");
     assert!(
@@ -356,6 +357,53 @@ fn back_returns_to_the_screen_and_the_item_it_left() {
 }
 
 #[test]
+fn back_on_an_apple_tvs_first_page_never_quits_without_asking() {
+    for (home, swapped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut l = launcher(home, true);
+        l.back_goes_home = true;
+        l.settings.swap_face_buttons = swapped;
+        l.go(Screen::Hosts);
+        l.open(Screen::Apps(1));
+        let mut commands = Vec::new();
+        assert!(!l.on_first_page(), "home {home}: a PC's games");
+        l.back(&mut commands, true);
+        if home {
+            assert!(!l.on_first_page(), "Back on PCs goes to Home");
+            l.back(&mut commands, true);
+        }
+        assert_eq!(l.screen, if home { Screen::Home } else { Screen::Hosts });
+        assert!(l.on_first_page() && commands.is_empty(), "home {home}");
+        l.back(&mut commands, true);
+        assert!(matches!(l.dialog, Dialog::ConfirmExit));
+        l.close_dialog();
+        l.back(&mut commands, false);
+        assert!(matches!(l.dialog, Dialog::ConfirmExit), "keyboard Escape");
+        assert!(commands.is_empty());
+    }
+}
+
+#[test]
+fn an_apple_tv_leaves_only_from_a_first_page_with_nothing_over_it() {
+    let mut f = demo_frames(vec2(1920.0, 1080.0));
+    f.settle();
+    assert!(!f.l.back_leaves, "not an Apple TV");
+    f.l.back_goes_home = true;
+    f.settle();
+    assert!(f.l.on_first_page() && f.l.back_leaves);
+    f.l.settings.disable_ui_gamepad = true;
+    f.press(Key::Escape);
+    assert!(matches!(f.l.dialog, Dialog::ConfirmExit));
+    f.settle();
+    assert!(!f.l.back_leaves, "a dialog takes Back");
+    f.l.close_dialog();
+    f.settle();
+    assert!(f.l.back_leaves);
+    f.l.open_settings();
+    f.settle();
+    assert!(!f.l.back_leaves, "Settings goes back");
+}
+
+#[test]
 fn back_ends_on_home_when_it_is_on_and_on_the_pcs_when_it_is_not() {
     let mut on = launcher(true, true);
     on.go(Screen::Hosts);
@@ -456,15 +504,38 @@ fn a_game_page_for_another_copy_replaces_the_page() {
 
 // ---- Headless frames: the PCs list driven by keys and the pointer. ----
 
+/// Games, PCs and Settings always, Work between them while the selected PC offers it.
 #[test]
-fn the_destinations_read_home_pcs_settings_help() {
-    let names: Vec<&str> = DESTINATIONS.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ["Home", "PCs", "Settings", "Help"]);
-    let screens: Vec<Screen> = DESTINATIONS.iter().map(|(_, screen)| *screen).collect();
+fn the_destinations_are_games_work_pcs_and_settings() {
+    use super::chrome::Place;
+    let mut l = launcher(true, true);
+    assert_eq!(l.places(), [Place::Games, Place::Pcs, Place::Settings]);
+    l.work_offer = Some(1);
     assert_eq!(
-        screens,
-        [Screen::Home, Screen::Hosts, Screen::Settings, Screen::Help]
+        l.places(),
+        [Place::Games, Place::Work, Place::Pcs, Place::Settings]
     );
+    for (screen, place) in [
+        (Screen::Home, Some(Place::Games)),
+        (Screen::AllGames, Some(Place::Games)),
+        (Screen::Game { host: 1, app: 2 }, Some(Place::Games)),
+        (Screen::Apps(1), Some(Place::Games)),
+        (Screen::Hosts, Some(Place::Pcs)),
+        (Screen::HostDetails(1), Some(Place::Pcs)),
+        (Screen::Files(1), Some(Place::Pcs)),
+        (Screen::Settings, Some(Place::Settings)),
+        (Screen::HostSettings(1), Some(Place::Settings)),
+        (Screen::AppSettings(1), Some(Place::Settings)),
+        (Screen::Profiles, Some(Place::Settings)),
+        (Screen::About, Some(Place::Settings)),
+        (Screen::Help, None),
+    ] {
+        l.screen = screen;
+        assert_eq!(l.place(), place, "{screen:?}");
+    }
+    l.screen = Screen::Home;
+    l.work_host = Some(1);
+    assert_eq!(l.place(), Some(Place::Work));
 }
 
 /// L1 and R1 step through the destinations, round at the ends, and leave a dialog alone.
@@ -489,6 +560,7 @@ fn the_shoulders_step_through_the_destinations() {
         last_played: None,
         playtime_minutes: None,
         collections: Vec::new(),
+        update: None,
     };
     f.hosts.list[0].native.library = Some(Arc::new(Library {
         revision: "r1".into(),
@@ -507,9 +579,13 @@ fn the_shoulders_step_through_the_destinations() {
     step(&mut f, false);
     assert_eq!(f.l.screen, Screen::Home, "L1 back");
     step(&mut f, false);
-    assert_eq!(f.l.screen, Screen::Help, "L1 from Home goes round to Help");
+    assert_eq!(
+        f.l.screen,
+        Screen::Settings,
+        "L1 from Games goes round to Settings"
+    );
     step(&mut f, true);
-    assert_eq!(f.l.screen, Screen::Home, "R1 from Help goes round to Home");
+    assert_eq!(f.l.screen, Screen::Home, "R1 from Settings goes round");
     // Settings is left saved, as its button leaves it.
     step(&mut f, true);
     step(&mut f, true);
@@ -519,7 +595,7 @@ fn the_shoulders_step_through_the_destinations() {
             .iter()
             .any(|c| matches!(c, Command::SaveSettings))
     );
-    assert_eq!(f.l.screen, Screen::Help);
+    assert_eq!(f.l.screen, Screen::Home);
     // Over a dialog nothing moves.
     f.l.go(Screen::Home);
     pad_press(&mut f, Key::Escape);
@@ -596,7 +672,7 @@ fn settings_sections_follow_androids_order() {
     // The list beside the rows names the sections as Android's does, the simple ones first and the
     // rest in Android's order, then the open one heads the rows.
     let listed: [&str; 10] = [
-        "Recommended",
+        "Quick settings",
         "Controller",
         "Mouse & keyboard",
         "Audio",
@@ -604,7 +680,7 @@ fn settings_sections_follow_androids_order() {
         "Video",
         "Display & image",
         "Streaming",
-        "Advanced",
+        "Expert",
         "Debug",
     ];
     let titles: Vec<&str> = f
@@ -615,8 +691,10 @@ fn settings_sections_follow_androids_order() {
         .collect();
     assert_eq!(titles[..10], listed, "the list names the sections in order");
     assert_eq!(titles[10..], ["Video"], "and the chosen one is open");
-    // A narrow window lists them as chips above the rows, in the same order.
+    // A narrow window has the list on a page of its own, in the same order.
     f.size = vec2(800.0, 12000.0);
+    f.settle();
+    f.l.settings_view.page_open = false;
     f.settle();
     let titles: Vec<&str> = f
         .drawn
@@ -624,7 +702,7 @@ fn settings_sections_follow_androids_order() {
         .map(String::as_str)
         .filter(|t| SETTINGS_SECTIONS.contains(t))
         .collect();
-    assert_eq!(titles[..10], listed, "the chips name the sections in order");
+    assert_eq!(titles[..10], listed, "the page lists the sections in order");
 }
 
 /// Every button, switch, list and field on the main screens has a name for a screen reader.
@@ -779,7 +857,7 @@ fn settings_main_rows_are_androids_tiers() {
             && main_row("mouse_mode")
             && main_row("controllers")
             && main_row("controller_test")
-            && main_row("trigger_deadzone")
+            && main_row("disable_rumble")
             && main_row("open_on_start")
     );
     assert!(
@@ -789,11 +867,13 @@ fn settings_main_rows_are_androids_tiers() {
             && !main_row("pyrowave_pace")
     );
     assert!(
-        !main_row("codec")
+        main_row("codec")
             && !main_row("mobile_bitrate")
             && !main_row("keyboard_follows_text_fields")
             && !main_row("clipboard_sync")
+            && !main_row("deadzone")
             && !main_row("stick_outer_deadzone")
+            && !main_row("trigger_deadzone")
             && !main_row("controller_motion")
             && !main_row("quick_resume")
             && !main_row("pin_lock")
@@ -826,9 +906,7 @@ fn settings_show_a_sections_main_rows_then_a_counted_fold() {
     for screen in [Screen::Settings, Screen::HostSettings(id)] {
         f.l.go(screen);
         for section in SETTINGS_SECTIONS {
-            if screen != Screen::Settings
-                && (section == "App" || section == "Recommended" || section == "Advanced")
-            {
+            if screen != Screen::Settings && (section == "App" || section == "Quick settings") {
                 continue;
             }
             f.l.settings_view.section = section;
@@ -918,24 +996,24 @@ fn resolution_and_frame_rate_offer_presets_and_custom_with_its_row() {
             f.settle();
         }
     };
-    click_text(&mut f, "Native (1920x1080)");
+    click_text(&mut f, "Native (1920 × 1080)");
     let mut offered: Vec<String> = f.drawn.clone();
-    wheel_over(&mut f, "Native (1920x1080)", -6.0);
+    wheel_over(&mut f, "Native (1920 × 1080)", -6.0);
     offered.extend(f.drawn.iter().cloned());
-    wheel_over(&mut f, "Native (1920x1080)", -1000.0);
+    wheel_over(&mut f, "Native (1920 × 1080)", -1000.0);
     offered.extend(f.drawn.iter().cloned());
     assert!(
-        offered.contains(&"Native 75% (1440x810)".to_owned()),
+        offered.contains(&"Native 75% (1440 × 810)".to_owned()),
         "75% native is offered: {offered:?}"
     );
     assert!(
-        offered.contains(&"Native 50% (960x540)".to_owned()),
+        offered.contains(&"Native 50% (960 × 540)".to_owned()),
         "50% native is offered: {offered:?}"
     );
     for (w, h) in RESOLUTIONS {
         assert!(
-            offered.contains(&format!("{w}x{h}")),
-            "{w}x{h} is offered: {offered:?}"
+            offered.contains(&format!("{w} × {h}")),
+            "{w} × {h} is offered: {offered:?}"
         );
     }
     click_text(&mut f, "Custom…");
@@ -945,24 +1023,24 @@ fn resolution_and_frame_rate_offer_presets_and_custom_with_its_row() {
         "Custom starts from the native size"
     );
     assert!(
-        shows(&f, "Custom (1920x1080)") && shows(&f, "Custom resolution"),
+        shows(&f, "Custom (1920 × 1080)") && shows(&f, "Custom resolution"),
         "{:?}",
         f.drawn
     );
     // A preset hides the row; a saved size off the menu is Custom with its row.
-    click_text(&mut f, "Custom (1920x1080)");
-    wheel_over(&mut f, "Custom (1920x1080)", -1000.0);
-    click_text(&mut f, "5120x1440");
+    click_text(&mut f, "Custom (1920 × 1080)");
+    wheel_over(&mut f, "Custom (1920 × 1080)", -1000.0);
+    click_text(&mut f, "5120 × 1440");
     assert_eq!((f.l.settings.width, f.l.settings.height), (5120, 1440));
     assert!(
-        shows(&f, "5120x1440") && !shows(&f, "Custom resolution"),
+        shows(&f, "5120 × 1440") && !shows(&f, "Custom resolution"),
         "{:?}",
         f.drawn
     );
     (f.l.settings.width, f.l.settings.height) = (1720, 720);
     f.settle();
     assert!(
-        shows(&f, "Custom (1720x720)") && shows(&f, "Custom resolution"),
+        shows(&f, "Custom (1720 × 720)") && shows(&f, "Custom resolution"),
         "{:?}",
         f.drawn
     );
@@ -1002,7 +1080,7 @@ fn resolution_and_frame_rate_offer_presets_and_custom_with_its_row() {
 #[test]
 fn only_an_iphone_duo_offers_its_own_size() {
     use crate::ui::safe_area::{Duo, MobileContext, set_mobile_context};
-    const LABEL: &str = "iPhone Duo (2670x1808)";
+    const LABEL: &str = "iPhone Duo (2670 × 1808)";
     for duo in [false, true] {
         let mut f = Frames::new(record("PC", true, false), Reach::Online);
         f.size = vec2(1280.0, 12000.0);
@@ -1014,7 +1092,7 @@ fn only_an_iphone_duo_offers_its_own_size() {
             },
         );
         video_settings(&mut f);
-        click_text(&mut f, "Native (1920x1080)");
+        click_text(&mut f, "Native (1920 × 1080)");
         assert_eq!(shows(&f, LABEL), duo, "{:?}", f.drawn);
         if duo {
             click_text(&mut f, LABEL);
@@ -1035,7 +1113,7 @@ fn only_an_iphone_duo_offers_its_own_size() {
             (f.l.settings.width, f.l.settings.height) = (2670, 1808);
             f.settle();
             assert!(
-                shows(&f, "Custom (2670x1808)") && shows(&f, "Custom resolution"),
+                shows(&f, "Custom (2670 × 1808)") && shows(&f, "Custom resolution"),
                 "{:?}",
                 f.drawn
             );
@@ -1048,18 +1126,21 @@ fn native_from_a_custom_size_is_native_again() {
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     f.size = vec2(1280.0, 12000.0);
     video_settings(&mut f);
-    for (pick, scale) in [("Native (1920x1080)", 100), ("Native 75% (1440x810)", 75)] {
+    for (pick, scale) in [
+        ("Native (1920 × 1080)", 100),
+        ("Native 75% (1440 × 810)", 75),
+    ] {
         (f.l.settings.width, f.l.settings.height) = (1720, 720);
         f.settle();
         assert!(
-            shows(&f, "Custom (1720x720)") && shows(&f, "Custom resolution"),
+            shows(&f, "Custom (1720 × 720)") && shows(&f, "Custom resolution"),
             "{:?}",
             f.drawn
         );
-        click_text(&mut f, "Custom (1720x720)");
+        click_text(&mut f, "Custom (1720 × 720)");
         click_text(&mut f, pick);
         f.settle();
-        // Not the Custom row's floor: drawn once more at 0x0, it clamped Native to 320x240 and
+        // Not the Custom row's floor: drawn once more at 0x0, it clamped Native to 320 × 240 and
         // kept that as a custom size.
         assert_eq!(
             (
@@ -1247,7 +1328,7 @@ fn the_usbipd_notice_gives_devices_back_only_when_asked() {
     );
 }
 
-/// A Home whose saved Lowest latency may only be the old default, with the question open.
+/// A Home whose saved Low latency may only be the old default, with the question open.
 fn asked_about_balanced() -> Frames {
     let mut f = Frames::new(record("Desk", true, false), Reach::Online);
     f.l.go(Screen::Home);
@@ -1266,7 +1347,7 @@ fn the_question_about_balanced_has_two_answers_and_never_returns() {
     use crate::config::FramePacing;
     for (button, pacing) in [
         ("Use Balanced", FramePacing::Balanced),
-        ("Keep Lowest latency", FramePacing::Latency),
+        ("Keep Low latency", FramePacing::Latency),
     ] {
         let mut f = asked_about_balanced();
         let place = f
@@ -1287,7 +1368,7 @@ fn the_question_about_balanced_has_two_answers_and_never_returns() {
 }
 
 /// VRR and V-Sync off win over the pacing, so nobody is asked while one of them decides; a stream
-/// that Lowest latency paced shows that VRR does not.
+/// that Low latency paced shows that VRR does not.
 #[test]
 fn the_question_about_balanced_waits_until_the_answer_changes_something() {
     let mut f = asked_about_balanced();
@@ -1444,6 +1525,7 @@ fn a_question_about_another_devices_game_says_what_happens_there() {
         app: "Celeste".into(),
         running: "Hades".into(),
         played_on,
+        can_pause: false,
     };
     let text = drawn(&mut f, replace(Some("TV".into())));
     assert!(
@@ -1452,4 +1534,46 @@ fn a_question_about_another_devices_game_says_what_happens_there() {
     );
     let text = drawn(&mut f, replace(None));
     assert!(!text.contains("That stream ends"), "{text}");
+}
+
+#[test]
+fn keeping_another_game_open_requires_a_separate_explicit_answer() {
+    let mut f = every_state()
+        .into_iter()
+        .find(|s| s.name == "paired")
+        .unwrap()
+        .frames();
+    for (can_pause, action) in [
+        (false, "Cancel"),
+        (true, "Cancel"),
+        (true, "Pause and play"),
+        (true, "Quit game"),
+    ] {
+        f.l.ask(Dialog::ConfirmReplace {
+            app: "Next".into(),
+            running: "Current".into(),
+            played_on: Some("Phone".into()),
+            can_pause,
+        });
+        f.settle();
+        assert_eq!(shows(&f, "Pause and play"), can_pause);
+        assert!(shows(&f, "Quit game"));
+        assert!(f.drawn.join(" ").contains("Phone"));
+        let commands = if action == "Cancel" {
+            f.press(Key::Enter)
+        } else {
+            click_in_dialog(&mut f, action)
+        };
+        assert_eq!(
+            commands.iter().any(|c| matches!(c, Command::PauseAndPlay)),
+            action == "Pause and play"
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .any(|c| matches!(c, Command::ConfirmReplace)),
+            action == "Quit game"
+        );
+        assert!(f.no_dialog());
+    }
 }

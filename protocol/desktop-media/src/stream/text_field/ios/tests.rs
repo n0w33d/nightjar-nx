@@ -44,7 +44,7 @@ fn autofocus_elsewhere_waits_for_a_real_tap_and_dismissal_keeps_host_focus() {
     let mut f = TextField::default();
     let mut n = field(1, 48000, 62000);
     tap(&mut f, (0.95, 0.85));
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     assert!(!f.is_focused(), "Run took focus after an unrelated tap");
     tap(&mut f, (0.5, 0.85));
     assert!(f.is_focused());
@@ -57,7 +57,7 @@ fn autofocus_elsewhere_waits_for_a_real_tap_and_dismissal_keeps_host_focus() {
     );
     n.kind = NoticeKind::Update;
     n.serial += 1;
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     assert!(!f.is_focused());
     tap(&mut f, (0.5, 0.85));
     assert!(f.is_focused());
@@ -68,14 +68,74 @@ fn autofocus_elsewhere_waits_for_a_real_tap_and_dismissal_keeps_host_focus() {
     tap(&mut f, (0.5, 0.3));
     assert!(!f.is_focused() && f.held(false).is_none());
     n.serial += 1;
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     assert!(!f.is_focused(), "stale field update after tapping X");
     n.serial += 1;
     n.rect = field(0, 12000, 24000).rect;
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     assert!(f.is_focused(), "same tap focused another field");
     f.sync_ios(true, true, false, true);
     assert!(!f.is_focused(), "physical keyboard");
+}
+
+/// A window dragged with its field focused (Rubylight#338): the PC tells the new place as soon as
+/// it hears of the tap there, and later when nobody taps.
+#[test]
+fn a_field_tapped_after_a_drag_opens_once_its_new_place_comes() {
+    for (answer, opens) in [(Some(40), true), (Some(600), false), (None, false)] {
+        let mut f = TextField::default();
+        f.notice_ios(&field(1, 12000, 16000), true, true, false);
+        f.finger_down((0.5, 0.1), VideoViewport::default(), TouchMode::MultiTouch);
+        f.finger_up(false);
+        assert!(!f.is_focused(), "a drag");
+        if let Some(after) = answer {
+            tap(&mut f, (0.5, 0.65));
+            assert!(!f.is_focused(), "the field is elsewhere, as far as known");
+            f.ios.tap.as_mut().unwrap().0 -= Duration::from_millis(after);
+        }
+        let mut moved = field(2, 41000, 45000);
+        moved.kind = NoticeKind::Update;
+        f.notice_ios(&moved, true, true, false);
+        assert_eq!(f.is_focused(), opens, "{answer:?} ms after the tap");
+        // Whatever came before, a tap at the place the PC told last opens it.
+        tap(&mut f, (0.5, 0.65));
+        assert!(f.is_focused());
+    }
+}
+
+/// An editor taller than the room above the keyboard, dragged a little: the tap already hits the
+/// place known before, and the new place the PC tells for it must not lose the tapped line.
+#[test]
+fn a_tap_in_a_tall_editor_that_moved_keeps_its_line() {
+    let caret = |top, kind, late| {
+        let mut f = TextField::default();
+        f.notice_ios(&field(1, 6000, 60000), true, true, false);
+        tap(&mut f, (0.5, 0.8));
+        f.started = f.focused;
+        if late {
+            f.ios.caret.as_mut().unwrap().1 -= ASKED;
+        }
+        let mut moved = field(2, top, 62000);
+        moved.kind = kind;
+        f.notice_ios(&moved, true, true, false);
+        f.pan_target(200.0).unwrap().caret
+    };
+    assert_eq!(caret(8000, NoticeKind::Update, false), Some(0.8));
+    assert_eq!(caret(56000, NoticeKind::Update, false), None, "below it");
+    assert_eq!(caret(8000, NoticeKind::Raise, false), None, "another field");
+    assert_eq!(caret(8000, NoticeKind::Update, true), None, "moved later");
+}
+
+/// The search of the PC's console: a tap on its button moves the focus into a new field, which
+/// has to be under the finger to count as tapped.
+#[test]
+fn a_search_opens_the_keyboard_only_in_the_place_of_its_button() {
+    for (top, opens) in [(6000, true), (30000, false)] {
+        let mut f = TextField::default();
+        tap(&mut f, (0.3, 0.1));
+        f.notice_ios(&field(1, top, top + 2000), true, true, false);
+        assert_eq!(f.is_focused(), opens, "a field from {top}");
+    }
 }
 
 #[test]
@@ -83,13 +143,13 @@ fn lower_retires_focus_and_stale_notices_cannot_restore_it() {
     let mut f = TextField::default();
     let mut n = field(u32::MAX, 14000, 26000);
     tap(&mut f, (0.5, 0.3));
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     f.started = f.focused;
     assert!(f.pan_target(200.0).is_some());
     n.kind = NoticeKind::Lower;
     n.serial = 0;
-    f.notice_ios(&n, true, true);
-    f.notice_ios(&field(u32::MAX, 14000, 26000), true, true);
+    f.notice_ios(&n, true, true, false);
+    f.notice_ios(&field(u32::MAX, 14000, 26000), true, true, false);
     tap(&mut f, (0.5, 0.3));
     assert!(!f.is_focused() && f.held(false).is_none());
     assert!(f.pan_target(200.0).is_none());
@@ -100,14 +160,14 @@ fn an_outside_release_cancels_even_a_search_hold_that_started_mid_tap() {
     let mut f = TextField::default();
     let mut n = field(1, 42000, 61000);
     n.input_type = InputType::Search;
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     tap(&mut f, (0.5, 0.8));
     f.started = f.focused;
     let before = f.pan_target(200.0);
     f.finger_down((0.5, 0.2), VideoViewport::default(), TouchMode::Direct);
     n.kind = NoticeKind::Lower;
     n.serial += 1;
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     assert!(f.held(false).is_some() && f.pan_target(200.0) == before);
     f.finger_up(true);
     assert!(f.held(false).is_none() && f.pan_target(200.0).is_none());
@@ -117,7 +177,7 @@ fn an_outside_release_cancels_even_a_search_hold_that_started_mid_tap() {
 fn legacy_duo_waits_for_a_tap_and_only_holds_start_search() {
     let mut f = TextField::default();
     let mut n = notice(NoticeKind::Raise, InputType::Search);
-    f.notice_ios(&n, true, false);
+    f.notice_ios(&n, true, false, false);
     assert!(!f.is_focused());
     tap(&mut f, (0.5, 0.5));
     f.settle();
@@ -128,11 +188,11 @@ fn legacy_duo_waits_for_a_tap_and_only_holds_start_search() {
     f.started = f.focused;
     n.kind = NoticeKind::Lower;
     n.serial += 1;
-    f.notice_ios(&n, true, false);
+    f.notice_ios(&n, true, false, false);
     assert!(f.held(false).is_some());
     n.kind = NoticeKind::Raise;
     n.serial += 1;
-    f.notice_ios(&n, true, false);
+    f.notice_ios(&n, true, false, false);
     assert!(f.is_focused());
     f.put_away();
     tap(&mut f, (0.5, 0.5));
@@ -181,7 +241,7 @@ fn letterbox_drags_cancellations_and_pinches_do_not_request_a_keyboard() {
     event(SDL_EVENT_FINGER_UP, 2, 0.3);
     event(SDL_EVENT_FINGER_UP, 1, 0.3);
     assert!(f.ios.tap.is_none());
-    f.notice_ios(&field(1, 0, 18000), false, true);
+    f.notice_ios(&field(1, 0, 18000), false, true, false);
     f.finger_down((0.5, 0.1), vp, TouchMode::Direct);
     f.finger_up(true);
     assert!(!f.is_focused(), "a letterbox tap is not a tap at y=0");
@@ -197,7 +257,7 @@ fn trackpad_reopens_only_after_a_single_click_from_the_touch_engine() {
     let vp = VideoViewport::default();
     for (count, duration, clicks) in [(1, 300, false), (3, 80, false), (1, 80, true)] {
         let mut f = TextField::default();
-        f.notice_ios(&field(1, 10000, 30000), false, true);
+        f.notice_ios(&field(1, 10000, 30000), false, true, false);
         let mut sm = TouchStateMachine::default();
         let mut actions = Vec::new();
         for id in 1..=count {
@@ -229,7 +289,7 @@ fn legacy_duo_accepts_a_native_mouse_or_pen_click_without_a_synthetic_finger() {
     for kind in [SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP] {
         f.relative_mouse(kind, SDL_MouseID(7), (0, 0));
     }
-    f.notice_ios(&n, true, false);
+    f.notice_ios(&n, true, false, false);
     assert!(f.is_focused());
     f.put_away();
     let rect = SDL_FRect {
@@ -255,7 +315,7 @@ fn captured_click_accepts_a_raise_and_reopens_a_dismissed_field_but_ignores_drag
         f.relative_mouse(SDL_EVENT_MOUSE_BUTTON_UP, mouse, end);
     };
     click(&mut f, (10, 0), (10, 0));
-    f.notice_ios(&field(1, 10000, 30000), false, true);
+    f.notice_ios(&field(1, 10000, 30000), false, true, false);
     assert!(f.is_focused());
     f.put_away();
     // Both the SDL filter and the main loop can deliver relative motion.
@@ -273,7 +333,7 @@ fn captured_click_accepts_a_raise_and_reopens_a_dismissed_field_but_ignores_drag
 fn docked_keyboard_shifts_only_the_covered_field_and_tracks_updates() {
     let mut f = TextField::default();
     let mut n = field(1, 50000, 60000);
-    f.notice_ios(&n, false, true);
+    f.notice_ios(&n, false, true, false);
     tap(&mut f, (0.5, 0.85));
     f.started = f.focused;
     let base = SDL_FRect {
@@ -291,7 +351,7 @@ fn docked_keyboard_shifts_only_the_covered_field_and_tracks_updates() {
     n.kind = NoticeKind::Update;
     n.serial += 1;
     n.rect = field(0, 5000, 14000).rect;
-    f.notice_ios(&n, false, true);
+    f.notice_ios(&n, false, true, false);
     dst = base;
     f.pan_target(200.0)
         .unwrap()
@@ -375,7 +435,7 @@ fn manual_reopen_keeps_password_properties_until_the_host_lowers() {
     let mut n = field(1, 12000, 24000);
     n.input_type = InputType::Password;
     n.sensitive = true;
-    f.notice_ios(&n, false, true);
+    f.notice_ios(&n, false, true, false);
     tap(&mut f, (0.5, 0.3));
     f.put_away();
     f.focus_manual();
@@ -383,7 +443,7 @@ fn manual_reopen_keeps_password_properties_until_the_host_lowers() {
     assert!(secure(f.focused.unwrap()));
     n.kind = NoticeKind::Lower;
     n.serial += 1;
-    f.notice_ios(&n, false, true);
+    f.notice_ios(&n, false, true, false);
     f.focus_manual();
     assert!(!secure(f.focused.unwrap()));
 }
@@ -392,7 +452,7 @@ fn manual_reopen_keeps_password_properties_until_the_host_lowers() {
 fn ipad_hide_stops_owned_input_but_keeps_the_same_field_available() {
     let mut f = TextField::default();
     let mut n = field(1, 12000, 24000);
-    f.notice_ios(&n, false, true);
+    f.notice_ios(&n, false, true, false);
     tap(&mut f, (0.5, 0.3));
     f.started = f.focused;
     f.sync_ios(true, true, false, false);
@@ -405,14 +465,14 @@ fn ipad_hide_stops_owned_input_but_keeps_the_same_field_available() {
     f.started = None;
     n.serial += 1;
     n.kind = NoticeKind::Update;
-    f.notice_ios(&n, false, true);
+    f.notice_ios(&n, false, true, false);
     assert!(!f.is_focused());
     tap(&mut f, (0.5, 0.3));
     assert!(f.is_focused());
 
     n.serial += 1;
     n.input_type = InputType::Password;
-    f.notice_ios(&n, true, true);
+    f.notice_ios(&n, true, true, false);
     f.closing = Some(Closing::new(Instant::now()));
     f.sync_ios(false, false, false, false);
     assert!(f.closing.is_some() && secure(f.focused.unwrap()));
@@ -421,7 +481,7 @@ fn ipad_hide_stops_owned_input_but_keeps_the_same_field_available() {
 #[test]
 fn a_keyboard_reported_hidden_stays_while_its_field_is_edited() {
     let mut f = TextField::default();
-    f.notice_ios(&field(1, 12000, 24000), false, true);
+    f.notice_ios(&field(1, 12000, 24000), false, true, false);
     tap(&mut f, (0.5, 0.3));
     f.started = f.focused;
     // The didHide of the keyboard before this one, or of one taken off its dock.
@@ -439,7 +499,7 @@ fn settling_without_a_field_leaves_the_full_window_for_a_first_raise() {
         tap(&mut f, (0.5, 0.3));
         f.ios.tap.as_mut().unwrap().0 -= Duration::from_millis(age);
         f.settle();
-        f.notice_ios(&field(1, 12000, 24000), false, true);
+        f.notice_ios(&field(1, 12000, 24000), false, true, false);
         assert_eq!(f.is_focused(), age == 400);
     }
 }
@@ -464,7 +524,7 @@ fn pencil_and_absolute_clicks_use_the_panned_picture_and_reject_drags() {
     let mouse = SDL_MouseID(1);
     f.pen(SDL_EVENT_PEN_DOWN, pen, (600.0, 500.0), rect, (1200, 1000));
     f.pen(SDL_EVENT_PEN_UP, pen, (600.0, 500.0), rect, (1200, 1000));
-    f.notice_ios(&field(1, 48000, 56000), false, true);
+    f.notice_ios(&field(1, 48000, 56000), false, true, false);
     assert!(f.is_focused());
     f.put_away();
     f.pen(SDL_EVENT_PEN_DOWN, pen, (600.0, 500.0), rect, (1200, 1000));
@@ -490,4 +550,22 @@ fn pencil_and_absolute_clicks_use_the_panned_picture_and_reject_drags() {
         map.window_point(map.local(300.0, 250.0).unwrap()),
         (300.0, 250.0)
     );
+}
+
+/// An older PC says nothing of where the field is, so its field opens the keyboard by itself, but
+/// not over a game, nor late.
+#[test]
+fn a_field_of_an_older_pc_opens_no_keyboard_while_a_controller_plays() {
+    let mut f = TextField::default();
+    let mut n = notice(NoticeKind::Raise, InputType::Text);
+    f.notice_ios(&n, false, false, true);
+    n.kind = NoticeKind::Update;
+    n.serial += 1;
+    f.notice_ios(&n, false, false, false);
+    assert!(!f.is_focused(), "the same field after the game");
+
+    let mut f = TextField::default();
+    n.kind = NoticeKind::Raise;
+    f.notice_ios(&n, false, false, false);
+    assert!(f.is_focused());
 }

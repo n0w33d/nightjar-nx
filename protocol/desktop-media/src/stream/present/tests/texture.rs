@@ -2,6 +2,8 @@
 
 use super::super::*;
 use super::{decoded, frame, holding};
+// Quitting SDL video destroys every renderer, including those made on a surface without a window.
+use crate::sdl::TEST_LOCK;
 
 #[test]
 fn a_packed_picture_on_the_other_path_than_the_made_reconstruction_rebuilds_it() {
@@ -446,6 +448,98 @@ fn a_videotoolbox_picture_without_a_peak_is_tone_mapped_on_an_output_without_hdr
     );
 }
 
+/// The two rules for a peak together: a picture's own (HDR10+) comes first, then the one the
+/// stream names, then on an output without HDR the 1000 nits taken where it names none. A picture
+/// that lost its own never leaves the output without a tone map.
+#[test]
+fn a_picture_that_loses_its_own_peak_falls_back_as_one_that_never_had_one() {
+    use crate::stream::packed444::tone;
+    let named = |nits| {
+        Some(nightjar_core::control::HdrMetadata {
+            max_content_light_level: nits,
+            ..Default::default()
+        })
+    };
+    assert_eq!(stream_peak(false, 2.5, None), Some(1000.0));
+    assert_eq!(stream_peak(false, 2.5, named(0)), Some(1000.0));
+    assert_eq!(stream_peak(false, 2.5, named(600)), Some(600.0));
+    assert_eq!(stream_peak(true, 2.5, named(600)), Some(600.0));
+    assert_eq!(stream_peak(true, 2.5, None), None, "HDR output shows it");
+    // Packed 4:4:4 on an SDR output, in the shader: SDL's texture never maps it again.
+    let packed = |own, peak, nits| tone::plan(own, peak, stream_peak(false, 1.0, named(nits)));
+    assert_eq!(packed(true, Some(400.0), 0), (Some(400.0), Some(1.0)));
+    assert_eq!(packed(true, None, 0), (Some(1000.0), Some(1.0)));
+    assert_eq!(packed(true, None, 600), (Some(600.0), Some(1.0)));
+    // One without HDR10+ stays with SDL, whose texture gets the same 1000 nits.
+    assert_eq!(packed(false, None, 0), (None, None));
+    assert_eq!(unnamed_headroom(false, 1.0, named(0)), Some(12.5));
+}
+
+/// The same in SDL's textures, through `ensure`: Linux and macOS, whose patched SDL follows a
+/// picture's peak. The software renderer stands in for one with the patch.
+// Linux and macOS (unix): Windows has its own draw pass.
+#[cfg(unix)]
+#[test]
+fn sdls_texture_takes_the_pictures_peak_then_the_streams_then_the_unnamed_one() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: SDL calls on a surface and renderer made and used on this thread.
+    unsafe {
+        let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
+        assert!(!surface.is_null(), "{}", crate::sdl::error());
+        let renderer = SDL_CreateSoftwareRenderer(surface);
+        assert!(!renderer.is_null(), "{}", crate::sdl::error());
+        SDL_SetBooleanProperty(
+            SDL_GetRendererProperties(renderer),
+            c"SDL.renderer.texture_headroom_follows".as_ptr(),
+            true,
+        );
+        let mut video = VideoTexture {
+            hdr_mode: Some(true),
+            hdr_frame: true,
+            ..Default::default()
+        };
+        let headroom = |video: &mut VideoTexture, hdr10_plus| {
+            video.followed.peaks.hdr10_plus = hdr10_plus;
+            assert!(
+                video.ensure(
+                    renderer,
+                    SDL_PIXELFORMAT_RGBA64_FLOAT,
+                    64,
+                    64,
+                    SDL_COLORSPACE_SRGB_LINEAR,
+                    1.0,
+                ),
+                "{:?}",
+                video.failure
+            );
+            SDL_GetFloatProperty(
+                SDL_GetTextureProperties(video.texture),
+                SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                0.0,
+            )
+        };
+        assert_eq!(headroom(&mut video, None), 12.5, "nothing named");
+        let made = video.texture;
+        assert_eq!(headroom(&mut video, Some(400.0)), 5.0, "the picture's own");
+        assert_eq!(headroom(&mut video, Some(200.0)), 2.5, "the next scene");
+        assert_eq!(headroom(&mut video, None), 12.5, "lost again");
+        assert_eq!(video.texture, made, "one texture for all of them");
+        video.hdr_metadata = Some(nightjar_core::control::HdrMetadata {
+            max_content_light_level: 600,
+            ..Default::default()
+        });
+        assert_eq!(
+            headroom(&mut video, Some(400.0)),
+            5.0,
+            "before the stream's"
+        );
+        assert_eq!(headroom(&mut video, None), 7.5, "the stream's");
+        video.destroy();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroySurface(surface);
+    }
+}
+
 /// Packed 4:4:4 is drawn straight into the window only where nothing has to be tone mapped. A
 /// stream that named no peak counted as fitting everywhere, and was cut off at SDR white.
 #[test]
@@ -470,6 +564,7 @@ fn packed_hdr_without_a_peak_is_not_drawn_straight_into_an_output_without_hdr() 
 /// here once, and the stream ended although the notice says that it goes on in SDR.
 #[test]
 fn an_hdr10_plane_picture_is_drawn_on_an_output_without_hdr() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
@@ -517,6 +612,7 @@ fn an_hdr10_plane_picture_is_drawn_on_an_output_without_hdr() {
 /// white was cut off instead of tone mapped.
 #[test]
 fn an_hdr10_picture_without_a_peak_is_tone_mapped_on_an_output_without_hdr() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
@@ -1298,6 +1394,7 @@ fn a_new_texture_drops_the_crop() {
 fn an_uploaded_padded_picture_is_shown_without_its_padding() {
     // A real decoded 256x256 picture through `upload` on a software renderer (no window), as a
     // 248x248 stream's picture with its padding.
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(256, 256, SDL_PIXELFORMAT_RGBA32);
@@ -1627,4 +1724,39 @@ fn a_duo_draws_a_picture_of_the_screens_size_pixel_for_pixel_and_fits_every_othe
     // The size the Resolution list offers on Duo: as wide as the screen, bars above and below only.
     let r = viewport((2670, 1808), inner, on((2670, 1808), inner), false);
     assert_eq!((r.x, r.y, r.w, r.h), (0.0, 35.0, 2670.0, 1808.0));
+}
+
+#[test]
+fn explicit_sdr_survives_hdr_negotiation_in_the_plane_shader() {
+    for trc in [0, 1, 2, 14, 16, 18] {
+        let info = FrameInfo {
+            kind: media::FRAME_YUV420P10,
+            ..frame(trc, 9, 1)
+        };
+        let hdr = picture_hdr(None, true, trc);
+        let params = planar_parameters(
+            &info,
+            media::PlanarLayout::of(&info).unwrap(),
+            hdr,
+            80.0,
+            1.0,
+        );
+        assert_eq!(params[6] & 2 != 0, !matches!(trc, 1 | 14));
+        assert_eq!(params[6] & 128 != 0, trc == 18);
+        assert!(picture_hdr(Some(true), false, trc));
+        assert!(!picture_hdr(Some(false), true, trc));
+        #[cfg(windows)]
+        {
+            let video = VideoTexture {
+                format: SDL_PIXELFORMAT_P010,
+                hdr_frame: hdr_pq_frame(hdr, &info),
+                hlg_frame: trc == 18,
+                ..VideoTexture::new(false, true)
+            };
+            assert_eq!(
+                video.transfer() == crate::stream::direct::Transfer::Sdr,
+                matches!(trc, 1 | 14)
+            );
+        }
+    }
 }

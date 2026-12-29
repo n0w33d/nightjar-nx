@@ -1,13 +1,13 @@
 name: Release
+# rc.yml looks for the dry run by this name. A tag's run keeps GitHub's own.
+run-name: ${{ github.event_name == 'workflow_dispatch' && (inputs.refresh_repositories && 'Refresh the feeds' || inputs.dry_run && 'Release dry run') || '' }}
 
-# A pushed v* tag builds the signed release APKs and bundle, the LG webOS .ipk, the sideloadable
-# iOS/iPadOS .ipa (arm64), and the desktop client
-# (Windows zip and installer for x86_64 and ARM64; Linux tar.gz, .deb, .rpm, AppImage and Flatpak for x86_64 and aarch64;
-# macOS universal .dmg for Apple Silicon and Intel) and attaches them to the
-# GitHub release for that tag
-# (created here when it does not exist yet). The desktop, webOS, iOS and signed Android jobs run
-# side by side, and the release job publishes only once all of them passed, so a tag publishes
-# everything or nothing.
+# A pushed v* tag builds the signed release APKs and bundle, the LG webOS .ipk and the desktop client
+# (Windows zip and installer for x86_64 and ARM64; Linux tar.gz, .deb, .rpm, AppImage and Flatpak for x86_64 and aarch64)
+# and attaches them to the GitHub release for that tag
+# (created here when it does not exist yet). The desktop, webOS and signed Android jobs run
+# side by side, and the release job publishes only once all of them passed. Nothing here waits for a
+# Mac: the macOS, iOS and Apple TV packages follow into the same release from release-apple.yml.
 # Main's own CI (android.yml) already tested the commit: tag a commit whose
 # main run is green. rc.yml runs this for every green main run with a release candidate tag. The signing key and passwords are repository secrets,
 # see "Releasing from CI" in docs/building.md.
@@ -16,8 +16,6 @@ name: Release
 # publishing; this is the first step before a real tag. When a stable vX.Y.Z tag is pushed
 # on that exact commit and its verified dry-run artifacts and provenance are still intact,
 # the tag run promotes those exact verified binaries instead of rebuilding from scratch.
-# When GitHub has no Mac to build on, a dry run with without_apple leaves out the Apple packages
-# and only those, and says so in its provenance. The tag then releases without them.
 
 on:
   push:
@@ -29,15 +27,7 @@ on:
         type: boolean
         default: true
       refresh_repositories:
-        description: Only refresh the webOS, Flatpak and Homebrew feeds from the latest public stable release (main only)
-        type: boolean
-        default: false
-      allow_incomplete:
-        description: Allow publishing a stable release even if a continue-on-error platform (macOS universal, iOS) is missing
-        type: boolean
-        default: false
-      without_apple:
-        description: Dry run on main without the Mac, iPhone/iPad and Apple TV packages; its tag releases without them, add-apple-files.yml adds them later
+        description: Only refresh the webOS and Flatpak feeds from the latest public stable release (main only)
         type: boolean
         default: false
 
@@ -45,8 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  # A dry run without the Apple packages must not wait behind one that waits for a Mac.
-  group: release-${{ github.ref }}${{ inputs.without_apple && '-without-apple' || '' }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -71,7 +60,6 @@ jobs:
       version_code: ${{ steps.version.outputs.version_code }}
       promote_run: ${{ steps.promote.outputs.run_id }}
       promote_windows_signed: ${{ steps.promote.outputs.windows_signed }}
-      promote_without_apple: ${{ steps.promote.outputs.without_apple }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -81,11 +69,6 @@ jobs:
             RELEASE_NOTES.md
             scripts/extract_release_notes.py
           sparse-checkout-cone-mode: false
-      - name: Refuse without_apple outside a dry run on main
-        if: ${{ inputs.without_apple && !(inputs.dry_run && github.ref == 'refs/heads/main') }}
-        run: |
-          echo "::error::without_apple is only for a dry run on main; the tag then promotes that run"
-          exit 1
       - name: Check the tag against the app version
         id: version
         run: |
@@ -120,7 +103,7 @@ jobs:
           from pathlib import Path
 
           sys.path.insert(0, "scripts")
-          from extract_release_notes import extract_section
+          from extract_release_notes import extract_section, section_problems
 
           def has_text(section):
               # Comments, headings and empty bullets alone are a skeleton, not notes.
@@ -129,13 +112,17 @@ jobs:
 
           version = os.environ["VERSION"]
           notes = Path("RELEASE_NOTES.md")
-          if not (notes.is_file() and has_text(extract_section(notes.read_text(encoding="utf-8"), version))):
-              message = (f"RELEASE_NOTES.md has no text for {version}; "
-                         f"add a '## New in {version}' section before tagging v{version}")
-              if os.environ["PUBLISH"] == "true":
-                  print(f"::error::{message}")
-                  raise SystemExit(1)
-              print(f"::warning::{message}")
+          section = extract_section(notes.read_text(encoding="utf-8"), version) if notes.is_file() else None
+          if has_text(section):
+              problems = [f"RELEASE_NOTES.md, {version}: {problem}" for problem in section_problems(section)]
+          else:
+              problems = [f"RELEASE_NOTES.md has no text for {version}; "
+                          f"add a '## New in {version}' section before tagging v{version}"]
+          publish = os.environ["PUBLISH"] == "true"
+          for problem in problems:
+              print(f"::{'error' if publish else 'warning'}::{problem}")
+          if problems and publish:
+              raise SystemExit(1)
           PY
       - name: Check for a verified dry-run build to promote
         id: promote
@@ -169,11 +156,10 @@ jobs:
           expected_windows_signed = os.environ.get("EXPECTED_WINDOWS_SIGNED") == "true"
           expected_cert = os.environ["EXPECTED_CERT_SHA256"]
 
-          def emit(run_id="", windows_signed="", without_apple=False):
+          def emit(run_id="", windows_signed=""):
               with open(out_path, "a", encoding="utf-8") as fh:
                   fh.write(f"run_id={run_id}\n")
                   fh.write(f"windows_signed={windows_signed}\n")
-                  fh.write(f"without_apple={'true' if without_apple else 'false'}\n")
 
           def notice(msg):
               print(f"::notice::{msg}")
@@ -191,14 +177,18 @@ jobs:
                   f"nightjar-desktop-{version}-x86_64.AppImage",
                   f"nightjar-desktop-{version}-x86_64.flatpak",
               },
+              "desktop-linux-aarch64": {
+                  f"nightjar-desktop-{version}-linux-aarch64.tar.gz",
+                  f"nightjar-desktop-{version}-linux-aarch64.deb",
+                  f"nightjar-desktop-{version}-linux-aarch64.rpm",
+                  f"nightjar-desktop-{version}-aarch64.AppImage",
+                  f"nightjar-desktop-{version}-aarch64.flatpak",
+              },
               "windows-release": {
                   f"nightjar-desktop-{version}-windows-x86_64.zip",
                   f"nightjar-desktop-{version}-windows-x86_64-setup.exe",
                   f"nightjar-desktop-{version}-windows-arm64.zip",
                   f"nightjar-desktop-{version}-windows-arm64-setup.exe",
-              },
-              "desktop-macos-universal": {
-                  f"nightjar-desktop-{version}-macos-universal.dmg",
               },
               "android-release": {
                   f"nightjar-{version}.apk",
@@ -207,35 +197,19 @@ jobs:
                   f"nightjar-{version}-mapping.txt",
                   f"nightjar-{version}-play-mapping.txt",
                   f"nightjar-{version}-native-debug-symbols.zip",
+                  "nightjar-network-sdk-sources.tar.gz",
               },
               "webos-release": {
                   f"com.butterpollo.nightjar_{version}_arm.ipk",
               },
-              "ios-release": {
-                  f"nightjar-ios-{version}-arm64.ipa",
-              },
           }
           optional_files = {
-              "webos44-release": {
-                  f"com.butterpollo.nightjar_{version}_arm-webos44.ipk",
-              },
-              "tvos-release": {
-                  f"nightjar-tvos-{version}-arm64.ipa",
-              },
               "decky-release": {
                   "nightjar-decky.zip",
               },
-              "desktop-linux-aarch64": {
-                  f"nightjar-desktop-{version}-linux-aarch64.tar.gz",
-                  f"nightjar-desktop-{version}-linux-aarch64.deb",
-                  f"nightjar-desktop-{version}-linux-aarch64.rpm",
-                  f"nightjar-desktop-{version}-aarch64.AppImage",
-                  f"nightjar-desktop-{version}-aarch64.flatpak",
-              },
           }
           all_known_files = {**required_files, **optional_files}
-          # Only a dry run started with without_apple may lack these, and then it has none of them.
-          apple_artifacts = {"desktop-macos-universal", "ios-release", "tvos-release"}
+          required_artifacts = ["release-provenance", *required_files.keys()]
           sha256_re = re.compile(r"^[0-9a-f]{64}$")
           min_expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
 
@@ -259,10 +233,9 @@ jobs:
                       by_name.setdefault(art["name"], []).append(art)
               return by_name
 
-          def validate_candidate(run_id, without_apple):
+          def validate_candidate(run_id):
               by_name = check_artifacts(run_id)
-              required = [name for name in required_files if not (without_apple and name in apple_artifacts)]
-              for art_name in ["release-provenance", *required]:
+              for art_name in required_artifacts:
                   matches = by_name.get(art_name, [])
                   if len(matches) != 1:
                       return f"artifact {art_name} count={len(matches)} (missing, expired, expiring soon, or duplicated)"
@@ -309,11 +282,7 @@ jobs:
               prov_artifacts = prov.get("artifacts")
               if not isinstance(prov_artifacts, dict):
                   return "provenance missing artifacts map"
-              if prov.get("without_apple", False) is not without_apple:
-                  return f"provenance without_apple={prov.get('without_apple')!r} != {without_apple!r}"
-              if without_apple and apple_artifacts & prov_artifacts.keys():
-                  return "provenance lists Apple packages in a build without them"
-              for art_name in required:
+              for art_name in required_files:
                   if art_name not in prov_artifacts:
                       return f"provenance missing required artifact {art_name}"
               for art_name, entries in prov_artifacts.items():
@@ -362,18 +331,15 @@ jobs:
                   and r.get("headBranch") == "main"
                   and r.get("headSha") == head_sha
               ]
-              # A dry run with every package goes first, however old it is.
-              for without_apple in (False, True):
-                  kind = "without the Apple packages" if without_apple else "with every package"
-                  for run in candidates:
-                      run_id = run["databaseId"]
-                      reason = validate_candidate(run_id, without_apple)
-                      if reason is None:
-                          win_signed = "true" if expected_windows_signed else "false"
-                          notice(f"Promoting verified dry-run #{run_id} for v{version} ({head_sha}) {kind}; skipping redundant builds.")
-                          emit(str(run_id), win_signed, without_apple)
-                          raise SystemExit(0)
-                      notice(f"Dry-run #{run_id} is not eligible for promotion {kind}: {reason}")
+              for run in candidates:
+                  run_id = run["databaseId"]
+                  reason = validate_candidate(run_id)
+                  if reason is None:
+                      win_signed = "true" if expected_windows_signed else "false"
+                      notice(f"Promoting verified dry-run #{run_id} for v{version} ({head_sha}); skipping redundant builds.")
+                      emit(str(run_id), win_signed)
+                      raise SystemExit(0)
+                  notice(f"Dry-run #{run_id} is not eligible for promotion: {reason}")
               notice(f"No eligible dry-run build found for v{version} ({head_sha}); running a full trusted build.")
               emit()
           except SystemExit:
@@ -397,9 +363,6 @@ jobs:
     # tools' hashes are the ones GitHub lists for each architecture's assets.
     needs: preflight
     if: needs.preflight.outputs.promote_run == ''
-    # An aarch64 failure shows as a failed leg and a warning at the release; x86_64, Windows and
-    # Android still ship.
-    continue-on-error: ${{ matrix.arch == 'aarch64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -428,6 +391,8 @@ jobs:
       FFMPEG_VERSION: 9.0.2
       FFMPEG_SHA256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
       NJ_ARCH: ${{ matrix.arch }}
+      NETWORK_ARCH: ${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}
+      RUBYLIGHT_NETWORK_SDKS: '1'
       # The packaging tools, pinned by version and SHA-256.
       # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo), as macos/ios.
       RUSTUP_TOOLCHAIN: '1.98.1-${{ matrix.arch }}-unknown-linux-gnu'
@@ -541,6 +506,16 @@ jobs:
       # package-linux.sh checks the SDK against the pin, then runs the unpacked archive as
       # `nightjar --check-pyrowave`: the library must load (a runner has no Vulkan device). It also
       # fails when the unpacked executable loads an FFmpeg library from outside the archive.
+      - name: Install Go for the private network SDKs
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check native network SDK tools
+        run: |
+          gcc --version
+          g++ --version
+          cmake --version
       - name: Build and package
         run: bash protocol/desktop/package-linux.sh -f "$GITHUB_WORKSPACE/ffprefix" -s "$GITHUB_WORKSPACE/pyrowave-sdk" -v "$VERSION" -o "$GITHUB_WORKSPACE/dist"
       - name: Check the package
@@ -557,6 +532,9 @@ jobs:
           done
           # No FFmpeg library may resolve outside the unpacked archive, and none may be missing.
           mkdir unpacked && tar -C unpacked -xzf "dist/$name.tar.gz"
+          python3 protocol/traverse/verify_networks.py linux "unpacked/$name" --linux-arch "$NETWORK_ARCH"
+          # Each derived package must install exactly these verified files beside the executable.
+          (cd "unpacked/$name" && sha256sum lib{rltsnet,zt}.so{,.notices.txt}) > dist/networks.sha256
           ldd "unpacked/$name/nightjar" | tee ldd.txt
           ! grep 'not found' ldd.txt || { echo "::error::nightjar has libraries that are not found"; exit 1; }
           for lib in libavcodec libavformat libavutil libswscale libswresample libdav1d; do
@@ -602,12 +580,13 @@ jobs:
           for pkg in libasound2t64 libx11-6 libxext6; do
             grep -Eq "(^|, )$pkg( |,|$)" <<<"$depends" || { echo "::error::the .deb does not depend on $pkg: $depends"; exit 1; }
           done
-          docker run --rm -e name="$name" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux/check-start.sh:/check-start.sh:ro" "$UBUNTU_IMAGE" bash -euo pipefail -c '
+          docker run --rm -e name="$name" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux:/linux:ro" "$UBUNTU_IMAGE" bash -euo pipefail -c '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends "/dist/$name.deb" >/dev/null
+            bash /linux/check-networks.sh /opt/nightjar < /dist/networks.sha256
             apt-get install -y -qq --no-install-recommends xvfb x11-utils libgl1-mesa-dri libegl1 libgl1 >/dev/null
-            bash /check-start.sh nightjar
+            bash /linux/check-start.sh nightjar
             echo "ubuntu: the .deb starts"'
           sudo apt-get install -y -qq "./dist/$name.deb"
           printed=$(nightjar --version)
@@ -618,30 +597,33 @@ jobs:
           if test -e /opt/nightjar || test -e /usr/bin/nightjar; then echo "::error::removing the .deb left files behind"; exit 1; fi
           appimage="nightjar-desktop-$VERSION-$NJ_ARCH.AppImage"
           APPIMAGE_EXTRACT_AND_RUN=1 "./dist/$appimage" --version | grep -qx "Nightjar $VERSION" || { echo "::error::the AppImage does not start"; exit 1; }
-          docker run --rm -e VERSION -e name="$name" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux/check-start.sh:/check-start.sh:ro" "$FEDORA_IMAGE" bash -euo pipefail -c '
+          docker run --rm -e VERSION -e name="$name" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux:/linux:ro" "$FEDORA_IMAGE" bash -euo pipefail -c '
             requires=$(rpm -qp --requires "/dist/$name.rpm")
             for lib in "libasound.so.2()(64bit)" "libX11.so.6()(64bit)" "libXext.so.6()(64bit)"; do
               grep -Fxq "$lib" <<<"$requires" || { echo "the .rpm does not require $lib"; exit 1; }
             done
             dnf install -y -q --setopt=install_weak_deps=False "/dist/$name.rpm"
+            bash /linux/check-networks.sh /opt/nightjar < /dist/networks.sha256
             test "$(nightjar --version)" = "Nightjar $VERSION"
             test -s /usr/share/applications/io.github.ramazankara.nightjar.desktop
             dnf install -y -q --setopt=install_weak_deps=False xorg-x11-server-Xvfb xwininfo xprop mesa-dri-drivers mesa-libEGL mesa-libGL
-            bash /check-start.sh nightjar
+            bash /linux/check-start.sh nightjar
             dnf remove -y -q nightjar
             if test -e /opt/nightjar || test -e /usr/bin/nightjar; then echo "removing the .rpm left files behind"; exit 1; fi
             echo "fedora: .rpm passed"'
-          docker run --rm -e VERSION -e appimage="$appimage" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux/check-start.sh:/check-start.sh:ro" "$FEDORA_IMAGE" bash -euo pipefail -c '
+          docker run --rm -e VERSION -e appimage="$appimage" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux:/linux:ro" "$FEDORA_IMAGE" bash -euo pipefail -c '
             if rpm -q libva libdrm; then echo "the Fedora image already has libva or libdrm"; exit 1; fi
             export APPIMAGE_EXTRACT_AND_RUN=1
             cd /tmp && "/dist/$appimage" --version | grep -qx "Nightjar $VERSION"
             dnf install -y -q --setopt=install_weak_deps=False alsa-lib libX11 libXext xorg-x11-server-Xvfb xwininfo xprop mesa-dri-drivers mesa-libEGL mesa-libGL
             if rpm -q libva; then echo "the window check would not use the fallback libva"; exit 1; fi
-            bash /check-start.sh "/dist/$appimage"
+            bash /linux/check-start.sh "/dist/$appimage"
             echo "fedora: AppImage passed"'
-          docker run --rm -e VERSION -e appimage="$appimage" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux/check-start.sh:/check-start.sh:ro" "$UBUNTU_OLDEST_IMAGE" bash -euo pipefail -c '
+          docker run --rm -e VERSION -e appimage="$appimage" -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux:/linux:ro" "$UBUNTU_OLDEST_IMAGE" bash -euo pipefail -c '
             export DEBIAN_FRONTEND=noninteractive APPIMAGE_EXTRACT_AND_RUN=1
             cd /tmp && "/dist/$appimage" --version | grep -qx "Nightjar $VERSION"
+            env -u APPIMAGE_EXTRACT_AND_RUN "/dist/$appimage" --appimage-extract >/dev/null
+            bash /linux/check-networks.sh squashfs-root < /dist/networks.sha256
             # The PyroWave SDK must load with the stock libstdc++ (2 = loaded, no Vulkan device):
             # the runner has a newer one, and a missing PyroWave only hides the decoder.
             code=0; "/dist/$appimage" --check-pyrowave /tmp/pyrowave.txt || code=$?
@@ -649,7 +631,7 @@ jobs:
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends libasound2 libx11-6 libxext6 xvfb x11-utils libgl1-mesa-dri libegl1 libgl1 >/dev/null
             if dpkg -s libva2 >/dev/null 2>&1; then echo "the window check would not use the fallback libva"; exit 1; fi
-            bash /check-start.sh "/dist/$appimage"
+            bash /linux/check-start.sh "/dist/$appimage"
             echo "ubuntu 22.04: AppImage passed"'
       # Reports only: a new check must not stop a release. In a container of its own, so that weston's
       # dependencies can't hide a library the strict checks above would miss.
@@ -673,7 +655,7 @@ jobs:
       - name: Install and start the Flatpak bundle
         run: |
           docker run --rm --privileged -e VERSION -v "$PWD/dist:/dist:ro" -v "$PWD/protocol/desktop/packaging/linux:/linux:ro" "$FEDORA_IMAGE" \
-            bash /linux/flatpak/check-bundle.sh "/dist/nightjar-desktop-$VERSION-$NJ_ARCH.flatpak" "$VERSION" /linux/check-start.sh
+            bash /linux/flatpak/check-bundle.sh "/dist/nightjar-desktop-$VERSION-$NJ_ARCH.flatpak" "$VERSION" /linux/check-start.sh /dist/networks.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-linux-${{ matrix.arch }}
@@ -715,6 +697,7 @@ jobs:
       VERSION: ${{ needs.preflight.outputs.version }}
       # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo), as macos/ios.
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      RUBYLIGHT_NETWORK_SDKS: '1'
     steps:
       # Check out with LF endings: the PyroWave patches are compared byte for byte with the
       # host's copies and applied with git, and the runner's Git defaults to autocrlf=true.
@@ -751,10 +734,26 @@ jobs:
           path: protocol/target
           key: desktop-windows-${{ matrix.arch }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml') }}
           restore-keys: desktop-windows-${{ matrix.arch }}-${{ steps.rustc.outputs.version }}-
+      - name: Install Go for the private network SDKs
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Select MinGW for cgo and native Visual Studio CMake for libzt
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        shell: pwsh
+        env:
+          NETWORK_CC: ${{ matrix.arch == 'arm64' && 'clangarm64\bin\clang.exe' || 'ucrt64\bin\gcc.exe' }}
+        run: python scripts/windows_network_tools.py
       - uses: ./.github/actions/windows-package
         with:
           arch: ${{ matrix.arch }}
           version: ${{ env.VERSION }}
+      - name: Verify network libraries and notices in the Windows zip
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        shell: pwsh
+        run: python protocol/traverse/verify_networks.py windows "dist/nightjar-desktop-$env:VERSION-windows-${{ matrix.arch }}.zip" --windows-arch "${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-windows-${{ matrix.arch }}
@@ -773,6 +772,12 @@ jobs:
   sign-windows:
     needs: [preflight, desktop-windows]
     if: needs.preflight.outputs.promote_run == ''
+    # One login at a time, whatever the run is for. All of them wait in line (queue): by default a newer
+    # one would cancel the one that waits, and a candidate must never push out a release's dry run.
+    concurrency:
+      group: simplysign-login
+      cancel-in-progress: false
+      queue: max
     runs-on: windows-latest
     timeout-minutes: 40
     # The secrets' environment (main and v* tags only) only when signing, so dry runs from
@@ -783,6 +788,7 @@ jobs:
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       SIGN: ${{ vars.CERTUM_SIGNING == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      RUBYLIGHT_NETWORK_SDKS: '1'
       INNO_SETUP_VERSION: 6.7.4
       INNO_SETUP_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
     defaults:
@@ -809,6 +815,15 @@ jobs:
           $process = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', "/DIR=`"$dir`"" -Wait -PassThru
           if ($process.ExitCode -ne 0 -or -not (Test-Path "$dir\ISCC.exe")) { throw "Inno Setup did not install (exit $($process.ExitCode))" }
           "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+      # Rubylight signs with the same account, and looks at this workflow's runs in the same way before it does.
+      - name: No login of Rubylight's under way
+        if: ${{ env.SIGN == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $busy = @(gh api 'repos/RamazanKara/Rubylight/actions/workflows/signing-check.yml/runs?per_page=100' --jq '.workflow_runs[] | select(.status != "completed") | .id')
+          if ($LASTEXITCODE) { throw "Rubylight's runs can't be read. No login was used" }
+          if ($busy) { throw "Never two logins at once: Rubylight's Signing check $($busy -join ', ') is not finished. No login was used. Re-run the failed jobs after its end" }
       - name: Log in to SimplySign
         if: ${{ env.SIGN == 'true' }}
         env:
@@ -833,6 +848,9 @@ jobs:
             foreach ($name in "nightjar-desktop-$env:VERSION-windows-$arch.zip", "nightjar-desktop-$env:VERSION-windows-$arch-setup.exe") {
               if (!(Test-Path "windows\$name")) { throw "$name is missing" }
             }
+            $goarch = if ($arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+            python protocol/traverse/verify_networks.py windows "windows/nightjar-desktop-$env:VERSION-windows-$arch.zip" --windows-arch $goarch
+            if ($LASTEXITCODE -ne 0) { throw "Invalid network SDKs in the final $arch ZIP" }
             if ($env:SIGN -eq 'true') {
               $signature = Get-AuthenticodeSignature "windows\nightjar-desktop-$env:VERSION-windows-$arch-setup.exe"
               if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:CERTUM_THUMBPRINT -or !$signature.TimeStamperCertificate) { throw "the $arch installer is not signed: $($signature.Status)" }
@@ -846,146 +864,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  desktop-macos:
-    # The Mac desktop client: protocol/desktop/package-macos.py builds the release Nightjar.app
-    # with its own SDL, Opus, dav1d and decode-only FFmpeg (macos-deps.sh) and zips it. Both
-    # slices build in parallel on macos-26 (Apple Silicon), avoiding the slow Intel runner:
-    # arm64 is launched and verified, and x86_64 is cross-compiled and verified with --inspect-only
-    # (matching macos.yml's Universal cross-packaging).
-    # The app carries an ad-hoc signature only (no Developer ID, not notarized): Gatekeeper asks
-    # once on first start, as protocol/desktop/README.md#macos describes.
-    # PyroWave defaults to CPU on both. Choosing GPU on Apple silicon uses native Metal.
-    needs: preflight
-    if: ${{ needs.preflight.outputs.promote_run == '' && !inputs.without_apple }}
-    # Let the release audit report missing Apple packages and enforce stable completeness.
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-26
-            gpu-pyrowave: true
-          - arch: x86_64
-            runner: macos-26
-            gpu-pyrowave: false
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.preflight.outputs.version }}
-      NJ_ARCH: ${{ matrix.arch }}
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
-      # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo), as ios.yml.
-      RUSTUP_TOOLCHAIN: '1.98.1'
-    defaults:
-      run:
-        working-directory: protocol
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install build tools
-        run: |
-          bash ../scripts/install-apple-build-tools.sh nasm
-          rustup toolchain install 1.98.1 --profile minimal --no-self-update
-          if [ "$NJ_ARCH" = x86_64 ]; then
-            rustup target add x86_64-apple-darwin
-          fi
-      # The media libraries macos.yml caches on main; restored only, so a release never writes it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.gpu-pyrowave
-        with:
-          path: protocol/target/macos-native/arm64-*/prefix
-          key: macos-media-arm64-metal-${{ hashFiles('protocol/desktop-media/macos-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'protocol/vendor/sdl3-src/patches/event-wakeup-race.patch', 'protocol/vendor/sdl3-src/patches/display-hdr-state.patch', 'protocol/vendor/sdl3-src/patches/metal-gpu-textures.patch', 'protocol/desktop-media/pyrowave-sdk.pin') }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !matrix.gpu-pyrowave }}
-        with:
-          path: protocol/target/macos-native/x86_64-*/prefix
-          key: macos-media-x86_64-regular-${{ hashFiles('protocol/desktop-media/macos-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'protocol/vendor/sdl3-src/patches/event-wakeup-race.patch', 'protocol/vendor/sdl3-src/patches/display-hdr-state.patch') }}
-      - name: Rust version
-        id: rustc
-        run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
-      - name: Cargo registry cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-macos-${{ matrix.arch }}-${{ hashFiles('protocol/Cargo.lock') }}
-          restore-keys: cargo-registry-macos-${{ matrix.arch }}-
-      - name: Cargo target cache
-        if: github.ref_type != 'tag'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            protocol/target/aarch64-apple-darwin
-            protocol/target/x86_64-apple-darwin
-            protocol/target/release
-          key: desktop-macos-${{ matrix.arch }}-${{ runner.arch }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml') }}
-          restore-keys: desktop-macos-${{ matrix.arch }}-${{ runner.arch }}-${{ steps.rustc.outputs.version }}-
-      - name: Build and zip the application
-        run: python3 desktop/package-macos.py --arch "$NJ_ARCH" --zip ${{ matrix.gpu-pyrowave && '--pyrowave-metal' || '' }}
-      - name: Verify the unpacked zip
-        run: |
-          triple=$( [ "$NJ_ARCH" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-darwin )
-          zip="target/$triple/release/Nightjar-$VERSION-macos-$NJ_ARCH.zip"
-          test -s "$zip" || { echo "::error::$zip was not built (the app version must match $VERSION)"; exit 1; }
-          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
-          python3 desktop/tests/verify_macos_bundle.py --arch "$NJ_ARCH" ${{ matrix.gpu-pyrowave && '--pyrowave-metal' || '--inspect-only' }} "$RUNNER_TEMP/unpacked/Nightjar.app"
-          mkdir -p ../dist
-          cp "$zip" "../dist/nightjar-desktop-$VERSION-macos-$NJ_ARCH.zip"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: macos-slice-${{ matrix.arch }}
-          path: dist/*.zip
-          if-no-files-found: error
-
-  desktop-macos-universal:
-    # Check the native Metal decoder again in the merged app from the disk image.
-    needs: [preflight, desktop-macos]
-    if: ${{ needs.preflight.outputs.promote_run == '' && !inputs.without_apple }}
-    continue-on-error: true
-    runs-on: macos-26
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.preflight.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Fetch arm64 and x86_64 macOS slices
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: macos-slice-*
-          path: macos-slices
-          merge-multiple: true
-      - name: Merge Universal Nightjar.app and build the Universal .dmg
-        run: |
-          arm_zip="macos-slices/nightjar-desktop-${VERSION}-macos-arm64.zip"
-          intel_zip="macos-slices/nightjar-desktop-${VERSION}-macos-x86_64.zip"
-          test -s "$arm_zip" || { echo "::error::$arm_zip is missing"; exit 1; }
-          test -s "$intel_zip" || { echo "::error::$intel_zip is missing"; exit 1; }
-          ditto -x -k "$arm_zip" "$RUNNER_TEMP/arm64"
-          ditto -x -k "$intel_zip" "$RUNNER_TEMP/x86_64"
-          mkdir -p dist "$RUNNER_TEMP/universal"
-          python3 protocol/desktop/package-macos-universal.py \
-            --arm64 "$RUNNER_TEMP/arm64/Nightjar.app" \
-            --x86_64 "$RUNNER_TEMP/x86_64/Nightjar.app" \
-            --out-dir "$RUNNER_TEMP/universal"
-          dmg="$RUNNER_TEMP/universal/Nightjar-${VERSION}-macos-universal.dmg"
-          test -s "$dmg" || { echo "::error::$dmg was not created"; exit 1; }
-          python3 protocol/desktop/tests/verify_macos_bundle.py --arch universal --pyrowave-metal "$dmg"
-          cp "$dmg" "dist/nightjar-desktop-${VERSION}-macos-universal.dmg"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: desktop-macos-universal
-          path: dist/nightjar-desktop-*-macos-universal.dmg
-          if-no-files-found: error
-
   android:
     # The signed APKs and bundle, built beside the desktop jobs instead of after them (the
     # release took 37 minutes with this job waiting 25 of them).
@@ -996,6 +874,7 @@ jobs:
     permissions:
       contents: read
     env:
+      RUBYLIGHT_NETWORK_SDKS: '1'
       # The SHA-256 of the Nightjar release certificate (public). Updates only
       # work with this signing identity, so a build signed by anything else
       # must never be published.
@@ -1067,6 +946,26 @@ jobs:
             sudo apt-get install -y llvm
           fi
           bash protocol/build-android.sh
+      - name: Install Go for the private network SDKs
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Stage private network SDKs for every Android ABI
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        run: |
+          ndk=$(sed -n 's/^ *ndkVersion "\([^"]*\)"/\1/p' app/build.gradle)
+          test -n "$ndk"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk"
+          if [[ ! -d "$ANDROID_NDK_HOME" ]]; then sdkmanager "ndk;$ndk"; fi
+          cmake --version
+          python3 protocol/traverse/build_android.py "$RUNNER_TEMP/network-sdk"
+          echo "ORG_GRADLE_PROJECT_overlaySdk=$RUNNER_TEMP/network-sdk" >> "$GITHUB_ENV"
+      - name: Collect matching SDK sources for desktop and Android
+        run: |
+          python3 protocol/traverse/network_sources.py "$RUNNER_TEMP/nightjar-network-sdk-sources.tar.gz"
+          python3 protocol/traverse/test_network_sources.py "$RUNNER_TEMP/nightjar-network-sdk-sources.tar.gz"
       - name: Decode the keystore
         env:
           NIGHTJAR_KEYSTORE_B64: ${{ secrets.NIGHTJAR_KEYSTORE_B64 }}
@@ -1125,12 +1024,18 @@ jobs:
             echo "::error::$bundle is signed by '$fingerprints', not by the Nightjar release certificate"
             exit 1
           fi
+      - name: Verify network libraries and notices in both Android packages
+        if: env.RUBYLIGHT_NETWORK_SDKS == '1'
+        run: |
+          python3 protocol/traverse/verify_networks.py apk app/build/outputs/apk/release/app-release.apk
+          python3 protocol/traverse/verify_networks.py aab app/build/outputs/bundle/release/app-release.aab
       # Nothing after the build needs the key.
       - name: Remove the keystore
         run: rm -f "$RUNNER_TEMP/nightjar-release.keystore"
       - name: Collect the release files
         run: |
           mkdir android
+          mv "$RUNNER_TEMP/nightjar-network-sdk-sources.tar.gz" android/
           cp app/build/outputs/apk/release/app-release.apk "android/nightjar-$VERSION.apk"
           # Same APK under a fixed name, so .../releases/latest/download/nightjar.apk always serves
           # the newest release (the TV install link in the README and the Downloader code use it).
@@ -1157,8 +1062,9 @@ jobs:
   webos:
     # The LG webOS TV client: protocol/build-webos.sh cross-compiles nightjar-webos for the TV's
     # 32-bit ARM soft-float userland (armv7-unknown-linux-gnueabi, linked with zig against glibc
-    # 2.28), downloads webosbrew's SDL-webOS 2.30.12 (verified by SHA-256) and packs
-    # com.butterpollo.nightjar_<version>_arm.ipk with scripts/package-webos.py.
+    # 2.24), downloads webosbrew's SDL-webOS 2.30.12 (verified by SHA-256), builds Opus and packs
+    # com.butterpollo.nightjar_<version>_arm.ipk, the one package for every TV, with
+    # scripts/package-webos.py.
     needs: preflight
     if: needs.preflight.outputs.promote_run == ''
     runs-on: ubuntu-latest
@@ -1166,6 +1072,7 @@ jobs:
     permissions:
       contents: read
     env:
+      RUBYLIGHT_NETWORK_SDKS: '1'
       VERSION: ${{ needs.preflight.outputs.version }}
       # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo), as macos/ios.
       RUSTUP_TOOLCHAIN: '1.98.1-x86_64-unknown-linux-gnu'
@@ -1191,223 +1098,16 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: protocol/target/armv7-unknown-linux-gnueabi
-          key: webos-${{ steps.rustc.outputs.version }}-${{ hashFiles('.github/actions/webos-package/action.yml') }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml', 'protocol/webos/Cargo.toml') }}
+          key: webos-${{ steps.rustc.outputs.version }}-${{ hashFiles('.github/actions/webos-package/action.yml') }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml', 'protocol/webos/Cargo.toml', 'protocol/build-webos.sh') }}
           restore-keys: webos-${{ steps.rustc.outputs.version }}-${{ hashFiles('.github/actions/webos-package/action.yml') }}-
       - name: Build and package the webOS .ipk
         uses: ./.github/actions/webos-package
         with:
-          glibc: '2.28'
           version: ${{ env.VERSION }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: webos-release
           path: protocol/target/webos/com.butterpollo.nightjar_*_arm.ipk
-          if-no-files-found: error
-
-  webos44:
-    # Optional build for LG webOS 4.4 TVs (glibc 2.24, bundled libopus, legacy NDL v1).
-    # Keep it separate from the webOS 5+ cache; its Homebrew Channel repository is webos44/repo.json.
-    needs: preflight
-    if: needs.preflight.outputs.promote_run == ''
-    continue-on-error: true
-    outputs:
-      package_id: ${{ steps.upload.outputs.artifact-id }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.preflight.outputs.version }}
-      RUSTUP_TOOLCHAIN: '1.98.1-x86_64-unknown-linux-gnu'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Rust toolchain
-        run: rustup toolchain install 1.98.1-x86_64-unknown-linux-gnu --profile minimal --no-self-update
-      - name: Rust version
-        id: rustc
-        run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
-      - name: Cargo registry cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-linux-${{ hashFiles('protocol/Cargo.lock') }}
-          restore-keys: cargo-registry-linux-
-      - name: Cargo target cache (webOS 4.4 / glibc 2.24)
-        if: github.ref_type != 'tag'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target-glibc-2.24/armv7-unknown-linux-gnueabi
-          key: webos44-glibc224-${{ steps.rustc.outputs.version }}-${{ hashFiles('.github/actions/webos-package/action.yml') }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml', 'protocol/webos/Cargo.toml', 'protocol/build-webos.sh') }}
-          restore-keys: webos44-glibc224-${{ steps.rustc.outputs.version }}-${{ hashFiles('.github/actions/webos-package/action.yml') }}-
-      - name: Build, verify glibc 2.24 ceiling, and package the webOS 4.4 .ipk
-        id: package
-        uses: ./.github/actions/webos-package
-        with:
-          glibc: '2.24'
-          version: ${{ env.VERSION }}
-      # Its own name: both packages are files of one release.
-      - name: Name the webOS 4.4 .ipk
-        env:
-          PACKAGE: ${{ steps.package.outputs.package }}
-        run: |
-          mkdir -p protocol/target-glibc-2.24/webos44
-          mv "$PACKAGE" "protocol/target-glibc-2.24/webos44/com.butterpollo.nightjar_${VERSION}_arm-webos44.ipk"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: upload
-        with:
-          name: webos44-release
-          path: protocol/target-glibc-2.24/webos44/com.butterpollo.nightjar_*_arm-webos44.ipk
-          if-no-files-found: error
-
-  ios:
-    # The universal iOS & iPadOS 16+ client (arm64): protocol/desktop/package-ios.py --ipa builds
-    # static SDL3, Opus, dav1d and decode-only FFmpeg (ios-deps.sh), compiles the Rust client with
-    # Apple VideoToolbox/Metal/MetalFX/CoreHaptics bridges, packages an ad-hoc-signed sideloadable
-    # .ipa (Payload/Nightjar.app), and verifies it with verify_ios_bundle.py. Builds with the
-    # iOS 27.1 SDK (xcode-27) so iPhone Duo fills its inner screen; deployment target stays 16.0.
-    needs: preflight
-    if: ${{ needs.preflight.outputs.promote_run == '' && !inputs.without_apple }}
-    # The release audit applies the same policy as for the universal Mac package.
-    continue-on-error: true
-    outputs:
-      package_id: ${{ steps.upload.outputs.artifact-id }}
-    runs-on: xcode-27
-    timeout-minutes: 75
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.preflight.outputs.version }}
-      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
-      # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo), as ios.yml.
-      RUSTUP_TOOLCHAIN: '1.98.1'
-      CARGO_INCREMENTAL: '0'
-    defaults:
-      run:
-        working-directory: protocol
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install build tools
-        run: |
-          bash ../scripts/install-apple-build-tools.sh nasm
-          rustup toolchain install 1.98.1 --profile minimal --no-self-update
-          rustup target add aarch64-apple-ios
-          xcodebuild -version
-      # The static iOS device media libraries (shared with ios.yml's ios-device job); tag runs
-      # restore only so a tag build never writes caches, while dry runs on main warm the cache.
-      - name: Restore static iOS device media cache
-        id: ios-media-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target/ios-native/iphoneos-*/prefix
-          key: ios-media-device-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch', 'protocol/vendor/sdl3-src/patches/metal-highlight-shoulder.patch', 'protocol/vendor/sdl3-src/patches/metal-sharp-downscale.patch', 'protocol/vendor/sdl3-src/patches/ios-display-rest.patch') }}
-      - name: Rust version
-        id: rustc
-        run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
-      - name: Cargo registry cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-ios-${{ runner.arch }}-${{ hashFiles('protocol/Cargo.lock') }}
-          restore-keys: cargo-registry-ios-${{ runner.arch }}-
-      - name: Cargo target cache
-        if: github.ref_type != 'tag'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target/aarch64-apple-ios
-          key: ios-arm64-${{ steps.rustc.outputs.version }}-${{ hashFiles('protocol/Cargo.lock', 'protocol/Cargo.toml') }}
-          restore-keys: ios-arm64-${{ steps.rustc.outputs.version }}-
-      - name: Build and verify the iOS/iPadOS .ipa
-        run: |
-          python3 desktop/package-ios.py --ipa
-          ipa="target/aarch64-apple-ios/release/Nightjar-${VERSION}-ios-arm64.ipa"
-          test -s "$ipa" || { echo "::error::$ipa was not built (the app version must match $VERSION)"; exit 1; }
-          python3 desktop/tests/verify_ios_bundle.py --platform device --arch arm64 "$ipa"
-          ls -lh "$ipa"
-          mkdir -p ../dist
-          cp "$ipa" "../dist/nightjar-ios-${VERSION}-arm64.ipa"
-      - name: Save static iOS device media cache
-        if: github.ref_type != 'tag' && steps.ios-media-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target/ios-native/iphoneos-*/prefix
-          key: ${{ steps.ios-media-cache.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: upload
-        with:
-          name: ios-release
-          path: dist/nightjar-ios-*-arm64.ipa
-          if-no-files-found: error
-
-  tvos:
-    # The Apple TV 4K client (tvOS 17+, arm64), ad-hoc signed for sideloading like the iOS package.
-    # Optional: without it the release goes out and the audit warns. It starts after ios, because
-    # GitHub cancels a job that gets no xcode-27 runner in time and ios must not lose one to it.
-    # Without the iOS package a build here would only delay the retry or the audit's error. Its
-    # result can't tell: a failed job with continue-on-error counts as a success.
-    needs: [preflight, ios]
-    if: >-
-      ${{ !cancelled() && needs.preflight.result == 'success' && needs.ios.outputs.package_id != '' &&
-        needs.preflight.outputs.promote_run == '' }}
-    continue-on-error: true
-    outputs:
-      package_id: ${{ steps.upload.outputs.artifact-id }}
-    runs-on: xcode-27
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.preflight.outputs.version }}
-      TVOS_DEPLOYMENT_TARGET: '17.0'
-      # Tier 3 Rust target: package-ios.py builds the standard library with this nightly, as ios.yml.
-      NIGHTJAR_TVOS_TOOLCHAIN: 'nightly-2026-12-12'
-      CARGO_INCREMENTAL: '0'
-    defaults:
-      run:
-        working-directory: protocol
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install build tools, the tvOS SDK and nightly Rust
-        run: |
-          bash ../scripts/install-apple-build-tools.sh
-          xcodebuild -downloadPlatform tvOS
-          xcrun --sdk appletvos --show-sdk-path
-          rustup toolchain install "$NIGHTJAR_TVOS_TOOLCHAIN" --profile minimal --component rust-src --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$NIGHTJAR_TVOS_TOOLCHAIN" >> "$GITHUB_ENV"
-      - name: Restore static tvOS media cache
-        id: tvos-media-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target/ios-native/appletvos-*/prefix
-          key: tvos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
-      - name: Build and verify the Apple TV .ipa
-        run: |
-          python3 desktop/package-ios.py --tvos --ipa
-          ipa="target/aarch64-apple-tvos/release/Nightjar-${VERSION}-tvos-arm64.ipa"
-          test -s "$ipa" || { echo "::error::$ipa was not built (the app version must match $VERSION)"; exit 1; }
-          python3 desktop/tests/verify_ios_bundle.py --platform tvos --arch arm64 --max-minos "$TVOS_DEPLOYMENT_TARGET" "$ipa"
-          mkdir -p ../dist
-          cp "$ipa" "../dist/nightjar-tvos-${VERSION}-arm64.ipa"
-      - name: Save static tvOS media cache
-        if: github.ref_type != 'tag' && steps.tvos-media-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: protocol/target/ios-native/appletvos-*/prefix
-          key: ${{ steps.tvos-media-cache.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: upload
-        with:
-          name: tvos-release
-          path: dist/nightjar-tvos-*-arm64.ipa
           if-no-files-found: error
 
   decky:
@@ -1452,7 +1152,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [preflight, desktop-linux, desktop-windows, sign-windows, desktop-macos-universal, android, webos, webos44, ios, tvos, decky]
+    needs: [preflight, desktop-linux, desktop-windows, sign-windows, android, webos, decky]
     # Runs either after all build/sign jobs succeed (normal/dry-run/RC/fallback) OR when
     # preflight selected a verified main dry_run build to promote (all build/sign jobs skipped).
     if: >-
@@ -1461,19 +1161,14 @@ jobs:
           needs.desktop-linux.result == 'skipped' &&
           needs.desktop-windows.result == 'skipped' &&
           needs.sign-windows.result == 'skipped' &&
-          needs.desktop-macos-universal.result == 'skipped' &&
           needs.android.result == 'skipped' &&
-          needs.webos.result == 'skipped' &&
-          needs.ios.result == 'skipped') ||
+          needs.webos.result == 'skipped') ||
         (needs.preflight.outputs.promote_run == '' &&
           needs.desktop-linux.result == 'success' &&
           needs.desktop-windows.result == 'success' &&
           needs.sign-windows.result == 'success' &&
           needs.android.result == 'success' &&
-          needs.webos.result == 'success' &&
-          ((needs.desktop-macos-universal.result == 'success' && needs.ios.result == 'success') ||
-            (inputs.without_apple && inputs.dry_run && github.ref == 'refs/heads/main' &&
-              needs.desktop-macos-universal.result == 'skipped' && needs.ios.result == 'skipped')))
+          needs.webos.result == 'success')
       ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1491,8 +1186,6 @@ jobs:
       WINDOWS_SIGNED: ${{ needs.preflight.outputs.promote_run != '' && needs.preflight.outputs.promote_windows_signed || needs.sign-windows.outputs.signed }}
       EXPECTED_WINDOWS_SIGNED: ${{ vars.CERTUM_SIGNING == 'true' }}
       EXPECTED_CERT_SHA256: 312ed322c7c29d1aec4fae4a3979ebcb557af44d821d7f4746c0968548eb630b
-      ALLOW_INCOMPLETE: ${{ inputs.allow_incomplete == true }}
-      WITHOUT_APPLE: ${{ needs.preflight.outputs.promote_run != '' && needs.preflight.outputs.promote_without_apple == 'true' || inputs.without_apple == true }}
       GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
     steps:
       - name: Check out release scripts and changelog
@@ -1506,8 +1199,13 @@ jobs:
             fastlane/metadata/android/en-US/changelogs
             scripts/extract_release_notes.py
             scripts/gen_flatpak_repo_meta.py
-            scripts/gen_ios_source.py
+            scripts/apple_release.py
             scripts/gen_webos_repo.py
+            scripts/check_webos_package.py
+            scripts/gen_packages.py
+            scripts/gen_homebrew_cask.py
+            protocol/traverse
+            packaging
           sparse-checkout-cone-mode: false
       - name: Fetch the desktop packages
         if: needs.preflight.outputs.promote_run == ''
@@ -1541,25 +1239,6 @@ jobs:
         with:
           name: webos-release
           path: webos
-      - name: Fetch the optional webOS 4.4 package
-        if: needs.preflight.outputs.promote_run == '' && needs.webos44.outputs.package_id != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: webos44-release
-          path: webos44
-      - name: Fetch the iOS package
-        if: needs.preflight.outputs.promote_run == ''
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ios-release
-          path: ios
-      - name: Fetch the optional Apple TV package
-        if: needs.preflight.outputs.promote_run == '' && needs.tvos.outputs.package_id != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: tvos-release
-          path: tvos
       - name: Fetch the optional Decky plugin
         if: needs.preflight.outputs.promote_run == '' && needs.decky.outputs.package_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1637,35 +1316,23 @@ jobs:
 
           required_artifacts = {
               "desktop-linux-x86_64": ["desktop"],
+              "desktop-linux-aarch64": ["desktop"],
               "windows-release": ["windows", "desktop"],
-              "desktop-macos-universal": ["desktop"],
               "android-release": ["android"],
               "webos-release": ["webos"],
-              "ios-release": ["ios"],
           }
-          apple_artifacts = {"desktop-macos-universal", "ios-release", "tvos-release"}
-          without_apple = os.environ.get("WITHOUT_APPLE") == "true"
-          if prov.get("without_apple", False) is not without_apple:
-              fail(f"provenance without_apple={prov.get('without_apple')!r} != {without_apple!r}")
           allowed_artifacts = {
               **required_artifacts,
-              "desktop-linux-aarch64": ["desktop"],
-              "webos44-release": ["webos44"],
-              "tvos-release": ["tvos"],
               "decky-release": ["decky-plugin"],
           }
           prov_artifacts = prov.get("artifacts")
           if not isinstance(prov_artifacts, dict):
               fail("provenance missing artifacts map")
-          if without_apple:
-              if apple_artifacts & prov_artifacts.keys():
-                  fail("provenance lists Apple packages in a build without them")
-              required_artifacts = {name: dirs for name, dirs in required_artifacts.items() if name not in apple_artifacts}
           missing_required = [name for name in required_artifacts if name not in prov_artifacts]
           if missing_required:
               fail(f"provenance missing required artifacts: {', '.join(missing_required)}")
 
-          for out_dir in ("desktop", "windows", "android", "webos", "webos44", "ios", "tvos", "decky-plugin"):
+          for out_dir in ("desktop", "windows", "android", "webos", "decky-plugin"):
               Path(out_dir).mkdir(parents=True, exist_ok=True)
 
           verified_count = 0
@@ -1708,19 +1375,26 @@ jobs:
 
           print(f"::notice::Verified {verified_count} promoted files from dry-run #{run_id} against provenance.json")
           PY
+      - name: Verify final network packages and source, including promoted builds
+        run: |
+          python3 scripts/check_webos_package.py "webos/com.butterpollo.nightjar_${VERSION}_arm.ipk" --max-glibc 2.24 --version "$VERSION" --networks
+          python3 protocol/traverse/test_network_sources.py android/nightjar-network-sdk-sources.tar.gz
+          python3 protocol/traverse/verify_networks.py linux-tar "desktop/nightjar-desktop-$VERSION-linux-x86_64.tar.gz" --linux-arch amd64
+          python3 protocol/traverse/verify_networks.py linux-tar "desktop/nightjar-desktop-$VERSION-linux-aarch64.tar.gz" --linux-arch arm64
+          python3 protocol/traverse/verify_networks.py windows "desktop/nightjar-desktop-$VERSION-windows-x86_64.zip"
+          python3 protocol/traverse/verify_networks.py windows "desktop/nightjar-desktop-$VERSION-windows-arm64.zip" --windows-arch arm64
+          python3 protocol/traverse/verify_networks.py apk "android/nightjar-$VERSION.apk"
+          cmp "android/nightjar-$VERSION.apk" android/nightjar.apk
+          python3 protocol/traverse/verify_networks.py aab "android/nightjar-$VERSION.aab"
       - name: Check the release packages
         run: |
-          mkdir -p desktop windows android webos ios
+          mkdir -p desktop windows android webos
           python3 - <<'PY'
           import os
           from pathlib import Path
 
           version = os.environ["VERSION"]
-          publish = os.environ.get("PUBLISH") == "true"
-          is_prerelease = "-" in version
-          allow_incomplete = publish and os.environ.get("ALLOW_INCOMPLETE") == "true"
           promote_run = os.environ.get("PROMOTE_RUN", "")
-          without_apple = os.environ.get("WITHOUT_APPLE") == "true"
 
           groups = [
               (
@@ -1754,6 +1428,7 @@ jobs:
                       f"android/nightjar-{version}-mapping.txt",
                       f"android/nightjar-{version}-play-mapping.txt",
                       f"android/nightjar-{version}-native-debug-symbols.zip",
+                      "android/nightjar-network-sdk-sources.tar.gz",
                   ],
               ),
               (
@@ -1762,33 +1437,13 @@ jobs:
                   [f"webos/com.butterpollo.nightjar_{version}_arm.ipk"],
               ),
               (
-                  "LG webOS 4.4",
-                  "optional",
-                  [f"webos44/com.butterpollo.nightjar_{version}_arm-webos44.ipk"],
-              ),
-              (
-                  "macOS universal",
-                  "stable-required",
-                  [f"desktop/nightjar-desktop-{version}-macos-universal.dmg"],
-              ),
-              (
-                  "iOS / iPadOS",
-                  "stable-required",
-                  [f"ios/nightjar-ios-{version}-arm64.ipa"],
-              ),
-              (
-                  "Apple TV",
-                  "optional",
-                  [f"tvos/nightjar-tvos-{version}-arm64.ipa"],
-              ),
-              (
                   "Decky plugin",
                   "optional",
                   ["decky-plugin/nightjar-decky.zip"],
               ),
               (
                   "Linux aarch64",
-                  "optional",
+                  "required",
                   [
                       f"desktop/nightjar-desktop-{version}-linux-aarch64.tar.gz",
                       f"desktop/nightjar-desktop-{version}-linux-aarch64.deb",
@@ -1808,28 +1463,11 @@ jobs:
               missing = [p for p in paths if p not in present]
               if not missing:
                   status = "present"
-              elif without_apple and label in ("macOS universal", "iOS / iPadOS", "Apple TV"):
-                  status = "left out (without_apple)"
-                  for m in missing:
-                      print(f"::warning::{m} is left out: add-apple-files.yml adds it to the release later")
               elif tier == "required":
                   status = "MISSING (error)"
                   for m in missing:
                       print(f"::error::{m} is missing ({label})")
                   hard_errors.append(f"{label}: {', '.join(missing)}")
-              elif tier == "stable-required":
-                  if not is_prerelease and not allow_incomplete:
-                      status = "MISSING (blocks stable publish)" if publish else "MISSING (blocks promotion)"
-                      for m in missing:
-                          hint = (" Re-run once fixed, or dispatch manually with dry_run=false and "
-                                  "allow_incomplete=true to override." if publish else
-                                  " Re-run the failed jobs before tagging.")
-                          print(f"::error::{m} is missing ({label} leg failed).{hint}")
-                      hard_errors.append(f"{label}: {', '.join(missing)}")
-                  else:
-                      status = "MISSING (warning)"
-                      for m in missing:
-                          print(f"::warning::{m} is missing: the {label} leg failed")
               else:
                   status = "MISSING (optional warning)"
                   for m in missing:
@@ -1848,7 +1486,7 @@ jobs:
           if hard_errors:
               raise SystemExit(1)
           PY
-          ls -l desktop android webos ios
+          ls -l desktop android webos
       - name: Generate release provenance
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref == 'refs/heads/main' && !contains(needs.preflight.outputs.version, '-') && needs.preflight.outputs.promote_run == ''
         env:
@@ -1864,7 +1502,6 @@ jobs:
 
           version = os.environ["VERSION"]
           version_code = os.environ["VERSION_CODE"]
-          without_apple = os.environ.get("WITHOUT_APPLE") == "true"
 
           artifact_specs = [
               ("desktop-linux-x86_64", "desktop", [
@@ -1880,16 +1517,13 @@ jobs:
                   f"nightjar-desktop-{version}-linux-aarch64.rpm",
                   f"nightjar-desktop-{version}-aarch64.AppImage",
                   f"nightjar-desktop-{version}-aarch64.flatpak",
-              ], False),
+              ], True),
               ("windows-release", "windows", [
                   f"nightjar-desktop-{version}-windows-x86_64.zip",
                   f"nightjar-desktop-{version}-windows-x86_64-setup.exe",
                   f"nightjar-desktop-{version}-windows-arm64.zip",
                   f"nightjar-desktop-{version}-windows-arm64-setup.exe",
               ], True),
-              ("desktop-macos-universal", "desktop", [
-                  f"nightjar-desktop-{version}-macos-universal.dmg",
-              ], not without_apple),
               ("android-release", "android", [
                   f"nightjar-{version}.apk",
                   "nightjar.apk",
@@ -1897,19 +1531,11 @@ jobs:
                   f"nightjar-{version}-mapping.txt",
                   f"nightjar-{version}-play-mapping.txt",
                   f"nightjar-{version}-native-debug-symbols.zip",
+                  "nightjar-network-sdk-sources.tar.gz",
               ], True),
               ("webos-release", "webos", [
                   f"com.butterpollo.nightjar_{version}_arm.ipk",
               ], True),
-              ("webos44-release", "webos44", [
-                  f"com.butterpollo.nightjar_{version}_arm-webos44.ipk",
-              ], False),
-              ("ios-release", "ios", [
-                  f"nightjar-ios-{version}-arm64.ipa",
-              ], not without_apple),
-              ("tvos-release", "tvos", [
-                  f"nightjar-tvos-{version}-arm64.ipa",
-              ], False),
               ("decky-release", "decky-plugin", [
                   "nightjar-decky.zip",
               ], False),
@@ -1938,7 +1564,6 @@ jobs:
               "run_attempt": int(os.environ["RUN_ATTEMPT"]),
               "event_name": os.environ["GITHUB_EVENT_NAME"],
               "dry_run": True,
-              "without_apple": without_apple,
               "head_sha": os.environ["GITHUB_SHA"],
               "head_ref": os.environ["GITHUB_REF"],
               "workflow_ref": os.environ["WORKFLOW_REF"],
@@ -1969,28 +1594,18 @@ jobs:
           overwrite: true
           retention-days: 7
           if-no-files-found: error
-      - name: Generate the webOS 4.4 release manifest
+      # What webosbrew's app catalog reads: always there in a stable release, under this name.
+      - name: Generate the webOS release manifest
         if: ${{ !contains(env.VERSION, '-') }}
         run: |
-          ipk="webos44/com.butterpollo.nightjar_${VERSION}_arm-webos44.ipk"
-          if [[ -s "$ipk" ]]; then
-            release="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
-            python3 scripts/gen_webos_repo.py --ipk "$ipk" --version "$VERSION" \
-              --ipk-url "$release/$(basename "$ipk")" \
-              --icon-url "https://ramazankara.github.io/nightjar/webos/icon.png" \
-              --manifest-url "$release/com.butterpollo.nightjar.manifest.json" \
-              --out-dir webos44-meta
-            jq -e '.id == "com.butterpollo.nightjar"' webos44-meta/manifest.json
-          fi
-      - name: Generate the stable iOS update source
-        if: ${{ !contains(env.VERSION, '-') }}
-        run: |
-          ipa="ios/nightjar-ios-${VERSION}-arm64.ipa"
-          # An explicitly incomplete release may omit the IPA.
-          if [[ -s "$ipa" ]]; then
-            python3 scripts/gen_ios_source.py --ipa "$ipa" --version "$VERSION" \
-              --repository "$GITHUB_REPOSITORY" --out nightjar-source.json
-          fi
+          ipk="webos/com.butterpollo.nightjar_${VERSION}_arm.ipk"
+          release="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
+          python3 scripts/gen_webos_repo.py --ipk "$ipk" --version "$VERSION" --max-glibc 2.24 \
+            --ipk-url "$release/$(basename "$ipk")" \
+            --icon-url "https://ramazankara.github.io/nightjar/webos/icon.png" \
+            --manifest-url "$release/com.butterpollo.nightjar.manifest.json" \
+            --out-dir webos-meta
+          jq -e '.id == "com.butterpollo.nightjar"' webos-meta/manifest.json
       - name: Generate nightjar.flatpakref
         env:
           PAGES_BASE_URL: https://ramazankara.github.io/nightjar
@@ -2028,28 +1643,12 @@ jobs:
           set -euo pipefail
           mkdir out
           cp desktop/nightjar-desktop-* android/* webos/*.ipk flatpak-meta/nightjar.flatpakref out/
-          ipa="ios/nightjar-ios-${VERSION}-arm64.ipa"
-          if [[ -s "$ipa" ]]; then
-            cp "$ipa" out/
-            if [[ $VERSION != *-* ]]; then cp nightjar-source.json out/; fi
-          fi
-          ipa="tvos/nightjar-tvos-${VERSION}-arm64.ipa"
-          if [[ -s "$ipa" ]]; then cp "$ipa" out/; fi
           if [[ -s decky-plugin/nightjar-decky.zip ]]; then cp decky-plugin/nightjar-decky.zip out/; fi
-          ipk="webos44/com.butterpollo.nightjar_${VERSION}_arm-webos44.ipk"
-          if [[ $VERSION != *-* && -s "$ipk" ]]; then
-            cp "$ipk" out/
-            cp webos44-meta/manifest.json out/com.butterpollo.nightjar.manifest.json
+          if [[ $VERSION != *-* ]]; then
+            cp webos-meta/manifest.json out/com.butterpollo.nightjar.manifest.json
           fi
           # Name only what this release has: its optional packages can be missing.
-          apple=() others=("Linux .deb, .rpm, AppImage, Flatpak and tar.gz")
-          if [[ -s "out/nightjar-desktop-${VERSION}-macos-universal.dmg" ]]; then apple+=("macOS universal .dmg"); fi
-          if [[ -s "out/nightjar-ios-${VERSION}-arm64.ipa" ]]; then apple+=("iOS/iPadOS .ipa"); fi
-          if [[ -s "out/nightjar-tvos-${VERSION}-arm64.ipa" ]]; then apple+=("Apple TV .ipa"); fi
-          if [[ ${#apple[@]} -gt 0 ]]; then
-            printf -v list '%s, ' "${apple[@]}"
-            others+=("${list%, } with an ad-hoc signature, not notarized")
-          fi
+          others=("Linux .deb, .rpm, AppImage, Flatpak and tar.gz")
           others+=("LG webOS .ipk")
           if [[ -s out/nightjar-decky.zip ]]; then others+=("Decky plugin ZIP"); fi
           printf -v list '%s; ' "${others[@]}"
@@ -2057,7 +1656,7 @@ jobs:
             DESKTOP_SIGNING="the Windows installers and nightjar.exe are signed by Ramazan Kara (Certum open-source code signing certificate), and the bundled Windows DLLs are also signed; the other packages (${list%; }) are not signed."
           else
             # scripts/sign-windows-release.ps1 looks for this beginning.
-            DESKTOP_SIGNING="the desktop, iOS/iPadOS and TV packages (Windows installer and zip; ${list%; }) are not signed."
+            DESKTOP_SIGNING="the desktop and TV packages (Windows installer and zip; ${list%; }) are not signed."
           fi
           SIGNING_NOTE="The APKs are signed by CI with the Nightjar release key; $DESKTOP_SIGNING SHA-256 hashes of everything are in SHA256SUMS-$VERSION.txt."
           VERSION_CODE=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle | head -n 1 || true)
@@ -2066,7 +1665,15 @@ jobs:
             --version-code "$VERSION_CODE" \
             --signing-note "$SIGNING_NOTE" \
             --out release-notes.md
+          if [[ $VERSION != *-* ]]; then
+            # Says that the Mac, iPhone and Apple TV apps follow; release-apple.yml rewrites it. AltStore reads
+            # its source from the latest release, so it keeps offering the previous version until then.
+            python3 scripts/apple_release.py body --version "$VERSION" --body release-notes.md
+            gh release download --pattern nightjar-source.json --dir previous ||
+              echo "::warning::the latest release has no nightjar-source.json to carry over"
+          fi
           (cd out && sha256sum nightjar-* nightjar.apk nightjar.flatpakref com.butterpollo.nightjar* >"SHA256SUMS-$VERSION.txt")
+          if [[ -s previous/nightjar-source.json ]]; then cp previous/nightjar-source.json out/; fi
           flags=()
           if [[ $VERSION == *-* ]]; then flags+=(--prerelease --latest=false); fi
           # rc.yml made a release candidate's release as a draft with its text: publish it now.
@@ -2094,10 +1701,24 @@ jobs:
             if [[ $VERSION != *-* ]]; then published_here=true; fi
           fi
           if [[ $VERSION != *-* && $published_here == false ]]; then
-            echo "::warning::$GITHUB_REF_NAME already existed, so Homebrew, LG webOS and Flatpak still offer the previous version. Once the release is public, run this workflow on main with refresh_repositories on and dry_run off."
+            echo "::warning::$GITHUB_REF_NAME already existed, so LG webOS and Flatpak still offer the previous version. Once the release is public, run this workflow on main with refresh_repositories on and dry_run off."
           fi
           echo "published=$published_here" >> "$GITHUB_OUTPUT"
           echo "::notice::published $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+      # For the maintainer to submit (packaging/README.md). Nothing here sends them anywhere, and a
+      # failure never holds up a release that is already out.
+      - name: Write the package descriptions
+        id: packages
+        if: ${{ env.PUBLISH == 'true' && !contains(env.VERSION, '-') }}
+        continue-on-error: true
+        run: python3 scripts/gen_packages.py --version "$VERSION" --sha256sums "out/SHA256SUMS-$VERSION.txt" --out packages
+      - name: Keep the package descriptions
+        if: ${{ steps.packages.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages
+          path: packages
       # A full release removes the RCs it replaces; an RC drops failed RC drafts (rc.mjs prune).
       - name: Remove replaced release candidates
         if: ${{ env.PUBLISH == 'true' }}
@@ -2106,9 +1727,23 @@ jobs:
         run: node .github/scripts/rc.mjs prune
       - name: Dry run result
         if: ${{ env.PUBLISH != 'true' }}
-        run: |
-          if [[ $WITHOUT_APPLE == true ]]; then apple="without the Mac, iOS/iPadOS and Apple TV packages"; else apple="iOS/iPadOS .ipa"; fi
-          echo "::notice::dry run of $VERSION built and verified (APKs, bundle, desktop client, LG webOS .ipk, $apple); nothing was published"
+        run: echo "::notice::dry run of $VERSION built and verified (APKs, bundle, desktop client, LG webOS .ipk); nothing was published"
+
+  apple:
+    # Starts release-apple.yml, which adds the Mac, iPhone and Apple TV packages to this release. A release
+    # candidate gets them only when somebody runs that workflow on its tag.
+    needs: [preflight, release]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' && needs.release.result == 'success' &&
+        github.ref_type == 'tag' && !inputs.dry_run && !contains(needs.preflight.outputs.version, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release-apple.yml -R "$GITHUB_REPOSITORY" --ref main -f "tag=$GITHUB_REF_NAME" -f wait_for_tests=true
 
   play:
     # Releases published by GITHUB_TOKEN above do not trigger play.yml's on.release
@@ -2127,13 +1762,13 @@ jobs:
     secrets: inherit
 
   pages-repos:
-    # Generates the LG webOS Homebrew Channel repositories (webos/repo.json + manifest.json, and
-    # webos44/ for webOS 4 TVs when the release has their package),
+    # Generates the LG webOS Homebrew Channel repository (webos/repo.json + manifest.json, and the
+    # same package under webos44/, the address TVs with webOS 4 were given until 8.1),
     # the GitHub Pages Flatpak OSTree repository (flatpak/repo/ + nightjar.flatpakref/.flatpakrepo)
-    # for SteamOS Discover / `flatpak update` auto-updates, and the Homebrew Cask definition
-    # (Casks/nightjar.rb) for a self-hosted tap. Runs on dry runs too so packaging scripts stay
-    # verified. Manual recovery on main uses the latest published stable release.
-    needs: [preflight, release, webos44]
+    # for SteamOS Discover / `flatpak update` auto-updates. Runs on dry runs too so packaging scripts
+    # stay verified. Homebrew follows the disk image in release-apple.yml. Manual recovery on main
+    # uses the latest published stable release.
+    needs: [preflight, release]
     if: >-
       ${{ !cancelled() && (
         (needs.preflight.result == 'success' && needs.release.result == 'success') ||
@@ -2167,7 +1802,7 @@ jobs:
           tag=$(jq -er 'select(.isDraft == false and .isPrerelease == false) | .tagName' release.json)
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version=${tag#v}
-          mkdir webos webos44 linux macos
+          mkdir webos linux
           sums="SHA256SUMS-$version.txt"
           gh release download "$tag" -p "$sums"
           has() { jq -e --arg name "$1" 'any(.assets[]; .name == $name and .state == "uploaded")' release.json >/dev/null; }
@@ -2182,10 +1817,15 @@ jobs:
             echo "Verified $name"
           }
           skipped=""
+          feeds=("Flatpak linux/nightjar-desktop-$version-x86_64.flatpak")
+          # Until 8.1 a release had two packages for LG TVs, and the main one doesn't start on webOS 4.
+          if has "com.butterpollo.nightjar_${version}_arm-webos44.ipk"; then
+            echo "::notice::$tag has two packages for LG TVs: their feeds stay as that release wrote them"
+          else
+            feeds+=("webOS webos/com.butterpollo.nightjar_${version}_arm.ipk")
+          fi
           # A package the release does not have skips only the feed that offers it.
-          for feed in "webOS webos/com.butterpollo.nightjar_${version}_arm.ipk" \
-                      "Flatpak linux/nightjar-desktop-$version-x86_64.flatpak" \
-                      "Homebrew macos/nightjar-desktop-$version-macos-universal.dmg"; do
+          for feed in "${feeds[@]}"; do
             target=${feed#* }
             if has "${target##*/}"; then
               fetch "$target"
@@ -2194,12 +1834,9 @@ jobs:
               skipped+="${skipped:+ }${feed%% *}"
             fi
           done
-          # Optional, as in a release: the Flatpak feed then keeps the ARM version it has, and the
-          # repository for webOS 4 TVs stays as it is.
-          for target in "linux/nightjar-desktop-$version-aarch64.flatpak" \
-                        "webos44/com.butterpollo.nightjar_${version}_arm-webos44.ipk"; do
-            if has "${target##*/}"; then fetch "$target"; fi
-          done
+          # A manual feed refresh may target a historical release without an ARM bundle.
+          target="linux/nightjar-desktop-$version-aarch64.flatpak"
+          if has "${target##*/}"; then fetch "$target"; fi
           echo "SKIPPED_FEEDS=$skipped" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Fetch the webOS package
@@ -2208,26 +1845,12 @@ jobs:
         with:
           name: webos-release
           path: webos
-      - name: Fetch the optional webOS 4.4 package for its feed
-        if: ${{ !inputs.refresh_repositories && needs.preflight.outputs.promote_run == '' && needs.webos44.outputs.package_id != '' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: webos44-release
-          path: webos44
       - name: Fetch the Linux desktop packages
         if: ${{ !inputs.refresh_repositories && needs.preflight.outputs.promote_run == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-linux-*
           path: linux
-          merge-multiple: true
-      - name: Fetch the macOS desktop packages
-        if: ${{ !inputs.refresh_repositories && needs.preflight.outputs.promote_run == '' }}
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: desktop-macos-*
-          path: macos
           merge-multiple: true
       - name: Fetch and verify promoted packages
         if: needs.preflight.outputs.promote_run != ''
@@ -2286,13 +1909,10 @@ jobs:
           prov_artifacts = prov.get("artifacts") or {}
           targets = [
               ("webos-release", "webos", True),
-              ("webos44-release", "webos44", False),
               ("desktop-linux-x86_64", "linux", True),
-              ("desktop-linux-aarch64", "linux", False),
-              # Homebrew keeps its version when the dry run left the Apple packages out on purpose.
-              ("desktop-macos-universal", "macos", prov.get("without_apple") is not True),
+              ("desktop-linux-aarch64", "linux", True),
           ]
-          for out_dir in ("webos", "webos44", "linux", "macos"):
+          for out_dir in ("webos", "linux"):
               Path(out_dir).mkdir(parents=True, exist_ok=True)
 
           for art_name, dest_dir, required in targets:
@@ -2330,43 +1950,28 @@ jobs:
           PY
       - name: Generate the LG webOS Homebrew Channel repository
         if: ${{ !contains(env.SKIPPED_FEEDS, 'webOS') }}
+        env:
+          REFRESH: ${{ inputs.refresh_repositories }}
         run: |
           ipk="webos/com.butterpollo.nightjar_${VERSION}_arm.ipk"
+          if [[ ! -s "$ipk" && "$REFRESH" == true ]]; then echo "The LG feeds stay as they are"; exit 0; fi
           test -s "$ipk" || { echo "::error::$ipk is missing"; exit 1; }
-          python3 scripts/gen_webos_repo.py \
-            --ipk "$ipk" \
-            --version "$VERSION" \
-            --ipk-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/com.butterpollo.nightjar_${VERSION}_arm.ipk" \
-            --icon-url "${PAGES_BASE_URL}/webos/icon.png" \
-            --manifest-url "${PAGES_BASE_URL}/webos/manifest.json" \
-            --note "For LG TVs with webOS 5 or later. On TVs from 2018 and 2019 (webOS 4), add ${PAGES_BASE_URL}/webos44/repo.json instead." \
-            --out-dir pages-out/webos
-          test -s pages-out/webos/repo.json
-          test -s pages-out/webos/manifest.json
-          test -s pages-out/webos/icon.png
-      - name: Generate the Homebrew Channel repository for webOS 4 TVs
-        run: |
-          ipk="webos44/com.butterpollo.nightjar_${VERSION}_arm-webos44.ipk"
-          if [[ ! -s "$ipk" ]]; then
-            echo "::notice::v$VERSION has no package for webOS 4.4: its repository keeps the version it has"
-            exit 0
-          fi
-          python3 scripts/gen_webos_repo.py \
-            --ipk "$ipk" \
-            --version "$VERSION" \
-            --max-glibc 2.24 \
-            --ipk-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/$(basename "$ipk")" \
-            --icon-url "${PAGES_BASE_URL}/webos44/icon.png" \
-            --manifest-url "${PAGES_BASE_URL}/webos44/manifest.json" \
-            --title "Nightjar (webOS 4)" \
-            --note "For LG TVs from 2018 and 2019 with webOS 4." \
-            --out-dir pages-out/webos44
-          test -s pages-out/webos44/repo.json
-          test -s pages-out/webos44/manifest.json
-          test -s pages-out/webos44/icon.png
+          # The same package at both addresses: TVs with webOS 4 keep the one they have.
+          for feed in webos webos44; do
+            python3 scripts/gen_webos_repo.py \
+              --ipk "$ipk" \
+              --version "$VERSION" \
+              --max-glibc 2.24 \
+              --ipk-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/$(basename "$ipk")" \
+              --icon-url "${PAGES_BASE_URL}/$feed/icon.png" \
+              --manifest-url "${PAGES_BASE_URL}/$feed/manifest.json" \
+              --out-dir "pages-out/$feed"
+            for file in repo.json manifest.json icon.png; do test -s "pages-out/$feed/$file"; done
+          done
       - name: Build the Flatpak OSTree repository and .flatpakref
         if: ${{ !contains(env.SKIPPED_FEEDS, 'Flatpak') }}
         env:
+          REFRESH: ${{ inputs.refresh_repositories }}
           FLATPAK_GPG_KEY_B64: ${{ secrets.FLATPAK_GPG_KEY_B64 }}
           FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
         run: |
@@ -2398,7 +2003,7 @@ jobs:
             if [ -s "$bundle" ]; then
               flatpak build-import-bundle "${gpg_args[@]}" pages-out/flatpak/repo "$bundle"
               refs+=("$ref")
-            elif [ "$arch" = x86_64 ]; then
+            elif [ "$arch" = x86_64 ] || [ "$REFRESH" != true ]; then
               echo "::error::$bundle is missing"
               exit 1
             else
@@ -2433,75 +2038,11 @@ jobs:
             "${meta_gpg_args[@]}"
           test -s pages-out/flatpak/nightjar.flatpakref
           test -s pages-out/flatpak/nightjar.flatpakrepo
-      - name: Generate the Homebrew Cask definition
-        id: homebrew
-        run: |
-          universal_dmg="macos/nightjar-desktop-${VERSION}-macos-universal.dmg"
-          if [ -s "$universal_dmg" ]; then
-            python3 scripts/gen_homebrew_cask.py \
-              --version "$VERSION" \
-              --universal-dmg "$universal_dmg" \
-              --out homebrew/Casks/nightjar.rb
-            echo "generated=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::skipping Homebrew Cask generation because the macOS universal .dmg is missing"
-            echo "generated=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Upload Homebrew Cask artifact
-        if: steps.homebrew.outputs.generated == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: homebrew-cask
-          path: homebrew/Casks/nightjar.rb
-          if-no-files-found: error
-          overwrite: true
       - name: Check that the release is still current before refreshing feeds
         if: inputs.refresh_repositories && env.PUBLISH_PAGES == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: test "$(gh release view --json tagName --jq .tagName)" = "v$VERSION"
-      - name: Publish Homebrew Cask to RamazanKara/homebrew-tap
-        if: ${{ env.PUBLISH_PAGES == 'true' && steps.homebrew.outputs.generated == 'true' }}
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN is not set; RamazanKara/homebrew-tap was NOT updated for v${VERSION} (Casks/nightjar.rb is available as the homebrew-cask artifact)"
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              printf '### Warning: Homebrew tap not updated\n\n`HOMEBREW_TAP_TOKEN` is not configured, so `RamazanKara/homebrew-tap` was not updated to `v%s`. Download `Casks/nightjar.rb` from the `homebrew-cask` workflow artifact or configure `HOMEBREW_TAP_TOKEN`.\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            exit 0
-          fi
-          auth=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)
-          echo "::add-mask::$auth"
-          tap_remote="https://github.com/RamazanKara/homebrew-tap.git"
-          export GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${tap_remote}.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
-          tap="$RUNNER_TEMP/homebrew-tap"
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for attempt in 1 2 3; do
-            rm -rf "$tap"
-            git clone --depth=1 "$tap_remote" "$tap"
-            mkdir -p "$tap/Casks"
-            cp homebrew/Casks/nightjar.rb "$tap/Casks/nightjar.rb"
-            if [ -n "$(git -C "$tap" status --porcelain -- Casks/nightjar.rb)" ]; then
-              git -C "$tap" add Casks/nightjar.rb
-              git -C "$tap" commit -m "chore(nightjar): update Cask to v${VERSION}" \
-                -m "Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
-              if git -C "$tap" push origin HEAD; then
-                exit 0
-              fi
-              if [ "$attempt" = 3 ]; then
-                echo "::error::failed to push Casks/nightjar.rb to RamazanKara/homebrew-tap after 3 attempts"
-                exit 1
-              fi
-            else
-              echo "RamazanKara/homebrew-tap Casks/nightjar.rb is already up to date"
-              exit 0
-            fi
-          done
       - name: Publish webOS and Flatpak repositories to GitHub Pages
         if: ${{ env.PUBLISH_PAGES == 'true' }}
         run: |
@@ -2543,7 +2084,7 @@ jobs:
           done
       - name: Dry run result
         if: ${{ env.PUBLISH_PAGES != 'true' }}
-        run: echo "::notice::generated and verified webOS Homebrew Channel repo, Flatpak OSTree repo, and Homebrew Cask for $VERSION; nothing was pushed to gh-pages"
+        run: echo "::notice::generated and verified webOS Homebrew Channel repo and Flatpak OSTree repo for $VERSION; nothing was pushed to gh-pages"
       - name: Fail when a feed was skipped
         if: ${{ env.SKIPPED_FEEDS != '' }}
         run: |

@@ -20,6 +20,11 @@ pub(super) fn shows_hdr(hdr_mode: Option<bool>, hdr_stream: bool, color_trc: i32
     hdr_mode.unwrap_or(hdr_stream || color_trc == TRC_PQ || color_trc == TRC_HLG)
 }
 
+/// Until the host reports its mode, negotiation fills in only a missing transfer.
+pub(super) fn picture_hdr(mode: Option<bool>, negotiated: bool, trc: i32) -> bool {
+    shows_hdr(mode, negotiated && matches!(trc, 0 | 2), trc)
+}
+
 /// Whether `next` changes any structural plane/pipeline parameter relative to `previous`,
 /// ignoring dynamic per-frame HLG display floats (`[4]` peak, `[5]` gamma, `[7]` white / 80
 /// when HLG flag `128` is active on both) so EDR/HDR headroom changes update uniforms in place
@@ -116,6 +121,33 @@ pub(in crate::stream) fn interleaved_flags(
         parameters[6] = parameters[6] & !256 | 2048;
     }
     parameters
+}
+
+/// The plane shader's constants for PyroWave's planes: whole samples (neither flag 64 nor 256), and its
+/// 4:2:0 chroma always centred (flag 16384).
+pub(super) fn pyrowave_parameters(
+    setup: &nightjar_core::session::VideoSetup,
+    hdr: bool,
+    white_level: f32,
+) -> [u32; 8] {
+    use nightjar_core::sdp::{VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_YUV444};
+    let has = |mask: u32| u32::from(setup.format & mask != 0);
+    let flags = u32::from(setup.color_range != 0)
+        | (u32::from(hdr) << 1)
+        | ((setup.color_space as u32) << 2)
+        | (has(VIDEO_FORMAT_MASK_10BIT) << 4)
+        | (has(VIDEO_FORMAT_MASK_YUV444) << 5)
+        | (1 << 14);
+    let (width, height) = (setup.width as u32, setup.height as u32);
+    let white = white_level.to_bits();
+    [width, height, width, height, 0, 3, flags, white]
+}
+
+/// Whether the plane shader reads 10-bit codes in the low bits of 16 with these constants (flag 64), 64 times
+/// darker than whole samples: software decoding's. P010's are in the high bits, PyroWave's samples are whole.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn low_samples(parameters: &[u32; 8]) -> bool {
+    parameters[6] & 64 != 0
 }
 
 /// The display a plane shader picture shown as HDR with the HLG transfer is drawn for, as the
@@ -361,6 +393,16 @@ pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> 
     )
 }
 
+/// The peak in nits the static HDR10 metadata names: the content's, else the mastering display's.
+pub(super) fn static_peak(metadata: nightjar_core::control::HdrMetadata) -> Option<f32> {
+    let peak = if metadata.max_content_light_level != 0 {
+        metadata.max_content_light_level
+    } else {
+        metadata.max_display_luminance
+    };
+    (peak > 0).then(|| f32::from(peak))
+}
+
 /// The white point and headroom a texture is created with. `white_level` is the renderer's SDR
 /// white as a multiple of 80 nits; a value that is not a positive finite number is not passed on.
 pub(super) fn hdr_properties(
@@ -375,14 +417,7 @@ pub(super) fn hdr_properties(
             headroom: None,
         };
     }
-    let headroom = metadata.and_then(|metadata| {
-        let peak = if metadata.max_content_light_level != 0 {
-            metadata.max_content_light_level
-        } else {
-            metadata.max_display_luminance
-        };
-        (peak > 0).then(|| f32::from(peak) / white_nits)
-    });
+    let headroom = metadata.and_then(static_peak).map(|peak| peak / white_nits);
     HdrProperties {
         white_point: hdr10.then_some(white_nits),
         headroom,
@@ -408,9 +443,22 @@ pub(super) fn unnamed_headroom(
         .map(|white_nits| UNNAMED_PEAK_NITS / white_nits)
 }
 
-/// The headroom of a VideoToolbox picture's own texture: from the peak the stream names, else
-/// from the picture's (`dynamic_peak_nits`, HDR10+ or Dolby Vision), else a PQ picture's
-/// [`unnamed_headroom`].
+/// The peak in nits a PQ picture without one of its own is tone mapped from: the one the stream
+/// names, else on an output without HDR the one [`unnamed_headroom`] takes. For the packed 4:4:4
+/// shader, which gets a peak where SDL gets a headroom.
+pub(super) fn stream_peak(
+    output_hdr: bool,
+    white_level: f32,
+    metadata: Option<nightjar_core::control::HdrMetadata>,
+) -> Option<f32> {
+    metadata
+        .and_then(static_peak)
+        .or_else(|| unnamed_headroom(output_hdr, white_level, metadata).map(|_| UNNAMED_PEAK_NITS))
+}
+
+/// The headroom of a VideoToolbox picture's own texture where SDL does not follow the picture's
+/// peak (`followed_headroom`): from the peak the stream names, else from the picture's
+/// (`dynamic_peak_nits`, HDR10+ or Dolby Vision), else a PQ picture's [`unnamed_headroom`].
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
 pub(super) fn videotoolbox_headroom(
     pq: bool,
@@ -462,6 +510,71 @@ pub(super) fn pixel_format_name(format: SDL_PixelFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frame generation's search reads the luma plane as the plane shader does.
+    #[test]
+    fn only_software_decoding_has_its_codes_in_the_low_bits() {
+        use nightjar_core::sdp::{
+            VIDEO_FORMAT_PYROWAVE, VIDEO_FORMAT_PYROWAVE_444, VIDEO_FORMAT_PYROWAVE_MAIN10,
+            VIDEO_FORMAT_PYROWAVE_MAIN10_444,
+        };
+        let info = |kind: i32, ten_bit: i32| FrameInfo {
+            kind,
+            width: 1920,
+            height: 1080,
+            ten_bit,
+            pts: 0,
+            color_range: 1,
+            color_space: 9,
+            color_trc: TRC_PQ,
+            centred_chroma: false,
+            data: [std::ptr::null_mut(); 3],
+            linesize: [0; 3],
+        };
+        let decoded = |kind: i32, ten_bit: bool, high: bool| {
+            let layout = media::PlanarLayout {
+                width: 1920,
+                height: 1080,
+                chroma444: false,
+                ten_bit,
+            };
+            let info = info(kind, i32::from(ten_bit));
+            low_samples(&vulkan_flags(
+                planar_parameters(&info, layout, ten_bit, 1.0, 1.0),
+                high,
+            ))
+        };
+        // Software decoding, and NVDEC's 4:4:4, which the upload brings into the same form.
+        for kind in [media::FRAME_YUV420P10, media::FRAME_YUV444P16] {
+            assert!(decoded(kind, true, false));
+        }
+        assert!(!decoded(media::FRAME_YUV420P, false, false));
+        // From memory, and the graphics chip's own planes.
+        assert!(!decoded(media::FRAME_P010, true, true));
+        assert!(!decoded(media::FRAME_NV12, false, true));
+        // PyroWave, in 8 bits and in HDR.
+        for (format, ten_bit) in [
+            (VIDEO_FORMAT_PYROWAVE, false),
+            (VIDEO_FORMAT_PYROWAVE_444, false),
+            (VIDEO_FORMAT_PYROWAVE_MAIN10, true),
+            (VIDEO_FORMAT_PYROWAVE_MAIN10_444, true),
+        ] {
+            let setup = nightjar_core::session::VideoSetup {
+                format,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                chroma_packing: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                color_space: 2,
+                color_range: 0,
+            };
+            let parameters = pyrowave_parameters(&setup, ten_bit, 1.0);
+            assert_eq!(parameters[6] & 16 != 0, ten_bit, "{format:#x}");
+            assert!(!low_samples(&parameters), "{format:#x}");
+        }
+    }
 
     #[test]
     fn hlg_headroom_changes_do_not_invalidate_structural_planar_format() {

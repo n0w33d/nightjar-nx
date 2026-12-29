@@ -58,8 +58,18 @@ public class ConnectingScreenTest {
         assertEquals("Starting connection", text(dialog, R.id.conn_line));
         assertTrue("the ring turns while it connects", screen.isRingTurning());
 
+        ConnectingSteps steps = dialog.findViewById(R.id.conn_steps);
+        assertEquals("the first stage is under way", 1, steps.step());
+        int[] stages = {R.string.conn_stage_finding, R.string.conn_stage_setup, R.string.conn_stage_stream,
+                R.string.conn_stage_video, R.string.conn_stage_audio, R.string.conn_stage_input};
+        for (int i = 0; i < stages.length; i++) {
+            screen.setStage(controller.get().getString(stages[i]));
+            assertEquals(controller.get().getString(stages[i]), i + 1, steps.step());
+        }
+
         screen.setStage("Starting");
         ShadowLooper.idleMainLooper();
+        assertEquals("another word leaves the bars where they are", ConnectingSteps.STEPS, steps.step());
         assertEquals("Starting", text(dialog, R.id.conn_word));
         assertEquals(View.GONE, dialog.findViewById(R.id.conn_line).getVisibility());
 
@@ -157,7 +167,14 @@ public class ConnectingScreenTest {
         android.app.Dialog dialog = screen.dialog();
         ShadowLooper.idleMainLooper();
         assertEquals("Connection Error", text(dialog, R.id.conn_error_title));
-        assertEquals("the app's real message, unshortened", message, text(dialog, R.id.conn_error_message));
+        assertEquals("Stream failed to start.", text(dialog, R.id.conn_error_message));
+        assertEquals(View.GONE, dialog.findViewById(R.id.conn_error_detail_text).getVisibility());
+        assertEquals(View.GONE, dialog.findViewById(R.id.conn_rows).getVisibility());
+        dialog.findViewById(R.id.conn_error_details).performClick();
+        assertEquals(View.VISIBLE, dialog.findViewById(R.id.conn_rows).getVisibility());
+        assertEquals(View.VISIBLE, dialog.findViewById(R.id.conn_error_detail_text).getVisibility());
+        assertEquals("diagnostics are not lost", message,
+                text(dialog, R.id.conn_error_message) + "\n" + text(dialog, R.id.conn_error_detail_text));
         assertEquals("Racing Game, Living-room PC", text(dialog, R.id.conn_error_what));
         assertEquals(View.GONE, dialog.findViewById(R.id.conn_cancel).getVisibility());
         assertFalse("nothing is under way", screen.isRingTurning());
@@ -188,6 +205,30 @@ public class ConnectingScreenTest {
     }
 
     @Test
+    public void thePcCannotPutItsOwnDiagnosticAboveShowDetails() {
+        try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+            Activity activity = controller.get();
+            String message = activity.getString(R.string.startup_host_message, "encoder unavailable", 503);
+            ConnectingScreen screen = ConnectingScreen.failure(activity, "Game", "Desk", null,
+                    "Couldn’t connect", message, new ConnectingScreen.Failure() {
+                        @Override public boolean offerNetworkTest() { return false; }
+                        @Override public CharSequence testNetwork() { throw new AssertionError(); }
+                        @Override public void onTryAgain() { }
+                        @Override public void onBack() { }
+                    });
+            screen.showFailure();
+            android.app.Dialog dialog = screen.dialog();
+            assertEquals("The PC could not start this stream.", text(dialog, R.id.conn_error_message));
+            View detail = dialog.findViewById(R.id.conn_error_detail_text);
+            assertEquals(View.GONE, detail.getVisibility());
+            assertTrue(dialog.findViewById(R.id.conn_error_details).performClick());
+            assertEquals(View.VISIBLE, detail.getVisibility());
+            assertEquals("encoder unavailable (error 503)", text(dialog, R.id.conn_error_detail_text));
+            screen.dismiss();
+        }
+    }
+
+    @Test
     public void aFailedNetworkTestCanBeRunAgainAndNeverShowsAnExceptionAsAdvice() throws Exception {
         var preferences = android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication());
         preferences.edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
@@ -204,6 +245,7 @@ public class ConnectingScreenTest {
                     });
             screen.showFailure();
             android.app.Dialog dialog = screen.dialog();
+            dialog.findViewById(R.id.conn_error_details).performClick();
             for (int attempt = 1; attempt <= 2; attempt++) {
                 View test = dialog.findViewById(R.id.conn_test);
                 test.performClick();
@@ -264,13 +306,148 @@ public class ConnectingScreenTest {
         }
     }
 
+    private static void key(ConnectingScreen screen, int action, int key, int source) {
+        long now = android.os.SystemClock.uptimeMillis();
+        screen.dialog().dispatchKeyEvent(new android.view.KeyEvent(now, now, action, key, 0, 0, 1, 0, 0, source));
+    }
+
+    private static void press(ConnectingScreen screen, int key, int source) {
+        key(screen, android.view.KeyEvent.ACTION_DOWN, key, source);
+        key(screen, android.view.KeyEvent.ACTION_UP, key, source);
+        ShadowLooper.idleMainLooper();
+    }
+
+    private static final int PAD = android.view.InputDevice.SOURCE_GAMEPAD;
+    private static final int KEYBOARD = android.view.InputDevice.SOURCE_KEYBOARD;
+
+    private static ConnectingScreen reconnecting(Activity activity, AtomicInteger cancelled) {
+        ConnectingScreen screen = ConnectingScreen.show(activity, "Game", "Desk", "Reconnecting", null, cancelled::incrementAndGet);
+        screen.followsLostStream();
+        return screen;
+    }
+
+    /** A network that stays away for 30 seconds under a player who goes on pressing: the reconnect must live through it. */
+    @Test
+    public void buttonsPressedForTheLostGameDoNotCancelTheReconnect() {
+        InputSource.remember(InputSource.PAD);
+        try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+            AtomicInteger cancelled = new AtomicInteger();
+            ConnectingScreen screen = reconnecting(controller.get(), cancelled);
+            int[] taps = {android.view.KeyEvent.KEYCODE_BUTTON_A, android.view.KeyEvent.KEYCODE_BUTTON_B,
+                    android.view.KeyEvent.KEYCODE_BUTTON_X, android.view.KeyEvent.KEYCODE_BUTTON_R1, android.view.KeyEvent.KEYCODE_BACK};
+            for (int i = 0; i < 120; i++) {
+                press(screen, taps[i % taps.length], PAD);
+                ShadowLooper.idleMainLooper(250, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+            assertFalse(screen.isDismissed());
+            View cancel = screen.dialog().findViewById(R.id.conn_cancel);
+            assertFalse("nothing to press while the buttons are the game's", cancel.isFocused());
+
+            // Whoever lets go finds the focus on Cancel, and has a way out with the controller alone.
+            ShadowLooper.idleMainLooper(ConnectingScreen.QUIET_BEFORE_PRESS_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertTrue(cancel.isFocused());
+            press(screen, android.view.KeyEvent.KEYCODE_BUTTON_B, PAD);
+            assertTrue(screen.isDismissed());
+            assertEquals(1, cancelled.get());
+        }
+    }
+
+    /** Android hands a pad's A on as DPAD_CENTER. */
+    @Test
+    public void okThatBeganInTheQuietSecondNeverCounts() {
+        pressBeganInTheQuietSecond(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+    }
+
+    @Test
+    public void backThatBeganInTheQuietSecondNeverCounts() {
+        pressBeganInTheQuietSecond(android.view.KeyEvent.KEYCODE_BUTTON_B);
+    }
+
+    /** A button of the game at 800 ms begins the second anew, so at 1200 ms Cancel must neither have the focus nor count. */
+    private static void pressBeganInTheQuietSecond(int key) {
+        InputSource.remember(InputSource.PAD);
+        try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+            AtomicInteger cancelled = new AtomicInteger();
+            ConnectingScreen screen = reconnecting(controller.get(), cancelled);
+            ShadowLooper.idleMainLooper(800, java.util.concurrent.TimeUnit.MILLISECONDS);
+            press(screen, android.view.KeyEvent.KEYCODE_BUTTON_X, PAD);
+            ShadowLooper.idleMainLooper(400, java.util.concurrent.TimeUnit.MILLISECONDS);
+            key(screen, android.view.KeyEvent.ACTION_DOWN, key, PAD);
+            ShadowLooper.idleMainLooper(2 * ConnectingScreen.QUIET_BEFORE_PRESS_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            key(screen, android.view.KeyEvent.ACTION_UP, key, PAD);
+            ShadowLooper.idleMainLooper();
+            assertFalse(screen.isDismissed());
+            assertEquals(0, cancelled.get());
+        }
+    }
+
+    /** A stick that drifts sends D-pad presses without end, a held button or key its repeats. */
+    @Test
+    public void aDriftingStickAndHeldButtonsDoNotShutTheWayOut() {
+        InputSource.remember(InputSource.PAD);
+        try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+            AtomicInteger cancelled = new AtomicInteger();
+            ConnectingScreen screen = reconnecting(controller.get(), cancelled);
+            key(screen, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_L2, PAD);
+            for (int i = 0; i < 12; i++) {
+                long now = android.os.SystemClock.uptimeMillis();
+                for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+                    screen.dialog().dispatchKeyEvent(new KeyEvent(now, now, action, KeyEvent.KEYCODE_DPAD_LEFT, 0, 0, 1, 0,
+                            KeyEvent.FLAG_FALLBACK, android.view.InputDevice.SOURCE_JOYSTICK));
+                }
+                screen.dialog().dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_L2,
+                        i + 1, 0, 1, 0, 0, PAD));
+                ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+            assertTrue(screen.dialog().findViewById(R.id.conn_cancel).isFocused());
+            press(screen, KeyEvent.KEYCODE_BUTTON_B, PAD);
+            assertEquals(1, cancelled.get());
+        }
+    }
+
+    @Test
+    public void aRemotesBackAndTouchLeaveAReconnectAtOnce() {
+        for (int way = 0; way < 2; way++) {
+            try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+                AtomicInteger cancelled = new AtomicInteger();
+                ConnectingScreen screen = reconnecting(controller.get(), cancelled);
+                // Android follows a Back only once the window is attached, and sends it no key before.
+                ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                assertTrue(screen.dialog().getWindow().getDecorView().isAttachedToWindow());
+                if (way == 0) press(screen, android.view.KeyEvent.KEYCODE_BACK, KEYBOARD | android.view.InputDevice.SOURCE_DPAD);
+                if (way == 1) screen.dialog().findViewById(R.id.conn_cancel).performClick();
+                ShadowLooper.idleMainLooper();
+                assertEquals("way " + way, 1, cancelled.get());
+            }
+        }
+    }
+
+    /** As the picture freezes a keyboard's first Escape is for the game's own menu. */
+    @Test
+    public void escapeMeantForTheGameDoesNotCancelTheReconnect() {
+        try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+            AtomicInteger cancelled = new AtomicInteger();
+            ConnectingScreen screen = reconnecting(controller.get(), cancelled);
+            press(screen, android.view.KeyEvent.KEYCODE_ESCAPE, KEYBOARD);
+            assertEquals("the first key", 0, cancelled.get());
+            press(screen, android.view.KeyEvent.KEYCODE_W, KEYBOARD);
+            press(screen, android.view.KeyEvent.KEYCODE_ESCAPE, KEYBOARD);
+            press(screen, android.view.KeyEvent.KEYCODE_ENTER, KEYBOARD);
+            press(screen, android.view.KeyEvent.KEYCODE_SPACE, KEYBOARD);
+            assertEquals(0, cancelled.get());
+            ShadowLooper.idleMainLooper(ConnectingScreen.QUIET_BEFORE_PRESS_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            press(screen, android.view.KeyEvent.KEYCODE_ESCAPE, KEYBOARD);
+            assertEquals(1, cancelled.get());
+        }
+    }
+
     /** The panel lets a failed start change what it asked for; a row that opens nothing is not offered. */
     @Test
     public void aFailureOffersTheStreamsSettingsWithTheirValues() {
         ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup();
         AtomicInteger opened = new AtomicInteger();
         String line = ConnectingScreen.settingsLine(controller.get(), 1920, 1080, 60, 20000);
-        assertEquals("1920 × 1080, 60 FPS, 20 Mbps", line);
+        assertEquals("1920 × 1080, 60 fps, 20 Mbps", line);
         ConnectingScreen screen = ConnectingScreen.failure(controller.get(), "Racing Game", "PC", null, "Connection Error", "No.",
                 new ConnectingScreen.Failure() {
                     @Override public void onTryAgain() { }
@@ -293,6 +470,9 @@ public class ConnectingScreenTest {
         android.app.Dialog dialog = screen.dialog();
         ShadowLooper.idleMainLooper();
         View row = dialog.findViewById(R.id.conn_settings);
+        assertEquals(View.GONE, dialog.findViewById(R.id.conn_rows).getVisibility());
+        dialog.findViewById(R.id.conn_error_details).performClick();
+        assertEquals(View.VISIBLE, dialog.findViewById(R.id.conn_rows).getVisibility());
         assertEquals(View.VISIBLE, row.getVisibility());
         assertEquals("Stream settings\n" + line, text(dialog, R.id.conn_settings));
         assertEquals("Stream settings, " + line, row.getContentDescription().toString());
@@ -391,6 +571,40 @@ public class ConnectingScreenTest {
         return bounds;
     }
 
+    /** Large type on a small phone: a name wider than the line ends it behind its hyphen, never inside a word. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "de-w360dp-h640dp-port-xhdpi")
+    public void aLongNameBreaksAtItsHyphen() {
+        RuntimeEnvironment.setFontScale(2f);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            String game = "Landwirtschafts-Simulator 25";
+            ConnectingScreen screen = ConnectingScreen.failure(controller.get(), game, "Studio-PC", null, "Verbindung", "Nein.",
+                    new ConnectingScreen.Failure() {
+                        @Override public void onTryAgain() { }
+
+                        @Override public CharSequence testNetwork() {
+                            return "";
+                        }
+
+                        @Override public void onBack() { }
+                    });
+            screen.showFailure();
+            ShadowLooper.idleMainLooper();
+            TextView what = screen.dialog().findViewById(R.id.conn_error_what);
+            android.text.Layout lines = what.getLayout();
+            assertTrue("too wide for one line", lines.getLineCount() > 1);
+            for (int i = 0; i < lines.getLineCount() - 1; i++) {
+                char last = what.getText().charAt(lines.getLineEnd(i) - 1);
+                assertFalse("line " + i + " ends inside a word", Character.isLetterOrDigit(last));
+            }
+            assertEquals("read aloud it is one name", game + ", Studio-PC", what.getContentDescription().toString());
+            screen.dismiss();
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+        }
+    }
+
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Config(qualifiers = "de-w360dp-h640dp-port-notnight-xhdpi")
@@ -421,7 +635,7 @@ public class ConnectingScreenTest {
             failed.showFailure();
             ShadowLooper.idleMainLooper();
             ScrollView scroll = failed.dialog().findViewById(R.id.conn_error_scroll);
-            assertEquals(AppTheme.Look.NIGHT, AppTheme.look(scroll.getContext()));
+            assertEquals("the look of the screen the game was picked on", AppTheme.Look.DAY, AppTheme.look(scroll.getContext()));
             assertTrue(scroll.getClipToPadding());
             assertEquals("the reason and the action are both visible from the top", 0, scroll.getScrollY());
             View retry = failed.dialog().findViewById(R.id.conn_retry);
@@ -469,7 +683,18 @@ public class ConnectingScreenTest {
                 visibleButton(failed.dialog().findViewById(R.id.conn_back));
                 ScrollView scroll = failed.dialog().findViewById(R.id.conn_error_scroll);
                 assertEquals(settings ? "Stream settings" : "Back", 0, scroll.getScrollY());
-                assertEquals(reason, text(failed.dialog(), R.id.conn_error_message));
+                String first = text(failed.dialog(), R.id.conn_error_message);
+                assertEquals(reason.substring(0, reason.indexOf(". ") + 1), first);
+                View detail = failed.dialog().findViewById(R.id.conn_error_detail_text);
+                assertEquals(View.GONE, detail.getVisibility());
+                View more = failed.dialog().findViewById(R.id.conn_error_details);
+                assertTrue(more.performClick());
+                ShadowLooper.idleMainLooper();
+                visibleButton(action);
+                assertEquals(View.VISIBLE, detail.getVisibility());
+                assertEquals(reason, first + " " + text(failed.dialog(), R.id.conn_error_detail_text));
+                assertTrue(more.performClick());
+                assertEquals(View.GONE, detail.getVisibility());
                 failed.dismiss();
             }
         } finally {
@@ -499,7 +724,11 @@ public class ConnectingScreenTest {
             text.setSmoothScrollingEnabled(false);
             assertTrue(text.canScrollVertically(1));
             screen.dialog().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN));
-            assertTrue(text.getScrollY() > 0);
+            int down = text.getScrollY();
+            assertTrue(down > 0);
+            assertTrue(show.hasFocus());
+            screen.dialog().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP));
+            assertTrue("and back up again, still from the button", text.getScrollY() < down);
             assertTrue(show.hasFocus());
             assertTrue(cancel.requestFocus());
             screen.showCurtain(null, attention, "Login window", () -> { });
@@ -510,6 +739,88 @@ public class ConnectingScreenTest {
             RuntimeEnvironment.setFontScale(1f);
             InputSource.remember(InputSource.NONE);
         }
+    }
+
+    /** nightjar#448: a stick pushed off the button must not land on the game's name, the PC and the word under them. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w960dp-h600dp-land-night-xhdpi")
+    public void theWordsOfAStartAreNoFocusStop() {
+        InputSource.remember(InputSource.PAD);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            ConnectingScreen screen = ConnectingScreen.show(controller.get(), "Racing Game", "PC", "Starting", null, () -> { });
+            ShadowLooper.idleMainLooper();
+            View window = screen.dialog().getWindow().getDecorView();
+            assertNull("nothing has the focus before Cancel takes it", window.findFocus());
+            ShadowLooper.idleMainLooper(650, java.util.concurrent.TimeUnit.MILLISECONDS);
+            View cancel = screen.dialog().findViewById(R.id.conn_cancel);
+            assertTrue(cancel.hasFocus());
+            for (int direction : new int[] {View.FOCUS_UP, View.FOCUS_DOWN, View.FOCUS_LEFT, View.FOCUS_RIGHT}) {
+                assertNull("direction " + direction, cancel.focusSearch(direction));
+            }
+            // What the first press after a touch does: Android looks for the first stop from the top.
+            cancel.clearFocus();
+            window.restoreDefaultFocus();
+            assertTrue(cancel.hasFocus());
+            screen.dismiss();
+        } finally {
+            InputSource.remember(InputSource.NONE);
+        }
+    }
+
+    /** A long reason still scrolls by keys to its last row and back, and nothing draws a box over the whole page on the way. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "de-w851dp-h393dp-land-night-xhdpi")
+    public void aLongReasonScrollsByKeysWithoutABoxAroundThePage() {
+        RuntimeEnvironment.setFontScale(2f);
+        InputSource.remember(InputSource.PAD);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            Activity activity = controller.get();
+            String reason = String.join(" ", java.util.Collections.nCopies(6, activity.getString(R.string.startup_device_resolution_unsupported)));
+            ConnectingScreen screen = ConnectingScreen.failure(activity, "Racing Game", "PC", null, activity.getString(R.string.conn_error_title), reason,
+                    new ConnectingScreen.Failure() {
+                        @Override public void onTryAgain() { }
+                        @Override public CharSequence testNetwork() { return ""; }
+                        @Override public void onBack() { }
+                    });
+            screen.showFailure();
+            ShadowLooper.idleMainLooper();
+            ScrollView page = screen.dialog().findViewById(R.id.conn_error_scroll);
+            page.setSmoothScrollingEnabled(false);
+            View retry = screen.dialog().findViewById(R.id.conn_retry);
+            View back = screen.dialog().findViewById(R.id.conn_back);
+            View test = screen.dialog().findViewById(R.id.conn_test);
+            assertTrue(retry.hasFocus());
+            press(screen, page, KeyEvent.KEYCODE_DPAD_UP, back);
+            assertEquals("the page is back at its top", 0, page.getScrollY());
+            press(screen, page, KeyEvent.KEYCODE_DPAD_DOWN, retry);
+            View more = screen.dialog().findViewById(R.id.conn_error_details);
+            press(screen, page, KeyEvent.KEYCODE_DPAD_DOWN, more);
+            more.performClick();
+            ShadowLooper.idleMainLooper();
+            press(screen, page, KeyEvent.KEYCODE_DPAD_DOWN, test);
+            screen.dismiss();
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+            InputSource.remember(InputSource.NONE);
+        }
+    }
+
+    /** Presses a direction until {@code target} has the focus and is in sight. Every press must move the page or the focus. */
+    private static void press(ConnectingScreen screen, ScrollView page, int key, View target) {
+        View window = screen.dialog().getWindow().getDecorView();
+        for (int presses = 0; presses < 40 && !target.hasFocus(); presses++) {
+            int scrolled = page.getScrollY();
+            View focused = window.findFocus();
+            screen.dialog().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+            screen.dialog().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+            ShadowLooper.idleMainLooper();
+            assertTrue("press " + presses, page.getScrollY() != scrolled || window.findFocus() != focused);
+            assertFalse("a box over the whole page", page.isFocused() && page.getDefaultFocusHighlightEnabled());
+        }
+        assertTrue(target.hasFocus());
+        visibleButton(target);
     }
 
     /** nightjar#7: Cancel button's focus ring/halo must not be clipped by its parent containers in portrait or TV landscape. */
@@ -546,6 +857,64 @@ public class ConnectingScreenTest {
             screen.dismiss();
         } finally {
             controller.pause().stop().destroy();
+        }
+    }
+
+    /** A TV may cut off its edge: Back, which takes focus, stands inside what every set shows. */
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    public void onATvTheFailurePagesBackIsOutOfTheOverscan() {
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            ConnectingScreen screen = ConnectingScreen.failure(controller.get(), "Racing Game", "PC", null, "Connection Error", "No.",
+                    new ConnectingScreen.Failure() {
+                        @Override public void onTryAgain() { }
+                        @Override public CharSequence testNetwork() { return "Fine"; }
+                        @Override public void onBack() { }
+                    });
+            screen.showFailure();
+            ShadowLooper.idleMainLooper();
+            View back = screen.dialog().findViewById(R.id.conn_back);
+            int[] at = new int[2];
+            back.getLocationInWindow(at);
+            assertTrue("Back starts at " + at[1], at[1] >= back.getResources().getDimensionPixelSize(R.dimen.shell_overscan_vertical));
+            screen.dismiss();
+        }
+    }
+
+    /** A game's wide art fills the window; a cover stands sharp beside the words, over its own colours, and never over them. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    public void aCoverStandsBesideTheWordsAndWideArtHasNoCover() {
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            ConnectingScreen screen = ConnectingScreen.show(controller.get(), "Racing Game", "PC", "Connecting", null, () -> { });
+            screen.showCover(android.graphics.Bitmap.createBitmap(200, 300, android.graphics.Bitmap.Config.ARGB_8888));
+            ShadowLooper.idleMainLooper();
+            View cover = screen.dialog().findViewById(R.id.conn_cover);
+            assertEquals(View.VISIBLE, cover.getVisibility());
+            Rect art = new Rect(), words = new Rect();
+            assertTrue(cover.getGlobalVisibleRect(art));
+            assertEquals("whole", cover.getHeight(), art.height());
+            assertTrue(screen.dialog().findViewById(R.id.conn_title).getGlobalVisibleRect(words));
+            assertTrue(words.right <= art.left);
+            screen.showCover(android.graphics.Bitmap.createBitmap(320, 180, android.graphics.Bitmap.Config.ARGB_8888));
+            ShadowLooper.idleMainLooper();
+            assertEquals(View.GONE, cover.getVisibility());
+            screen.dismiss();
+        }
+    }
+
+    /** The words of a failure stay readable over any picture: both scrims together are as strong as the words need, to their end. */
+    @Test
+    public void theScrimReachesAsFarAsTheWords() {
+        for (float end : new float[] {.45f, .6f, .8f}) {
+            for (float x = 0f; x <= end; x += .05f) {
+                float t = Math.max(0f, Math.min(1f, (x - .38f) / .46f));
+                float art = .74f * (1f - t * t * (3f - 2f * t));
+                float both = 1f - (1f - art) * (1f - WordsScrim.missing(x, end, .74f));
+                assertTrue(x + " of " + end + ": " + both, both >= .739f);
+            }
+            assertEquals("the far side keeps the picture", 0f, WordsScrim.missing(1.2f, end, .74f), 0f);
         }
     }
 

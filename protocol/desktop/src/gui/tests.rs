@@ -705,6 +705,50 @@ fn a_streams_every_frame_says_it_is_over_video_before_anything_else() {
     );
 }
 
+/// The software decoding badge goes after a few seconds (`stream/software_badge.rs`), and with it
+/// the overlay that was drawn for its sake. So `draw_overlay` and its digest go by the badge on
+/// show, never by the notice, which stays for the statistics.
+#[test]
+fn a_badge_that_is_gone_no_longer_keeps_the_overlay_drawn() {
+    let overlay = include_str!("../app/overlay.rs");
+    assert!(!overlay.contains("decoder_fallback_notice"));
+    let draw = &overlay[overlay.find("fn draw_overlay(").expect("draw_overlay")..];
+    let skips = &draw[..draw.find("return false").expect("the early return")];
+    assert!(skips.contains("let software_badge = s.software_badge().is_some();"));
+    assert!(skips.contains("&& !software_badge"));
+    let digest = &overlay[overlay.find("fn overlay_digest(").expect("the digest")..];
+    assert!(digest.contains("s.software_badge().hash("));
+    // The stream's loop takes it down, by what can be seen of the window.
+    let session = include_str!("../app/session.rs");
+    let call = "streaming.follow_software_badge(launcher::picture_seen(win_flags));";
+    assert_eq!(session.matches(call).count(), 1);
+    assert_eq!(session.matches("follow_software_badge(").count(), 1);
+}
+
+/// The closed Control Center's fade asks for frames at the open one's pace, not for the next as soon as one
+/// is out: that was a hundred of them in an eighth of a second. No picture of the screen has any of it.
+#[test]
+fn the_closing_control_center_keeps_the_menus_pace_and_out_of_screenshots() {
+    let session = include_str!("../app/session.rs");
+    assert_eq!(session.matches("|| streaming.menu_turn.going()").count(), 2);
+    assert_eq!(session.matches("menu_turn.overdue(").count(), 1);
+    let capture = &session[session
+        .find("if screenshot || agent_capture {")
+        .expect("the capture")..];
+    assert!(capture[..250].contains("streaming.menu_turn.is_gone();"));
+    let overlay = include_str!("../app/overlay.rs");
+    let draw = &overlay[overlay.find("fn draw_overlay(").expect("draw_overlay")..];
+    assert!(!draw.contains("needs_redraw |= leaving"));
+    let tile = include_str!("../app/control_center/pages.rs");
+    let tile = &tile[tile.find("SCREENSHOT => {").expect("the tile")..];
+    let gone = tile.find("s.menu_turn.is_gone();").expect("clean");
+    assert!(
+        gone < tile
+            .find("screenshot_after_menu = true")
+            .expect("the picture")
+    );
+}
+
 #[test]
 fn follow_focus_scrolls_to_the_row_that_arrow_keys_reach() {
     let ctx = egui::Context::default();
@@ -1210,5 +1254,54 @@ fn a_finger_taps_beside_one_that_rests_on_a_duo() {
         );
         gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 3, 0.25, 0.15), scale);
         assert!(scroll_page(&mut gui, 5.2).1, "one finger alone");
+    }
+}
+
+/// The launcher offers the Interface sizes over 250 % by the window's size, which `run` passes on, and
+/// the stream's overlay measures the same window (nightjar#442). SDL's dummy driver needs no display.
+#[cfg(not(target_vendor = "apple"))] // There SDL starts its video on the process's main thread only.
+#[test]
+fn the_windows_real_size_decides_on_the_large_interface_sizes() {
+    use crate::sdl;
+    use nightjar_desktop_ui::ui::viewport_scale::offers;
+    let _guard = sdl::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: this test owns SDL's video and everything it makes, on one thread.
+    unsafe {
+        // Over whatever SDL_VIDEO_DRIVER says where the tests run.
+        assert!(SDL_SetHintWithPriority(
+            SDL_HINT_VIDEO_DRIVER,
+            c"dummy".as_ptr(),
+            SDL_HINT_OVERRIDE
+        ));
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", sdl::error());
+        for (w, h, largest) in [(3840, 2160, 400), (2560, 1440, 300), (1280, 800, 250)] {
+            let window = SDL_CreateWindow(c"Size test".as_ptr(), w, h, SDL_WINDOW_HIDDEN);
+            assert!(!window.is_null(), "{}", sdl::error());
+            let renderer = SDL_CreateRenderer(window, c"software".as_ptr());
+            assert!(!renderer.is_null(), "{}", sdl::error());
+            let mut gui = Gui::new();
+            // Again at the large size: what the window has room for doesn't depend on the size shown.
+            for _ in 0..3 {
+                let mut size = None;
+                gui.run(window, renderer, |ui| {
+                    size = ui.input(|i| i.viewport().inner_rect.map(|rect| rect.size()));
+                })
+                .textures_delta
+                .clear();
+                assert_eq!(size, Some(Vec2::new(w as f32, h as f32)));
+                for step in [300, 400] {
+                    assert_eq!(offers(step, size), step <= largest, "{step} % in {w}x{h}");
+                }
+                assert_eq!(
+                    gui.follow_overlay_zoom(window, 400, None),
+                    largest as f32 / 100.0,
+                    "the overlay in {w}x{h}"
+                );
+            }
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+        }
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
     }
 }

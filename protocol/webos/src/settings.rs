@@ -5,6 +5,8 @@ use nightjar_desktop_config::config::{AudioChannels, CodecPreference, HostDispla
 use nightjar_desktop_config::stream_types::{Display, stream_mode};
 use nightjar_policy::viewport_scale::{FormFactor, Viewport, scale};
 
+use crate::decoder_limit::{LARGE_PICTURE_KBPS, Limit, Mode};
+
 /// The panel assumed when the TV does not say: 4K at 60 Hz.
 const FALLBACK_DISPLAY: Display = Display {
     width: 3840,
@@ -87,9 +89,15 @@ pub struct StreamOptions {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The panel's rate x 100 where the TV reported it, else 0.
+    pub screen_rate_x100: u32,
     pub bitrate_kbps: u32,
+    /// The bitrate is Automatic's, not one the player chose.
+    pub bitrate_automatic: bool,
     pub codec: Codec,
     pub hdr: bool,
+    /// 10-bit color without HDR (10-bit SDR color); HDR wins where both are on.
+    pub sdr_10bit: bool,
     pub surround: bool,
     pub play_audio_on_host: bool,
     pub sops: bool,
@@ -108,10 +116,15 @@ impl StreamOptions {
     /// where the TV's output takes six channels, else stereo.
     pub fn from_settings(settings: &Settings, display: Display, multichannel: bool) -> Self {
         let (width, height, fps, _) = stream_mode(settings, display);
+        // The settings store Automatic as 0. A number set for PyroWave, which the TV does not play,
+        // was not chosen for the codec it plays instead.
+        let bitrate_automatic = settings.bitrate_kbps == 0 || settings.codec.is_pyrowave();
         let bitrate_kbps = if settings.bitrate_kbps == 0 {
             nightjar_policy::bitrate::default_kbps(width, height, fps)
         } else {
-            settings.bitrate_kbps
+            settings
+                .bitrate_kbps
+                .min(nightjar_policy::bitrate::MAX_BITRATE_KBPS)
         };
         let codec = match settings.codec {
             CodecPreference::H264 => Codec::H264,
@@ -126,9 +139,12 @@ impl StreamOptions {
             width,
             height,
             fps,
+            screen_rate_x100: display.told_refresh_x100(),
             bitrate_kbps,
+            bitrate_automatic,
             codec,
             hdr: settings.hdr,
+            sdr_10bit: settings.sdr_10bit,
             surround: multichannel && settings.audio != AudioChannels::Stereo,
             play_audio_on_host: settings.play_audio_on_host,
             sops: false,
@@ -145,11 +161,71 @@ impl StreamOptions {
         }
     }
 
+    /// A TV limit may have prevented a saved choice from running. This stream cannot judge it.
+    pub fn hides_picture_choice(&self, settings: &Settings) -> bool {
+        (settings.bitrate_kbps != 0 && settings.bitrate_kbps != self.bitrate_kbps)
+            || (settings.fps != 0 && settings.fps != self.fps)
+            || (settings.hdr && !self.hdr)
+            || match settings.codec {
+                CodecPreference::Auto => false,
+                CodecPreference::H264 => self.codec != Codec::H264,
+                CodecPreference::Hevc => self.codec != Codec::Hevc,
+                CodecPreference::Av1 => self.codec != Codec::Av1,
+                CodecPreference::PyroWave | CodecPreference::PyroWave444 => true,
+            }
+    }
+
+    /// Only a display-following dimension or refresh rate may change on a decoder retry.
+    /// Keep a lower measured start or an in-stream bitrate the player chose.
+    pub fn simplify_picture(&mut self, settings: &Settings) -> bool {
+        let native = settings.width == 0 || settings.height == 0;
+        let Some([w, h, rate]) = nightjar_policy::recovery::video_retry(
+            settings.auto_reconnect,
+            false,
+            !settings.dual_screen,
+            settings.codec.is_pyrowave(),
+            [
+                if native { self.width } else { 0 },
+                if native { self.height } else { 0 },
+                if settings.fps == 0 { self.fps } else { 0 },
+            ],
+        ) else {
+            return false;
+        };
+        if w == 0 && rate == 0 {
+            return false;
+        }
+        if w != 0 {
+            (self.width, self.height) = (w, h);
+        }
+        if rate != 0 {
+            self.fps = rate;
+        }
+        if self.bitrate_automatic && !settings.lower_bitrate.keeps() {
+            self.bitrate_kbps = self
+                .bitrate_kbps
+                .min(nightjar_policy::bitrate::default_kbps(
+                    self.width,
+                    self.height,
+                    self.fps,
+                ));
+        }
+        true
+    }
+
+    /// Remote Input shows no picture: the plainest stream, as on the desktop, which every TV and
+    /// PC takes. The PC's display and sound settings stay the player's.
+    pub fn for_input_only(&mut self) {
+        (self.width, self.height, self.fps) = (1280, 720, 60);
+        self.codec = Codec::H264;
+        (self.hdr, self.sdr_10bit, self.surround) = (false, false, false);
+    }
+
     /// Caps the stream at what the legacy NDL v1 path decodes (webOS 4 and earlier): H.264
-    /// through 1920x1080 at 60 fps, stereo, no HDR. Applied before stream notices and negotiation
+    /// within the TV's own `limit`, stereo, no HDR. Applied before stream notices and negotiation
     /// so explicit 4K/HEVC/HDR/surround settings still stream and the user sees a notice when an
     /// explicit choice was adjusted. Returns `true` if any setting was narrowed or changed.
-    pub fn limit_to_legacy(&mut self) -> bool {
+    pub fn limit_to_legacy(&mut self, limit: Limit) -> bool {
         let before = (
             self.width,
             self.height,
@@ -158,27 +234,37 @@ impl StreamOptions {
             self.codec,
             self.hdr,
             self.surround,
+            self.sdr_10bit,
         );
-        let scaled = self.width > 1920 || self.height > 1080;
-        if scaled {
-            let scale =
-                (1920.0 / f64::from(self.width.max(1))).min(1080.0 / f64::from(self.height.max(1)));
-            // Even sizes, as encoders require; never below a usable picture.
-            let even = |v: f64| ((v as u32) & !1).max(2);
-            self.width = even(f64::from(self.width) * scale);
-            self.height = even(f64::from(self.height) * scale);
-        }
-        self.fps = self.fps.min(60);
+        let mode = limit.fit(Mode {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+        });
+        let scaled = (mode.width, mode.height) != (self.width, self.height);
+        (self.width, self.height, self.fps) = (mode.width, mode.height, mode.fps);
         let codec_narrowed = !matches!(self.codec, Codec::Auto | Codec::H264);
         self.codec = Codec::H264;
         self.hdr = false;
+        self.sdr_10bit = false;
         self.surround = false;
-        if scaled {
+        // Above 1080p60 a bitrate the player chose stays as chosen until the TV showed nothing at
+        // it: `PictureWatch` looks after the picture there. Automatic keeps to LG's figure.
+        let chosen_stays = mode.above_safe() && !self.bitrate_automatic;
+        if scaled && !chosen_stays {
             // A bitrate chosen for the bigger picture would swamp the old decoder and the
             // network; the default for the capped size is the ceiling. A bitrate chosen for
             // a picture already inside the cap is the user's and stays.
             let ceiling = nightjar_policy::bitrate::default_kbps(self.width, self.height, self.fps);
             self.bitrate_kbps = self.bitrate_kbps.min(ceiling);
+        }
+        if mode.above_safe() {
+            let most = if self.bitrate_automatic {
+                LARGE_PICTURE_KBPS
+            } else {
+                limit.chosen_kbps
+            };
+            self.bitrate_kbps = self.bitrate_kbps.min(most);
         }
         self.width != before.0
             || self.height != before.1
@@ -187,13 +273,14 @@ impl StreamOptions {
             || codec_narrowed
             || self.hdr != before.5
             || self.surround != before.6
+            || self.sdr_10bit != before.7
     }
 
     /// Like [`Self::limit_to_legacy`], but also checks the user's original settings so preferences
     /// already dropped during legacy initialization (such as surround audio when `multichannel` is
     /// `false`, or PyroWave mapped to `Codec::Auto`) still report an accurate adjustment notice.
-    pub fn limit_to_legacy_for(&mut self, settings: &Settings) -> bool {
-        let narrowed = self.limit_to_legacy();
+    pub fn limit_to_legacy_for(&mut self, settings: &Settings, limit: Limit) -> bool {
+        let narrowed = self.limit_to_legacy(limit);
         narrowed
             || settings.audio != AudioChannels::Stereo
             || !matches!(
@@ -201,6 +288,25 @@ impl StreamOptions {
                 CodecPreference::Auto | CodecPreference::H264
             )
             || settings.hdr
+    }
+
+    /// The bitrate a start with these options begins with, for a stream that runs at `set_kbps`
+    /// now; `limit` is an older TV's. None where such a start could not keep `set_kbps`, as with a
+    /// picture set larger than the TV plays: then there is nothing to offer.
+    pub fn next_start_kbps(mut self, limit: Option<Limit>, set_kbps: u32) -> Option<u32> {
+        if let Some(limit) = limit {
+            let mut kept = Self {
+                bitrate_kbps: set_kbps,
+                bitrate_automatic: false,
+                ..self.clone()
+            };
+            kept.limit_to_legacy(limit);
+            if kept.bitrate_kbps != set_kbps {
+                return None;
+            }
+            self.limit_to_legacy(limit);
+        }
+        Some(self.bitrate_kbps)
     }
 
     pub fn codec_name(&self) -> &'static str {
@@ -264,6 +370,59 @@ mod tests {
     }
 
     #[test]
+    fn decoder_retry_only_simplifies_display_following_options() {
+        let d = tv_display(Some((3840, 2160)), Some(120), None);
+        let auto = Settings::default();
+        let mut options = StreamOptions::from_settings(&auto, d, false);
+        options.bitrate_kbps = 4_000;
+        assert!(options.simplify_picture(&auto));
+        assert_eq!(
+            (options.width, options.height, options.fps),
+            (1280, 720, 60)
+        );
+        assert_eq!(options.bitrate_kbps, 4_000);
+        assert!(!options.simplify_picture(&auto));
+
+        let manual = Settings {
+            width: 2560,
+            height: 1440,
+            fps: 90,
+            bitrate_kbps: 32_000,
+            codec: CodecPreference::Hevc,
+            ..Settings::default()
+        };
+        let mut options = StreamOptions::from_settings(&manual, d, false);
+        assert!(!options.simplify_picture(&manual));
+        let auto_rate = Settings { fps: 0, ..manual };
+        let mut options = StreamOptions::from_settings(&auto_rate, d, false);
+        assert!(options.simplify_picture(&auto_rate));
+        assert_eq!(
+            (options.width, options.height, options.fps),
+            (2560, 1440, 60)
+        );
+        assert_eq!(options.bitrate_kbps, 32_000);
+        assert_eq!(options.codec, Codec::Hevc);
+
+        for excluded in [
+            Settings {
+                auto_reconnect: false,
+                ..Settings::default()
+            },
+            Settings {
+                dual_screen: true,
+                ..Settings::default()
+            },
+            Settings {
+                codec: CodecPreference::PyroWave,
+                ..Settings::default()
+            },
+        ] {
+            let mut options = StreamOptions::from_settings(&excluded, d, false);
+            assert!(!options.simplify_picture(&excluded));
+        }
+    }
+
+    #[test]
     fn automatic_follows_the_whole_panel() {
         let settings = Settings::default();
         // A 120 Hz 4K panel streams at 4K120, an 8K one at 8K: the TV warns, it does not hold back.
@@ -314,6 +473,16 @@ mod tests {
     }
 
     #[test]
+    fn the_pc_is_told_the_panels_rate_only_when_the_tv_reported_one() {
+        let told = |hz| {
+            let display = tv_display(Some((3840, 2160)), hz, Some(8));
+            StreamOptions::from_settings(&Settings::default(), display, false).screen_rate_x100
+        };
+        assert_eq!(told(Some(120)), 12000);
+        assert_eq!(told(None), 0);
+    }
+
+    #[test]
     fn old_webos_caps_the_native_display_at_1080p60() {
         // A 4K panel on webOS 4.4: native stops at 1080p60, reported rate and all.
         let d = tv_display(Some((3840, 2160)), Some(120), Some(4));
@@ -356,7 +525,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_limits_hide_a_trial_but_automatic_picture_choices_do_not() {
+        let display = tv_display(Some((3840, 2160)), Some(120), Some(4));
+        let mut settings = Settings {
+            width: 3840,
+            height: 2160,
+            fps: 0,
+            bitrate_kbps: 40_000,
+            ..Settings::default()
+        };
+        let mut options = StreamOptions::from_settings(&settings, display, false);
+        assert!(!options.hides_picture_choice(&settings));
+        options.limit_to_legacy(Limit::from_answer(None));
+        assert_eq!(options.bitrate_kbps, 20_000);
+        assert!(options.hides_picture_choice(&settings));
+        settings.bitrate_kbps = 0;
+        assert!(!options.hides_picture_choice(&settings));
+        settings.fps = 120;
+        assert!(options.hides_picture_choice(&settings));
+        settings.fps = 0;
+        settings.codec = CodecPreference::Hevc;
+        assert!(options.hides_picture_choice(&settings));
+    }
+
+    #[test]
     fn legacy_limit_caps_negotiation_at_h264_1080p60_stereo() {
+        let safe = Limit::from_answer(None);
         let settings = Settings {
             width: 3840,
             height: 2160,
@@ -372,7 +566,7 @@ mod tests {
             tv_display(Some((3840, 2160)), Some(120), Some(4)),
             true,
         );
-        assert!(options.limit_to_legacy());
+        assert!(options.limit_to_legacy(safe));
         assert_eq!(
             (options.width, options.height, options.fps),
             (1920, 1080, 60)
@@ -380,7 +574,10 @@ mod tests {
         assert_eq!(options.codec, Codec::H264);
         assert!(!options.hdr && !options.surround);
         assert_eq!(options.bitrate_kbps, 20_000);
-        assert!(!options.limit_to_legacy(), "idempotent once already capped");
+        assert!(
+            !options.limit_to_legacy(safe),
+            "idempotent once already capped"
+        );
 
         // Ultrawide keeps its shape inside the cap, with even sizes.
         let mut wide = StreamOptions::from_settings(
@@ -393,7 +590,7 @@ mod tests {
             tv_display(None, None, Some(4)),
             false,
         );
-        wide.limit_to_legacy();
+        wide.limit_to_legacy(safe);
         assert_eq!((wide.width, wide.height), (1920, 802));
 
         // Already inside the cap: only codec, HDR and surround are forced.
@@ -408,11 +605,20 @@ mod tests {
             tv_display(None, None, Some(4)),
             false,
         );
-        small.limit_to_legacy();
+        small.limit_to_legacy(safe);
         assert_eq!(
             (small.width, small.height, small.fps, small.bitrate_kbps),
             (1280, 720, 30, 5_000)
         );
+
+        // Remote Input asks for nothing a legacy TV would have to narrow.
+        let mut input = small;
+        (input.width, input.height, input.fps) = (3840, 2160, 120);
+        (input.codec, input.hdr, input.surround) = (Codec::Av1, true, true);
+        input.for_input_only();
+        assert_eq!((input.width, input.height, input.fps), (1280, 720, 60));
+        assert_eq!(input.codec, Codec::H264);
+        assert!(!input.limit_to_legacy(safe));
 
         // Surround-only preference with multichannel=false (as on legacy init) still reports adjustment.
         let surround_only = Settings {
@@ -424,7 +630,7 @@ mod tests {
         };
         let mut opts =
             StreamOptions::from_settings(&surround_only, tv_display(None, None, Some(4)), false);
-        assert!(opts.limit_to_legacy_for(&surround_only));
+        assert!(opts.limit_to_legacy_for(&surround_only, safe));
         assert!(!opts.surround);
 
         // PyroWave-only preference on legacy reports legacy H.264 adjustment rather than "Automatic".
@@ -437,14 +643,200 @@ mod tests {
         };
         let mut opts =
             StreamOptions::from_settings(&pyrowave_only, tv_display(None, None, Some(4)), false);
-        assert!(opts.limit_to_legacy_for(&pyrowave_only));
+        assert!(opts.limit_to_legacy_for(&pyrowave_only, safe));
         assert_eq!(opts.codec, Codec::H264);
 
         // Default 1080p60 Auto/Stereo/SDR settings need no legacy adjustment notice.
         let defaults = Settings::default();
         let mut opts =
             StreamOptions::from_settings(&defaults, tv_display(None, None, Some(4)), false);
-        assert!(!opts.limit_to_legacy_for(&defaults));
+        assert!(!opts.limit_to_legacy_for(&defaults, safe));
+    }
+
+    /// The TV's own limit raises what a player may choose on webOS 4, not what Native and
+    /// Automatic choose there.
+    #[test]
+    fn an_older_4k_tv_streams_4k_only_when_asked_to() {
+        let uhd = |fps| {
+            Limit::from_answer(Some(Mode {
+                width: 3840,
+                height: 2160,
+                fps,
+            }))
+        };
+        let stream = |settings: &Settings, limit| {
+            let display = tv_display(Some((3840, 2160)), Some(60), Some(4));
+            let mut options = StreamOptions::from_settings(settings, display, false);
+            let told = options.limit_to_legacy_for(settings, limit);
+            let mode = (options.width, options.height, options.fps);
+            (mode, options.bitrate_kbps, told)
+        };
+        let native = Settings::default();
+        for limit in [uhd(60), uhd(30), Limit::from_answer(None)] {
+            assert_eq!(
+                stream(&native, limit),
+                ((1920, 1080, 60), 20_000, false),
+                "{limit:?}"
+            );
+        }
+        let chosen = |bitrate_kbps| Settings {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_kbps,
+            ..Settings::default()
+        };
+        // LG documents 50 Mbps for 4K H.264: the default there is 80.
+        assert_eq!(
+            stream(&chosen(0), uhd(60)),
+            ((3840, 2160, 60), LARGE_PICTURE_KBPS, true)
+        );
+        assert_eq!(
+            stream(&chosen(30_000), uhd(60)),
+            ((3840, 2160, 60), 30_000, false)
+        );
+        assert_eq!(
+            stream(&chosen(0), uhd(30)),
+            ((2560, 1440, 60), 35_556, true)
+        );
+        assert_eq!(
+            stream(&chosen(0), Limit::from_answer(None)),
+            ((1920, 1080, 60), 20_000, true)
+        );
+    }
+
+    /// Above 1080p60 LG's figure holds Automatic only. Which of the two it is comes from the
+    /// setting: 80 Mbps chosen by hand is also what Automatic would take for 4K at 60 fps.
+    #[test]
+    fn an_older_tv_keeps_a_bitrate_chosen_by_hand_above_1080p() {
+        let uhd = |fps| {
+            Limit::from_answer(Some(Mode {
+                width: 3840,
+                height: 2160,
+                fps,
+            }))
+        };
+        let no_answer = Limit::from_answer(None);
+        // More than LG's figure was too much for this one.
+        let mut held = uhd(60);
+        held.chosen_kbps = LARGE_PICTURE_KBPS;
+        let stream = |(width, height), bitrate_kbps, limit| {
+            let settings = Settings {
+                width,
+                height,
+                fps: 60,
+                bitrate_kbps,
+                ..Settings::default()
+            };
+            let display = tv_display(Some((3840, 2160)), Some(60), Some(4));
+            let mut options = StreamOptions::from_settings(&settings, display, false);
+            let told = options.limit_to_legacy_for(&settings, limit);
+            let once = (options.width, options.height, options.bitrate_kbps);
+            // Connecting applies the limit a second time.
+            assert!(!options.limit_to_legacy(limit), "{once:?}");
+            assert_eq!((options.width, options.height, options.bitrate_kbps), once);
+            (once, told)
+        };
+        let (uhd_picture, qhd, full_hd) = ((3840, 2160), (2560, 1440), (1920, 1080));
+        for (picture, kbps, limit, expected) in [
+            // Automatic above 1080p.
+            (uhd_picture, 0, uhd(60), ((3840, 2160, 50_000), true)),
+            (uhd_picture, 0, uhd(30), ((2560, 1440, 35_556), true)),
+            (qhd, 0, uhd(60), ((2560, 1440, 35_556), false)),
+            // Chosen above 1080p, also where the TV gets a smaller picture than was chosen.
+            (uhd_picture, 80_000, uhd(60), ((3840, 2160, 80_000), false)),
+            (uhd_picture, 60_000, uhd(30), ((2560, 1440, 60_000), true)),
+            (qhd, 60_000, uhd(60), ((2560, 1440, 60_000), false)),
+            (uhd_picture, 80_000, held, ((3840, 2160, 50_000), true)),
+            (uhd_picture, 40_000, held, ((3840, 2160, 40_000), false)),
+            (full_hd, 80_500, held, ((1920, 1080, 80_500), false)),
+            // 1080p.
+            (full_hd, 0, uhd(60), ((1920, 1080, 20_000), false)),
+            (full_hd, 80_500, uhd(60), ((1920, 1080, 80_500), false)),
+            // A TV without an answer plays 1080p: a bitrate for a larger picture does not fit it.
+            (uhd_picture, 0, no_answer, ((1920, 1080, 20_000), true)),
+            (uhd_picture, 60_000, no_answer, ((1920, 1080, 20_000), true)),
+            (full_hd, 80_500, no_answer, ((1920, 1080, 80_500), false)),
+        ] {
+            assert_eq!(
+                stream(picture, kbps, limit),
+                expected,
+                "{picture:?} at {kbps} kbps, {limit:?}"
+            );
+        }
+    }
+
+    /// "The next stream starts with …" in the Control Center.
+    #[test]
+    fn the_next_start_is_what_an_older_tv_lets_it_begin_with() {
+        let uhd = Limit::from_answer(Some(Mode {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        }));
+        let mut held = uhd;
+        held.chosen_kbps = LARGE_PICTURE_KBPS;
+        let no_answer = Limit::from_answer(None);
+        let next = |(width, height), bitrate_kbps, limit, now| {
+            let settings = Settings {
+                width,
+                height,
+                fps: 60,
+                bitrate_kbps,
+                ..Settings::default()
+            };
+            let display = tv_display(Some((3840, 2160)), Some(60), Some(4));
+            StreamOptions::from_settings(&settings, display, false).next_start_kbps(limit, now)
+        };
+        let (uhd_picture, full_hd) = ((3840, 2160), (1920, 1080));
+        for (picture, kbps, limit, now, expected) in [
+            // webOS 5 and later.
+            (uhd_picture, 0, None, 50_000, Some(80_000)),
+            (uhd_picture, 0, Some(uhd), 50_000, Some(50_000)),
+            (uhd_picture, 80_000, Some(uhd), 60_000, Some(80_000)),
+            (full_hd, 80_500, Some(uhd), 30_000, Some(80_500)),
+            // Kept or not, the next start has no more than this.
+            (uhd_picture, 80_000, Some(held), 80_000, None),
+            (uhd_picture, 80_000, Some(held), 40_000, Some(50_000)),
+            (uhd_picture, 60_000, Some(no_answer), 40_000, None),
+            (uhd_picture, 60_000, Some(no_answer), 15_000, Some(20_000)),
+        ] {
+            assert_eq!(
+                next(picture, kbps, limit, now),
+                expected,
+                "{picture:?} at {kbps} kbps, now {now}, {limit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bitrate_keeps_to_the_apps_limit_and_pyrowaves_is_not_chosen_for_h264() {
+        let options = |codec, bitrate_kbps| {
+            let settings = Settings {
+                codec,
+                bitrate_kbps,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                ..Settings::default()
+            };
+            let display = tv_display(Some((3840, 2160)), Some(60), Some(4));
+            StreamOptions::from_settings(&settings, display, false)
+        };
+        let most = nightjar_policy::bitrate::MAX_BITRATE_KBPS;
+        let chosen = options(CodecPreference::Auto, most + 1);
+        assert_eq!(
+            (chosen.bitrate_kbps, chosen.bitrate_automatic),
+            (most, false)
+        );
+        let mut pyrowave = options(CodecPreference::PyroWave, 500_000);
+        assert_eq!(pyrowave.bitrate_kbps, 500_000);
+        pyrowave.limit_to_legacy(Limit::from_answer(Some(Mode {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        })));
+        assert_eq!(pyrowave.bitrate_kbps, LARGE_PICTURE_KBPS);
     }
 
     #[test]

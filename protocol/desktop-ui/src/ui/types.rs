@@ -1,5 +1,8 @@
 //! Public UI command, screen, dialog, and frame view types shared across launcher pages.
 
+use rubylight_native_api::mcp_ipc::assist::proposals::{Proposal, Refusal, State};
+use rubylight_native_api::mcp_ipc::assist::{AssistRight, AssistSnapshot};
+
 use super::*;
 
 /// Where Nightjar's guides live, the pages Android's help opens.
@@ -14,14 +17,28 @@ pub enum HubConflictChoice {
 }
 
 pub enum Command {
+    /// The player's answer to Home's stream tip.
+    Tip(super::TipAction),
     /// The game a cold start goes on to, chosen in its menu; None takes it back.
     OpenOnStart(Option<crate::config::OpenGame>),
     /// "Start Nightjar when I sign in".
     SetSignIn(bool),
+    /// Copy a link that opens this game's page.
+    CopyPlayLink(crate::config::OpenGame),
+    /// Put a shortcut that starts this game on the desktop or in the app menu.
+    CreateShortcut {
+        host: u64,
+        app: nightjar_policy::http::App,
+    },
     /// The SteamGridDB and IGDB keys of Settings → Advanced, to keep and use.
     SetGameInfoKeys(nightjar_policy::game_info::job::Keys),
     /// Look up the facts of these games (only the ones not asked for yet are).
     WantFacts(Vec<nightjar_policy::game_info::job::Game>),
+    /// `fetch` requires a press on this Steam game. Otherwise read the local cache only.
+    StoreFacts {
+        id: u32,
+        fetch: bool,
+    },
     Launch {
         host: u64,
         app: i32,
@@ -41,6 +58,10 @@ pub enum Command {
     },
     /// Only this device's microphone, on a PC that offers it (`Feature::MicOnly`).
     MicOnly {
+        host: u64,
+    },
+    /// Play only the PC's sound on this device.
+    SpeakersOnly {
         host: u64,
     },
     /// Local navigation only. No stream or session action accompanies this choice.
@@ -70,6 +91,8 @@ pub enum Command {
     },
     /// Start the app the PC refused again, closing the one it runs: the answer to its prompt.
     ConfirmReplace,
+    /// Keep the other game open, only with the offer still held by the pending launch.
+    PauseAndPlay,
     /// Move the stream of the running game to this device, then resume it.
     ContinueHere {
         host: u64,
@@ -87,6 +110,9 @@ pub enum Command {
         app: i32,
     },
     Pair(u64),
+    /// Pair with the PC that answers in this one's place now, and put it there if it is the same
+    /// PC, set up again.
+    PairAgain(u64),
     PairOtp {
         host: u64,
         pin: String,
@@ -193,6 +219,23 @@ pub enum Command {
     ExportShortcuts,
     /// Show the folder a saved clip went to in the file manager.
     ShowFolder(std::path::PathBuf),
+    /// Settings → App → Save a backup: asks for a password first.
+    Backup,
+    /// Save the backup under this password, where the system's file dialog says.
+    SaveBackup {
+        password: String,
+        pairings: bool,
+    },
+    /// Settings → App → Restore a backup: the system's file dialog finds it.
+    ChooseBackup,
+    /// Open the chosen backup with this password.
+    OpenBackup {
+        password: String,
+    },
+    /// Restore the opened backup and close Nightjar, which takes it over when it opens again.
+    RestoreBackup {
+        pairings: bool,
+    },
     /// Show the folder with Nightjar's log files in the file manager.
     OpenLogs,
     /// Settings → App → Check for updates now: GitHub's latest release, asked once, now.
@@ -210,6 +253,8 @@ pub enum Command {
     ExportLatencyCsv,
     /// Settings → Advanced → MCP Setup Card Retry: attempt to start the local MCP IPC bridge.
     RetryMcpBridge,
+    /// Settings → Advanced → AI troubleshooting: the player's answer to an assistant.
+    Assist(AssistClick),
     /// Settings → Controller → Controller Studio Rumble Test: fire one short bounded hardware
     /// rumble pulse on the selected connected controller.
     TestControllerRumble {
@@ -244,6 +289,8 @@ pub enum Command {
     RemoteCheck(u64),
     /// Read a PC's app list if it was never read: Home's Play starts from it.
     LoadApps(u64),
+    /// Start split screen with this setup (`split_screen`).
+    StartSplit(Box<super::split_screen::SplitSetup>),
     /// Open a PC's web UI in the default browser.
     OpenWebUi(String),
     /// Open one of Nightjar's guides (a page under [`GUIDES`]) in the default browser.
@@ -267,6 +314,10 @@ pub enum Command {
     CancelPair,
     /// An address, or a QR pairing link to add and pair with (see `hosts::parse_entry`).
     AddHost(String),
+    /// Take over the PCs from the Moonlight on this computer.
+    FromMoonlight,
+    /// The same from a file of Moonlight's the player chooses.
+    ChooseMoonlightFile,
     /// Add PC from a pairing link on the clipboard.
     AddFromClipboard,
     /// iPhone and iPad: add PC from a QR code the camera reads. Add PC stays open behind it.
@@ -283,6 +334,19 @@ pub enum Command {
         app: i32,
         version: String,
     },
+    /// Fetch what an app with a chosen picture would show without it, for the dialog that offers both:
+    /// the PC's cover at `version`, else the one looked up.
+    RequestAutomaticArt {
+        host: u64,
+        app: i32,
+        version: String,
+    },
+    /// Show what was picked in dialog `ask` for these copies of a game from now on.
+    ChoosePicture {
+        ask: u64,
+        copies: Vec<nightjar_policy::console::pictures::PcApp>,
+        picked: crate::cover_choice::Picked,
+    },
     /// Fetch wide hero key art when the host library advertises `artwork.hero` (or SteamGridDB has one cached).
     RequestHeroArt {
         host: u64,
@@ -291,6 +355,11 @@ pub enum Command {
     },
     /// Close the running game through the PC's native API.
     CloseGame(u64),
+    /// Ask the game's store on the PC to update it, without starting a stream.
+    UpdateGame {
+        host: u64,
+        app: u32,
+    },
     SaveSettings,
     CancelConnect,
     /// The first run: start looking for PCs on the network again, after it could not start.
@@ -331,6 +400,29 @@ pub enum Command {
     },
 }
 
+/// Whose controller remaps the controller page edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControllerScope {
+    /// Every stream's (`controllers.json`).
+    #[default]
+    Main,
+    /// A PC's own.
+    Pc(u64),
+    /// Those of the game of this PC whose settings are open (`Launcher::editing_app`).
+    Game(u64),
+}
+
+impl ControllerScope {
+    /// Saves what the page changed, for a PC or game with its other settings. None: the main mapping.
+    pub fn save_command(self) -> Option<Command> {
+        match self {
+            Self::Main => None,
+            Self::Pc(id) => Some(Command::SaveHostSettings(id)),
+            Self::Game(id) => Some(Command::SaveAppSettings(id)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     /// Games to continue, the merged library and the PCs.
@@ -356,6 +448,8 @@ pub enum Screen {
     Controllers,
     Shortcuts,
     StreamHotkeys,
+    /// What sits in each place of the Hold Start wheel.
+    WheelPlaces,
     /// Getting started, the keyboard and controller shortcuts, sharing and common problems.
     Help,
     /// Settings → App → About: the version, the licence and the credits (`about`).
@@ -365,13 +459,15 @@ pub enum Screen {
     LatencyBenchmark,
     /// Settings → Video → HDR display calibration: interactive 3-step PQ/HDR clip patterns.
     HdrCalibration,
+    /// Split screen's setup: two PCs' games on one screen (`split_screen`).
+    SplitScreen,
 }
 
 impl Screen {
     /// The top-level destination this page belongs to, marked in the top bar.
     pub fn destination(self) -> Screen {
         match self {
-            Self::Home | Self::AllGames | Self::Game { .. } => Self::Home,
+            Self::Home | Self::AllGames | Self::Game { .. } | Self::SplitScreen => Self::Home,
             Self::Hosts
             | Self::Apps(_)
             | Self::HostDetails(_)
@@ -384,6 +480,7 @@ impl Screen {
             | Self::Controllers
             | Self::Shortcuts
             | Self::StreamHotkeys
+            | Self::WheelPlaces
             | Self::About
             | Self::LatencyBenchmark
             | Self::HdrCalibration => Self::Settings,
@@ -400,6 +497,7 @@ impl Screen {
             Self::Home
             | Self::AllGames
             | Self::Game { .. }
+            | Self::SplitScreen
             | Self::Hosts
             | Self::Apps(_)
             | Self::HostDetails(_)
@@ -410,6 +508,7 @@ impl Screen {
             | Self::Controllers
             | Self::Shortcuts
             | Self::StreamHotkeys
+            | Self::WheelPlaces
             | Self::Help
             | Self::About
             | Self::LatencyBenchmark
@@ -431,10 +530,23 @@ impl Screen {
 
 pub enum Dialog {
     None,
+    /// Just the new confirmed clips for this return. The PC must still allow the download.
+    NewClips {
+        host: u64,
+        uid: String,
+        certificate: String,
+        ids: Vec<String>,
+    },
+    /// Another cover for a game on this device.
+    Picture(Box<crate::cover_choice::CoverChoice>),
+    /// "Why?" of Home's stream tip (`home::tip`).
+    TipReason,
     AddHost {
         text: String,
         error: Option<String>,
     },
+    /// Add PC → From Moonlight: what it does, and where from.
+    FromMoonlight,
     Pairing {
         host: u64,
         pin: String,
@@ -470,6 +582,25 @@ pub enum Dialog {
     },
     /// Settings' Presets: this preset replaces the stream settings it sets, once confirmed.
     ConfirmPreset(nightjar_policy::presets::Preset),
+    /// The password for a new backup, and whether the pairings go along.
+    BackupSave {
+        password: String,
+        pairings: bool,
+        error: Option<String>,
+    },
+    /// The password of the backup to restore.
+    BackupOpen {
+        password: String,
+        error: Option<String>,
+    },
+    /// What the opened backup holds, before it replaces what is here.
+    BackupReview {
+        pcs: usize,
+        /// The backup's device let AI assistants in; the restored one does not.
+        assistants: bool,
+        has_pairings: bool,
+        pairings: bool,
+    },
     /// Restore the main streaming profile without changing navigation or any PC/game overrides.
     ConfirmStreamReset,
     Otp {
@@ -515,6 +646,8 @@ pub enum Dialog {
         running: String,
         /// The device `running` plays on, when that is another one.
         played_on: Option<String>,
+        /// The PC currently offers a guarded start. Its generation stays out of the UI.
+        can_pause: bool,
     },
     /// `name` runs on `device`: move it here, stream it here too, or neither. `join`: the PC makes
     /// the second stream a guest of `device`, which lets it in first, so the button says Join.
@@ -560,6 +693,7 @@ pub enum Dialog {
         id: Option<String>,
         name: String,
         chord: String,
+        combo: Option<nightjar_policy::controller::pad_shortcut::Combo>,
         error: Option<String>,
     },
     DeleteShortcut {
@@ -651,7 +785,7 @@ pub enum Dialog {
     ConfirmUsbGiveBack {
         count: usize,
     },
-    /// Once after an update: frame pacing was Lowest latency when Balanced became the default.
+    /// Once after an update: frame pacing was Low latency when Balanced became the default.
     BalancedPacing,
     /// How to pair, for a PC that is not paired yet.
     PairingHelp,
@@ -690,16 +824,8 @@ pub enum Dialog {
     ColorLut,
 }
 
-/// The header's top-level destinations, left to right.
-pub const DESTINATIONS: [(&str, Screen); 4] = [
-    (en("Home"), Screen::Home),
-    (en("PCs"), Screen::Hosts),
-    (en("Settings"), Screen::Settings),
-    (en("Help"), Screen::Help),
-];
-
 /// The launch scene's content: the game, its PC and the stage the start is at. The PC's id and the
-/// app's id in its list find the cover and its ambient.
+/// app's id in its list find the cover.
 #[derive(Clone)]
 pub struct ConnectingView {
     pub app: String,
@@ -766,6 +892,70 @@ pub enum McpBridgeStatus {
     Ready,
     /// Bridge listener failed to bind or start; carries the actual error message.
     Failed(String),
+}
+
+/// What the AI troubleshooting card shows: who asks, who has access and what was suggested.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssistView {
+    /// None while the bridge does not run.
+    pub access: Option<AssistSnapshot>,
+    /// Newest first.
+    pub proposals: Vec<Proposal>,
+}
+
+/// A click on the AI troubleshooting card, with the ID it was drawn for: a late one never
+/// answers something newer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssistClick {
+    Allow(String),
+    /// One more right for the access with that ID, on or off.
+    Right(String, AssistRight, bool),
+    Deny(String),
+    End,
+    Apply(String),
+    Decline(String),
+    Undo(String),
+}
+
+impl AssistView {
+    fn asking(&self) -> Option<&str> {
+        Some(self.access.as_ref()?.pending.as_ref()?.id.as_str())
+    }
+
+    fn suggested(&self) -> Option<&str> {
+        self.proposals
+            .iter()
+            .find(|proposal| proposal.state == State::Waiting)
+            .map(|proposal| proposal.id.as_str())
+    }
+
+    /// The notice for what waits for the player now and did not in `before` (English; the
+    /// caller translates).
+    pub fn new_since(&self, before: &Self) -> Option<&'static str> {
+        if self.asking().is_some() && self.asking() != before.asking() {
+            Some(en(
+                "An AI assistant is asking for access in Settings → Expert.",
+            ))
+        } else if self.suggested().is_some() && self.suggested() != before.suggested() {
+            Some(en(
+                "Review the AI assistant’s suggestion in Settings → Expert.",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a click on a proposal did nothing, for the player.
+pub fn assist_refusal(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Gone => tr("This is no longer open.").to_owned(),
+        Refusal::Changed(label) => trf(
+            "“{}” was changed since, so nothing was touched.",
+            &[&tr(label)],
+        ),
+        Refusal::Failed(why) => trf("The settings were not saved: {}", &[why]),
+    }
 }
 
 /// Live state of manual update checking surfaced in Settings -> App and About.

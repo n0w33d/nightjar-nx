@@ -9,7 +9,10 @@ import com.limelight.nvstream.AdaptiveQualityController;
 import com.limelight.nvstream.http.HardwareMetrics;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.OverlaySizeChoice;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.StreamMessages;
+import android.content.Intent;
 import android.content.Context;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -393,6 +396,7 @@ final class GameOverlays {
         styledHudStyle = null;
         styledHdrContrast = null;
         styledOpacity = -1;
+        updateDisplayedIntervals();
         if (positionReset && game.performanceOverlayScroll != null && game.performanceOverlayScroll.getParent() instanceof android.view.ViewGroup parent) {
             attachOverlayPlacement(parent);
             setPerformanceOverlayPosition(game.overlayCorner);
@@ -417,10 +421,21 @@ final class GameOverlays {
     }
 
     void setPerformanceOverlayVisible(boolean visible) {
+        // A quick PiP visit can invalidate the displayed interval between telemetry ticks.
+        if (!visible && hudConfig.style == PerformanceHudConfig.Style.DETAILED) perfOverlayDirtyWhileHidden = true;
         perfOverlayVisible = visible;
+        updateDisplayedIntervals();
         if (game.performanceOverlayScroll != null) {
             game.performanceOverlayScroll.setVisibility(visible ? View.VISIBLE : View.GONE);
         }
+    }
+
+    /** Called on a HUD change and when playback pauses, resumes or loses its surface. */
+    void updateDisplayedIntervals() {
+        if (game.decoderRenderer == null) return;
+        game.decoderRenderer.setDisplayedIntervalsEnabled(game.connected && game.foreground && game.surfaceCreated
+                && perfOverlayVisible && !isDebugOverlay() && hudConfig.style == PerformanceHudConfig.Style.DETAILED
+                && hudConfig.hasMetric(PerformanceHudConfig.METRIC_FPS));
     }
 
     void togglePerformanceOverlay() {
@@ -465,6 +480,7 @@ final class GameOverlays {
         } else {
             DualScreen.saveSettings(game, editor -> editor.putString("performance_overlay_mode", saved));
         }
+        updateDisplayedIntervals();
         game.performanceOverlayScroll.scrollTo(0, 0);
         updatePerformanceOverlay();
         // The compact line leaves the host's hardware readings out; the other modes poll them.
@@ -475,13 +491,20 @@ final class GameOverlays {
     void setPerformanceOverlayOpacity(int percent) {
         int opacity = Math.max(PerformanceOverlay.OPACITY_MIN, Math.min(100, percent));
         game.prefConfig.overlayOpacity = opacity;
-        DualScreen.saveSettings(game, editor -> editor.putInt("performance_overlay_opacity", opacity));
+        DualScreen.saveSettings(game, editor -> editor.putInt("performance_overlay_panel_opacity", opacity));
         boolean customHud = hudConfig != null && !hudConfig.isDefaultContentPresentation() && !isDebugOverlay();
         styleOverlay(PerformanceOverlay.MODE_MICRO.equals(game.overlayMode), customHud);
     }
 
+    /** The overlay's size in percent, 0 for Automatic, from the Control Center: shown at once and saved. */
+    void setPerformanceOverlaySize(int percent) {
+        game.prefConfig.overlaySize = percent;
+        DualScreen.saveSettings(game, editor -> OverlaySizeChoice.save(editor, percent));
+        updatePerformanceOverlay();
+    }
+
     /**
-     * Micro's smaller box (tighter padding, tabular figures) and the opacity: the panel's alpha scaled by it, the text by
+     * Micro's smaller box (tighter padding) and the opacity: the panel is as opaque as it says, the text fades
      * less (PerformanceOverlay.textAlpha). The corner, its margin and the cutout insets stay as they are.
      */
     private void styleOverlay(boolean micro, boolean customHud) {
@@ -494,50 +517,20 @@ final class GameOverlays {
                 && Boolean.valueOf(hdrContrast).equals(styledHdrContrast) && opacity == styledOpacity) {
             return;
         }
-        float density = game.performanceOverlayScroll.getResources().getDisplayMetrics().density;
-        boolean compactPadding = micro || hudStyle == PerformanceHudConfig.Style.MINI;
-        boolean backgroundReplaced = false;
+        View panel = game.performanceOverlayScroll;
+        TextView first = game.performanceOverlayView, second = secondOverlayColumn();
         if (!Boolean.valueOf(micro).equals(styledMicro) || hudStyle != styledHudStyle) {
-            int horizontal = Math.round((compactPadding ? 5 : 8) * density);
-            int vertical = Math.round((compactPadding ? 2 : 4) * density);
-            for (TextView column : new TextView[] {game.performanceOverlayView, secondOverlayColumn()}) {
-                column.setPadding(horizontal, column.getPaddingTop(), horizontal, column.getPaddingBottom());
-                column.setFontFeatureSettings(compactPadding || hudStyle == PerformanceHudConfig.Style.CLASSIC ? "tnum" : null);
-            }
-            View scroll = game.performanceOverlayScroll;
-            scroll.setPadding(scroll.getPaddingLeft(), vertical, scroll.getPaddingRight(), vertical);
-            if (hudStyle != styledHudStyle) {
-                if (hudStyle == PerformanceHudConfig.Style.CLASSIC) {
-                    android.graphics.drawable.GradientDrawable flat = new android.graphics.drawable.GradientDrawable();
-                    flat.setColor(0xD9000000);
-                    flat.setCornerRadius(2f * density);
-                    flat.setStroke(Math.max(1, Math.round(density)), 0x6640C463);
-                    scroll.setBackground(flat);
-                    backgroundReplaced = true;
-                } else if (!(scroll.getBackground() instanceof com.limelight.ui.GlassPanelDrawable)) {
-                    com.limelight.ui.StreamGlass.dressHud(scroll);
-                    backgroundReplaced = true;
-                }
-            }
+            com.limelight.ui.StatsPanel.pad(panel, micro || hudStyle == PerformanceHudConfig.Style.MINI, first, second);
         }
-        if (backgroundReplaced || opacity != styledOpacity || hdrContrast != Boolean.TRUE.equals(styledHdrContrast) || hudStyle != styledHudStyle) {
+        if (opacity != styledOpacity || !Boolean.valueOf(hdrContrast).equals(styledHdrContrast)) {
             boolean highContrast = com.limelight.ui.AppTheme.isHighContrast(game);
-            float panelScale = hudConfig != null
-                    ? hudConfig.panelOpacityScale(opacity, highContrast)
+            float fill = hudConfig != null
+                    ? hudConfig.panelOpacity(opacity, highContrast)
                     : (highContrast ? 1f : Math.max(PerformanceOverlay.OPACITY_MIN, Math.min(100, opacity)) / 100f);
-            if (game.performanceOverlayScroll.getBackground() instanceof com.limelight.ui.GlassPanelDrawable panel) {
-                panel.setOpacityScale(panelScale);
-            } else if (game.performanceOverlayScroll.getBackground() != null) {
-                game.performanceOverlayScroll.getBackground().mutate().setAlpha(Math.round(255 * panelScale));
-            }
-            float text = hudConfig != null
+            float words = hudConfig != null
                     ? hudConfig.textAlpha(opacity, highContrast)
                     : PerformanceOverlay.textAlpha(opacity, highContrast);
-            float shadowRadius = hdrContrast ? 4f : 2f;
-            for (TextView column : new TextView[] {game.performanceOverlayView, secondOverlayColumn()}) {
-                column.setAlpha(text);
-                column.setShadowLayer(shadowRadius, 0f, 0f, 0xFF000000);
-            }
+            com.limelight.ui.StatsPanel.opacity(panel, fill, words, hdrContrast, first, second);
         }
         styledMicro = micro;
         styledHudStyle = hudStyle;
@@ -814,8 +807,10 @@ final class GameOverlays {
     }
 
     private void showOverlayText(CharSequence text, float textSp, boolean mayBeLong) {
+        com.limelight.ui.StatsPanel.face(!mayBeLong, styledHudStyle == PerformanceHudConfig.Style.CLASSIC,
+                game.performanceOverlayView, secondOverlayColumn());
         com.limelight.ui.OverlayFit.show(game.performanceOverlayView, secondOverlayColumn(), game.performanceOverlayScroll, text,
-                textSp, mayBeLong, overlayCanScroll());
+                OverlaySizeChoice.textSp(textSp, game.prefConfig != null ? game.prefConfig.overlaySize : 0), mayBeLong, overlayCanScroll());
     }
 
     // The on-screen gamepad, its layout button, per-game buttons and the key toolbar stay uncovered.
@@ -1044,34 +1039,38 @@ final class GameOverlays {
         game.messages.notice(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), notice, game.getString(text));
     }
 
-    // PyroWave was chosen and the stream runs another codec: say once for the PC why, and which.
+    // GameRecovery copies the launch intent on reconnect. A fresh launch has its own intent.
+    private static final String EXTRA_PYROWAVE_TOLD = "rubylight.pyrowaveFallbackShown";
+
     void notePyroWaveFallback() {
         if (game.decoderRenderer == null) return;
-        boolean chosen = game.prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
-        int format = game.decoderRenderer.getActiveVideoFormat();
-        String pc = game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
-        if (!PyroWaveFallback.fellBack(chosen, format)) {
-            if (chosen && format != 0) HostNotices.reset(game, pc, HostNotices.Notice.PYROWAVE_FALLBACK);
-            return;
-        }
+        notePyroWaveFallback(game, game.getIntent(), game.messages,
+                game.prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE,
+                game.decoderRenderer.getActiveVideoFormat(), game.decoderRenderer.getPyroWaveDropReason(),
+                game.decoderRenderer.pyroWaveHdrFailureReason());
+    }
+
+    static void notePyroWaveFallback(Context context, Intent launch, StreamMessages messages,
+                                     boolean chosen, int format, int reason, int hdrFailure) {
+        if (!PyroWaveFallback.fellBack(chosen, format)) return;
         String codec = PyroWaveFallback.codecName(format);
-        int reason = game.decoderRenderer.getPyroWaveDropReason();
-        boolean hdrLossSaid = (format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0 &&
-                game.decoderRenderer.pyroWaveHdrFailureReason() != 0;
-        PyroWaveFallback.Notice notice = PyroWaveFallback.notice(reason, hdrLossSaid);
+        boolean hdrFailed = (format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0 && hdrFailure != 0;
         String text;
-        switch (notice) {
-            case PC: text = game.getString(R.string.host_pyrowave_unavailable, codec); break;
-            case PC_WITHOUT_HDR: text = game.getString(R.string.stream_pyrowave_no_hdr_on_pc, codec); break;
+        switch (PyroWaveFallback.notice(reason, hdrFailed)) {
+            case PC: text = context.getString(R.string.host_pyrowave_unavailable, codec); break;
+            case PC_WITHOUT_HDR: text = context.getString(R.string.stream_pyrowave_no_hdr_on_pc, codec); break;
             case FULL_CHROMA:
-                text = game.getString(R.string.stream_pyrowave_full_chroma, codec, game.getString(R.string.title_packed_444));
+                text = context.getString(R.string.stream_pyrowave_full_chroma, codec, context.getString(R.string.title_packed_444));
                 break;
-            case DEVICE: text = game.getString(R.string.stream_pyrowave_device_unavailable, codec, game.getString(reason)); break;
-            default: text = null;
+            case DEVICE: text = context.getString(R.string.stream_pyrowave_device_unavailable, codec, context.getString(reason)); break;
+            default: text = "PyroWave → " + codec;
         }
-        LimeLog.warning("PyroWave was chosen, but the stream uses " + codec + ": " + (text != null ? text :
-                hdrLossSaid ? "PyroWave HDR failed on this device (announced)" : "no known reason"));
-        if (text != null) game.messages.notice(pc, HostNotices.Notice.PYROWAVE_FALLBACK, text);
+        LimeLog.warning("PyroWave was chosen, but the stream uses " + codec + ": " + text);
+        if (launch.getBooleanExtra(EXTRA_PYROWAVE_TOLD, false)) {
+            messages.note(text);
+        } else {
+            messages.follow(text, () -> launch.putExtra(EXTRA_PYROWAVE_TOLD, true));
+        }
     }
 
     void onPerfUpdate(final String video, final String network, final String decode, final CharSequence statisticsText,

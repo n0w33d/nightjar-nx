@@ -143,6 +143,7 @@ fn a_wrong_request_is_an_error_and_never_a_window() {
         &["json", "settings", "--fps"],
         &["json", "settings", "--resolution", "0x0"],
         &["json", "settings", "--bitrate", "1"],
+        &["json", "settings", "--start-command", "calc.exe"],
         &["json", "state", "--hdr"],
         &["json", "hosts", "--kiosk"],
         // A program whose game has no name must not quit whatever runs.
@@ -261,6 +262,13 @@ fn a_saved_list_names_the_games_of_a_pc_that_is_away() {
         .unwrap();
     assert_eq!(saved_games(store, &pc("u1")), [game(3, "", "Three", "a")]);
 
+    let live = vec![game(3, "", "Three", "b")];
+    assert_eq!(
+        games_with_art(store, &pc("u1"), Some(live.clone())),
+        live,
+        "an older classic list cannot hide a new cover"
+    );
+
     let library = NativeLibrary::from(Library {
         revision: "r1".into(),
         games: vec![Listed {
@@ -279,6 +287,7 @@ fn a_saved_list_names_the_games_of_a_pc_that_is_away() {
             last_played: None,
             playtime_minutes: None,
             collections: Vec::new(),
+            update: None,
         }],
     });
     store.save_library("u1", &library).unwrap();
@@ -288,9 +297,13 @@ fn a_saved_list_names_the_games_of_a_pc_that_is_away() {
         "the library, where the PC has one"
     );
     assert_eq!(
-        with_saved_art(
-            vec![game(7, "app-7", "Seven", "v1"), game(8, "", "Eight", "x")],
-            &saved_games(store, &pc("u1"))
+        games_with_art(
+            store,
+            &pc("u1"),
+            Some(vec![
+                game(7, "app-7", "Seven", "v1"),
+                game(8, "", "Eight", "x")
+            ]),
         ),
         [game(7, "app-7", "Seven", "v2"), game(8, "", "Eight", "x")]
     );
@@ -321,6 +334,30 @@ fn a_game_carries_the_players_marks_and_its_kept_cover() {
     let path = store.art_path("u1", 7, "v1");
     assert!(crate::hosts::keep_cover(&path, b"picture"));
     assert_eq!(show()["cover"], path.to_str().unwrap());
+
+    // What was chosen for it on this device shows here too.
+    let pictures = ChosenPictures::open(store.dir());
+    let Ok(Choice::Picture(name)) = pictures.choose(mark("u1").into(), Some(b"chosen")) else {
+        panic!("no picture");
+    };
+    assert_eq!(show()["cover"], pictures.path(&name).to_str().unwrap());
+    pictures.choose(mark("u1").into(), None).unwrap();
+    assert_eq!(show()["cover"], Value::Null, "Nightjar's own tile");
+    pictures.automatic(&mark("u1").into()).unwrap();
+    assert_eq!(show()["cover"], path.to_str().unwrap());
+}
+
+#[test]
+fn listing_games_reads_only_possible_placeholder_covers() {
+    let mut ordinary = &b"picture"[..];
+    assert!(real_cover(ordinary.len() as u64, &mut ordinary));
+    assert_eq!(ordinary, b"picture");
+
+    let size = nightjar_policy::game_info::built_in::BUILT_IN[0].bytes;
+    let other = vec![0; size as usize];
+    let mut candidate = other.as_slice();
+    assert!(real_cover(size, &mut candidate));
+    assert!(candidate.is_empty(), "a matching size needs a digest");
 }
 
 #[test]
@@ -476,6 +513,70 @@ fn a_changed_setting_is_all_that_changes_in_the_file() {
     );
     let saved = store.settings();
     assert_eq!((saved.fps, saved.hdr), (90, false));
+}
+
+/// The save waits for a window that writes, and fails when it gets its turn.
+#[test]
+fn a_setting_that_did_not_reach_the_file_is_no_success() {
+    let folder = Folder::new("not-written");
+    let store = &folder.1;
+    let path = folder.0.join("settings.json");
+    let change = SettingsChange {
+        fps: Some(90),
+        ..Default::default()
+    };
+    let lock = std::fs::File::create(folder.0.join("nightjar.lock")).unwrap();
+    lock.lock().unwrap();
+    let writer = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            // Longer than a save waits, shorter than the end of the program does.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::create_dir(path).unwrap();
+            drop(lock);
+        }
+    });
+    let refused = settings(store, &change, || Ok(Vec::new())).unwrap_err();
+    writer.join().unwrap();
+    assert_eq!(refused.code, "failed");
+    std::fs::remove_dir(path).unwrap();
+}
+
+#[test]
+fn settings_never_carry_or_return_client_commands() {
+    let folder = Folder::new("commands");
+    let store = &folder.1;
+    store
+        .save_settings(&crate::config::Settings {
+            client_command_start: "run-secret".into(),
+            client_command_end: "undo-secret".into(),
+            client_command_wait: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let change: SettingsChange = serde_json::from_str(
+        r#"{"fps":90,"client_command_start":"foreign","client_command_end":"foreign","client_command_wait":false}"#,
+    ).unwrap();
+    assert!(
+        !serde_json::to_string(&change)
+            .unwrap()
+            .contains("client_command")
+    );
+    let shown = settings(store, &change, || Ok(vec![Heard::Answer(Answer::Done)])).unwrap();
+    let text = shown.to_string();
+    assert!(!text.contains("run-secret") && !text.contains("undo-secret"));
+    assert!(shown["settings"].get("client_command_start").is_none());
+    assert!(shown["settings"].get("client_command_end").is_none());
+    let saved = store.settings();
+    assert_eq!(
+        (
+            saved.fps,
+            saved.client_command_start.as_str(),
+            saved.client_command_end.as_str(),
+            saved.client_command_wait
+        ),
+        (90, "run-secret", "undo-secret", true)
+    );
 }
 
 #[test]

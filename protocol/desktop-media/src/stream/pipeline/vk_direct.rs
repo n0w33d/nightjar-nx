@@ -1,5 +1,5 @@
 //! Native Vulkan Video (H.264/HEVC/AV1) pipeline driver (only when native decoders are
-//! enabled — the `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER` overriding):
+//! enabled — the `native_decoding` setting, with `NIGHTJAR_NATIVE_DECODER` overriding):
 //! the counterpart of `macos_vt_direct` — access units go through Phase 1's
 //! parser into the Phase 2 `vk_decode`/`vk_decode_hevc`/`vk_decode_av1` session (fully
 //! async submits: `decode_picture` acknowledges, the lease's timeline value is
@@ -31,6 +31,7 @@ use nightjar_core::video::Frame;
 #[cfg(target_os = "linux")]
 use sdl3_sys::everything::*;
 
+use super::chip_time::ChipClock;
 use super::native_common::{
     AllCodecParsers, Losses, ParseErrorCtx, Parsed, arm_stall_since, check_stall_unless_waiting,
     finish_rebuild, frame_pts, handle_parse_error, meta_color_range_for, meta_color_space_for,
@@ -169,7 +170,7 @@ unsafe fn shared_device(
 }
 
 /// The native rung's pure gate: native decoders on (the shared resolver's verdict:
-/// the `native_decoders` setting, overridden by `NIGHTJAR_NATIVE_DECODER`), a capable
+/// the `native_decoding` setting, overridden by `NIGHTJAR_NATIVE_DECODER`), a capable
 /// codec (H.264, HEVC or AV1,
 /// at 8 or 10 bits — the presenter samples the two-plane image of the
 /// session's chosen depth and chroma, `native_vk_sampleable`, and the
@@ -463,6 +464,8 @@ pub(super) struct VkDirect {
     /// counted for the log line, deliberately uncapped — see
     /// `pipeline::rebuild_decision`.
     rebuilds: u64,
+    /// Waits for the chip to end the pictures.
+    chip: ChipClock,
     /// Reusable per-access-unit picture-shape validation scratch.
     shapes: Vec<(u32, u32, bool, bool)>,
 }
@@ -489,6 +492,7 @@ impl VkDirect {
             awaiting_idr: false,
             losses: Losses::default(),
             rebuilds: 0,
+            chip: ChipClock::default(),
             shapes: Vec::with_capacity(4),
         }
     }
@@ -638,6 +642,8 @@ impl VkDirect {
             // re-decodes the whole AU, so it is only sound before the first
             // submit (see the `ParameterChange` arm).
             let mut submitted_any = false;
+            // The end of the last picture of the AU is the AU's.
+            let mut last_end = None;
             for (index, parsed) in pictures.iter().enumerate() {
                 let (display_w, display_h, _supported_shape, ten_bit) = self.shapes[index];
                 let sei = parsed_sei(parsed);
@@ -773,6 +779,7 @@ impl VkDirect {
                 match attempted {
                     Ok(Some(decoded)) => {
                         submitted_any = true;
+                        last_end = decoded.lease.finish();
                         if parsed_picture_is_shown(parsed) {
                             // Queue this shown picture now (a multi-picture AU
                             // may queue several, each with its own shape/meta);
@@ -943,6 +950,9 @@ impl VkDirect {
             self.shared
                 .counters
                 .record_decode_us(ready.saturating_sub(started));
+            if let Some(finish) = last_end {
+                self.chip.watch(&self.shared, started, finish);
+            }
             return Ok(DecodeStatus::Ok);
         }
     }
@@ -981,10 +991,13 @@ mod tests {
             );
         }
         // The environment wins over the setting both ways; silence defers to it.
-        assert!(super::super::resolve_native_decoders(Some(true), false));
-        assert!(!super::super::resolve_native_decoders(Some(false), true));
-        assert!(super::super::resolve_native_decoders(None, true));
-        assert!(!super::super::resolve_native_decoders(None, false));
+        use crate::config::NativeDecoding;
+        for setting in NativeDecoding::ALL {
+            let resolved = |env| super::super::resolve_native_decoding(env, setting);
+            assert_eq!(resolved(Some(true)), NativeDecoding::On);
+            assert_eq!(resolved(Some(false)), NativeDecoding::Off);
+            assert_eq!(resolved(None), setting);
+        }
     }
 
     #[test]

@@ -59,6 +59,8 @@ public final class HostMenu {
     public static final int WEB_UI = 26;
     public static final int HIBERNATE = 27;
     public static final int DVR_CLIPS = 28;
+    public static final int SPEAKERS_ONLY = 29;
+    public static final int STOP_SPEAKERS = 30;
 
     private final Activity activity;
     private final ActionSheet sheet;
@@ -118,6 +120,11 @@ public final class HostMenu {
             choose(sheet.addAction(R.drawable.ic_gamepad, activity.getString(R.string.host_menu_coop),
                     activity.getString(R.string.host_menu_coop_note)), COOP);
         }
+        if (com.limelight.mic.MicOnlyService.playingSpeakers(details.uuid)) {
+            action(STOP_SPEAKERS, R.drawable.ic_stop, R.string.speakers_only_stop);
+        } else if (caps.has(HostCapabilities.Feature.SPEAKERS_ONLY)) {
+            action(SPEAKERS_ONLY, R.drawable.ic_speaker, R.string.speakers_only_action);
+        }
         if (caps.has(HostCapabilities.Feature.MIC_ONLY)) {
             action(MIC_ONLY, R.drawable.ic_mic, R.string.mic_only_action);
         }
@@ -158,7 +165,7 @@ public final class HostMenu {
             }
         } else {
             sheet.setSubtitle(activity.getString(state == PcGridAdapter.RowState.WAKING ? R.string.pc_status_waking
-                    : state == PcGridAdapter.RowState.OFFLINE ? R.string.pc_offline : R.string.pc_checking));
+                    : state == PcGridAdapter.RowState.OFFLINE ? Away.offlineText(details) : Away.checkingText(details)));
             if (WakeOnLanSender.isEnabled(activity)) {
                 if (details.state != ComputerDetails.State.ONLINE && WakeTargets.hasMac(activity, details)) {
                     primary(WAKE, R.drawable.ic_power, activity.getString(R.string.pcview_menu_send_wol));
@@ -250,7 +257,7 @@ public final class HostMenu {
 
     private void primary(int id, int icon, String label) {
         MaterialButton button = sheet.addAction(icon, label);
-        button.setTypeface(AppTheme.uiTypeface(activity, true, android.graphics.Typeface.DEFAULT_BOLD));
+        button.setTypeface(AppTheme.strongFace(activity));
         button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
                 Math.max(button.getTextSize(), activity.getResources().getDimension(R.dimen.nj_type_body_size)));
         choose(button, id);

@@ -5,6 +5,7 @@ use crate::gamepad_types::{
 };
 use crate::pads_view::PadBrand;
 use nightjar_core::input::packets::button;
+use nightjar_policy::controller::pad_shortcut::{Combo, Gate, SDL, trigger_pulled};
 use sdl3_sys::everything::*;
 
 pub struct Pad {
@@ -44,7 +45,8 @@ pub struct Pad {
     pub(super) rs: (i16, i16),
     pub(super) announced: bool,
     /// This host has no gamepad slot for it ([`super::Gamepads::set_limit`]): it still drives the
-    /// launcher and Nightjar's own menu, but its state, touch, motion and battery are not sent.
+    /// launcher and Nightjar's own menu, but its state, touch, motion and battery are not sent, nor
+    /// a mouse or keyboard shortcut of it.
     pub(super) refused: bool,
     /// SDL reports a PlayStation pad or a touchpad click button: no Select+LB stand-in.
     pub(super) has_touchpad_click: bool,
@@ -54,11 +56,16 @@ pub struct Pad {
     pub(super) back_waiting: bool,
     /// Physical button bitmask SDL expects `set_motion` not to churn redundantly on repeated state.
     pub(super) motion_rates: [std::cell::Cell<u16>; 2],
+    /// A game chose the light's colour ([`super::Gamepads::set_led`]).
+    pub(super) game_light: std::cell::Cell<bool>,
     /// Holding Guide opens the stream menu: where this pad's Guide press is.
     pub(super) guide: Guide,
     /// The physical button (as `1 << SDL_GamepadButton`) `guide` follows: Guide, or Back with
     /// "Back button as Guide".
     pub(super) guide_bit: u32,
+    /// The combos that send a keyboard shortcut follow Select here, from this controller's first
+    /// button with one assigned. `raw_buttons` stays what is held; the PC sees the gate's share.
+    pub(super) shortcut_gate: Option<Gate>,
     /// Active physical controller touchpad contacts `(touchpad, finger)` sent to the host,
     /// cancelled on menu open, release or controller disconnect.
     pub(super) touchpad_contacts: Vec<(u8, u32)>,
@@ -83,6 +90,28 @@ pub(crate) enum Guide {
     Passed,
     /// Held long enough: it opened the menu, and its release is the menu's too.
     Opened,
+}
+
+/// `at` as the gate's clock: milliseconds since this first ran.
+pub(super) fn gate_ms(at: std::time::Instant) -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    at.saturating_duration_since(start).as_millis() as u64
+}
+
+/// The combos a stream listens for, and whether a controller's buttons are the game's now.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShortcutRules {
+    /// [`Combo::bit`]s.
+    pub assigned: u8,
+    pub here: bool,
+}
+
+/// Makes the gate when a combo is in use and there is none yet: `held` is what the PC has.
+pub(super) fn watch(gate: &mut Option<Gate>, rules: ShortcutRules, held: u32) {
+    if rules.assigned != 0 && gate.is_none() {
+        *gate = Some(Gate::holding(&SDL, held));
+    }
 }
 
 /// How long the PC sees a short Guide press held: long enough for games and the system to notice it
@@ -119,6 +148,18 @@ impl super::Gamepads {
             }
         })
     }
+}
+
+/// Whether `axis` is a trigger and was pulled between two of its values, for a waiting Select.
+pub(super) fn pulls_trigger(axis: u8, before: i16, now: i16) -> bool {
+    let pull = |value: i16| (value.max(0) >> 7) as u8;
+    [
+        SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+        SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+    ]
+    .iter()
+    .any(|trigger| trigger.0 == i32::from(axis))
+        && trigger_pulled(pull(before), pull(now))
 }
 
 impl Pad {
@@ -176,9 +217,55 @@ impl Pad {
     }
 
     pub(super) fn update_with(&mut self, settings: PadSettings, forced_ctype: u8) {
-        let state = self
-            .mapping
-            .apply(self.raw_buttons, self.raw_axes, settings);
+        let visible = match &self.shortcut_gate {
+            Some(gate) => gate.visible(self.raw_buttons),
+            None => self.raw_buttons,
+        };
+        self.update_from(visible, settings, forced_ctype);
+    }
+
+    /// Tells the gate which buttons are held now. The combo that fired, and the buttons to send
+    /// before the current ones ([`Self::update_from`]).
+    pub(super) fn step_shortcuts(
+        &mut self,
+        held: u32,
+        rules: ShortcutRules,
+        now: std::time::Instant,
+    ) -> (Option<Combo>, Option<u32>) {
+        let here = rules.here && !self.mouse.active && !self.refused;
+        let Some(gate) = &mut self.shortcut_gate else {
+            return (None, None);
+        };
+        if !here {
+            gate.off(held);
+            return (None, None);
+        }
+        let step = gate.step(held, rules.assigned, gate_ms(now));
+        (step.fired, step.before)
+    }
+
+    /// Something the gate has no button for is pressed: true when a waiting Select has to be sent
+    /// before it.
+    pub(super) fn pass_select_on(&mut self, rules: ShortcutRules, now: std::time::Instant) -> bool {
+        let here = rules.here && !self.mouse.active && !self.refused;
+        match &mut self.shortcut_gate {
+            Some(gate) if here => gate.pass_on(gate_ms(now)),
+            Some(gate) => {
+                gate.off(self.raw_buttons);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The controller's state for the PC with `raw_buttons` held.
+    pub(super) fn update_from(
+        &mut self,
+        raw_buttons: u32,
+        settings: PadSettings,
+        forced_ctype: u8,
+    ) {
+        let state = self.mapping.apply(raw_buttons, self.raw_axes, settings);
         let effective = self.mapping.effective_connect_as(forced_ctype);
         self.buttons = if self
             .mapping
@@ -231,8 +318,16 @@ impl Pad {
     }
 
     pub(super) fn report_with_extra(&self, deck_extra: u32) -> Report {
+        // The Deck reader supplies Moonlight flags after Steam's duplicate grips are removed.
+        // Map only those extra presses. SDL's buttons have already been mapped.
+        let extra = if deck_extra == 0 {
+            0
+        } else {
+            let raw = crate::steam_controller_2026::moonlight_buttons_to_sdl_mask(deck_extra);
+            self.mapping.map_buttons(raw, false)
+        };
         Report {
-            buttons: self.buttons | deck_extra,
+            buttons: self.buttons | extra,
             lt: self.lt,
             rt: self.rt,
             ls: self.ls,
@@ -319,6 +414,26 @@ impl Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deck_grips_and_touchpad_follow_the_mapping_once() {
+        let mut pads = super::super::Gamepads::default();
+        pads.push_test_mouse_pad((0, 0), (0, 0));
+        let pad = &mut pads.pads[0];
+        let held = button::PADDLE1 | button::PADDLE2 | button::TOUCHPAD;
+        assert_eq!(pad.report_with_extra(held).buttons, held);
+
+        pad.mapping.buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1.0 as usize] = Some(button::A);
+        pad.mapping.buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1.0 as usize] = Some(0);
+        pad.mapping.buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD.0 as usize] = Some(button::B);
+        pad.mapping.buttons[SDL_GAMEPAD_BUTTON_SOUTH.0 as usize] = Some(button::Y);
+        pad.buttons = button::PADDLE2;
+        assert_eq!(
+            pad.report_with_extra(held).buttons,
+            button::PADDLE2 | button::A | button::B
+        );
+        assert_eq!(pad.report_with_extra(0).buttons, button::PADDLE2);
+    }
 
     #[test]
     fn a_held_button_stick_or_trigger_counts_and_a_worn_stick_at_rest_does_not() {

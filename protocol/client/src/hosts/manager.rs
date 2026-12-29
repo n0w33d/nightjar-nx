@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::{ClientIdentity, ServerInfo};
 use crate::stun::{
-    MOONLIGHT_STUN_PORT, MOONLIGHT_STUN_SERVER, STUN_TIMEOUT, find_external_ipv4,
-    find_external_ipv4_cancellable,
+    MOONLIGHT_STUN_PORT, MOONLIGHT_STUN_SERVER, STUN_TIMEOUT, find_external_ipv4_cancellable,
 };
 
 use super::client_pool::HostClientPool;
@@ -112,6 +111,7 @@ pub(super) struct ManagedTuple {
     pub(super) snapshot: HostSnapshot,
     pub(super) poll_state: PollTupleState,
     pub(super) last_internet_read_ms: Option<u64>,
+    pub(super) networks_epoch: u64,
     pub(super) next_stun_retry_ms: u64,
     pub(super) stun_backoff_ms: u64,
     pub(super) network_lock: Arc<Mutex<()>>,
@@ -226,6 +226,8 @@ pub(super) struct Inner {
     /// Monotonic counter bumped on every [`HostManager::reset_network_state`] so stale
     /// pre-roam STUN resolutions cannot commit after an OS network transition.
     pub(super) network_epoch: AtomicU64,
+    /// Last provider-membership online counter observed by this manager.
+    pub(super) online_epoch: AtomicU64,
     /// Number of active [`HostManager::reset_network_state`] passes draining `network_lock`s so
     /// queued polls yield immediately instead of starting a new dead-network poll/punch.
     pub(super) resetting_network: std::sync::atomic::AtomicUsize,
@@ -238,24 +240,15 @@ pub(super) struct Inner {
     pub(super) stun_resolver: Mutex<Option<ExternalIpv4Resolver>>,
     #[cfg(test)]
     pub(super) allow_loopback_stun: AtomicBool,
+    /// Loopback stands for a VPN's address in a test of what a PC gives there.
+    #[cfg(test)]
+    pub(super) loopback_is_vpn: AtomicBool,
+    /// Where a test says this device is.
+    #[cfg(test)]
+    pub(super) whereabouts: Mutex<Option<nightjar_policy::hosts::Whereabouts>>,
 }
 
 /// Default non-VPN direct UDP STUN resolver.
-pub fn refresh_external_ipv4_direct(external_port: u16) -> Option<EndpointSlot> {
-    let port = if external_port == 0 {
-        nightjar_policy::hosts::DEFAULT_HTTP_PORT
-    } else {
-        external_port
-    };
-    let ip = find_external_ipv4(MOONLIGHT_STUN_SERVER, MOONLIGHT_STUN_PORT, STUN_TIMEOUT)
-        .ok()
-        .flatten()?;
-    Some(EndpointSlot {
-        address: ip.to_string(),
-        port,
-    })
-}
-
 fn refresh_external_ipv4_direct_cancellable(
     external_port: u16,
     cancel: &AtomicBool,
@@ -323,6 +316,7 @@ impl HostManager {
                 poll_cadence: Mutex::new(PollCadence::default()),
                 vpn_active: AtomicBool::new(false),
                 network_epoch: AtomicU64::new(0),
+                online_epoch: AtomicU64::new(rubylight_traverse::overlay::online_epoch()),
                 resetting_network: std::sync::atomic::AtomicUsize::new(0),
                 active_polls: Mutex::new(0),
                 active_polls_cv: Condvar::new(),
@@ -333,6 +327,10 @@ impl HostManager {
                 stun_resolver: Mutex::new(None),
                 #[cfg(test)]
                 allow_loopback_stun: AtomicBool::new(false),
+                #[cfg(test)]
+                loopback_is_vpn: AtomicBool::new(false),
+                #[cfg(test)]
+                whereabouts: Mutex::new(None),
             }),
         };
         mgr.reload_from_store();
@@ -624,6 +622,7 @@ impl HostManager {
                     let reply =
                         parse_internet_reply(t.snapshot.entry.shared.internet_play.as_deref());
                     t.snapshot.internet_path = compute_internet_path(
+                        &t.snapshot.entry.shared.unique_id,
                         t.snapshot.active_endpoint.as_ref(),
                         t.snapshot.entry.local_endpoint.as_ref(),
                         t.snapshot.entry.manual_endpoint.as_ref(),
@@ -641,6 +640,7 @@ impl HostManager {
             let active_endpoint = pinned.clone().or_else(|| entry.local_endpoint.clone());
             let reply = parse_internet_reply(entry.shared.internet_play.as_deref());
             let internet_path = compute_internet_path(
+                &entry.shared.unique_id,
                 active_endpoint.as_ref(),
                 entry.local_endpoint.as_ref(),
                 entry.manual_endpoint.as_ref(),
@@ -667,6 +667,7 @@ impl HostManager {
                 snapshot: snap.clone(),
                 poll_state: PollTupleState::default(),
                 last_internet_read_ms: None,
+                networks_epoch: 0,
                 next_stun_retry_ms: 0,
                 stun_backoff_ms: 0,
                 network_lock: Arc::new(Mutex::new(())),
@@ -759,8 +760,10 @@ impl HostManager {
             .collect();
         let mut handles = Vec::new();
         let mut cancels = Vec::new();
+        let mut uuids = Vec::new();
         for arc in arcs {
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
+            uuids.push(t.snapshot.entry.shared.unique_id.clone());
             t.poll_signal.stop();
             if let Some(h) = t.poll_thread.take() {
                 handles.push(h);
@@ -782,6 +785,10 @@ impl HostManager {
         for c in cancels {
             c.cancel();
         }
+        // After the cancels: a round that was about to start one finds itself cancelled.
+        for uuid in uuids {
+            crate::internet::end_beside(&uuid);
+        }
     }
 
     /// Stretches the background cadence for stably online and offline hosts. Values below
@@ -801,6 +808,7 @@ impl HostManager {
     /// requests. Resume forces one refresh per PC. Manual polls remain available.
     pub fn set_polling_paused(&self, paused: bool) {
         let mut cancels = Vec::new();
+        let mut uuids = Vec::new();
         {
             let tuples = self.inner.tuples.lock().unwrap_or_else(|e| e.into_inner());
             if self.inner.polling_paused.swap(paused, Ordering::AcqRel) == paused {
@@ -813,6 +821,9 @@ impl HostManager {
                 } else {
                     PollAction::Refresh
                 });
+                if paused {
+                    uuids.push(t.snapshot.entry.shared.unique_id.clone());
+                }
                 if paused
                     && t.active_is_background
                     && let Some(c) = t.active_cancel.take()
@@ -823,6 +834,9 @@ impl HostManager {
         }
         for cancel in cancels {
             cancel.cancel();
+        }
+        for uuid in uuids {
+            crate::internet::end_beside(&uuid);
         }
     }
 

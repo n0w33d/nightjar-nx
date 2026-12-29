@@ -29,6 +29,7 @@ fn feature_names_match_the_spec() {
         (audio::reason::STEREO_ENDPOINT, "stereo_endpoint"),
         (audio::reason::MUTED, "muted"),
         (audio::reason::NEXT_STREAM, "next_stream"),
+        (audio::reason::NEXT_GAME_START, "next_game_start"),
     ] {
         assert_eq!(reason, name);
     }
@@ -160,6 +161,7 @@ fn a_target_without_broadcasts_or_checks_reads_as_empty() {
 fn audio_round_trip() {
     let audio: Audio = round_trip("audio");
     assert_eq!(audio.revision, 3);
+    assert!(audio.changes_end_with_stream);
     let [night, surround] = &audio.settings[..] else {
         panic!("{audio:?}");
     };
@@ -192,6 +194,7 @@ fn without_a_session_the_audio_settings_carry_no_value() {
     };
     let value = serde_json::to_value(Audio {
         revision: 1,
+        changes_end_with_stream: true,
         settings: vec![setting],
     })
     .unwrap();
@@ -201,6 +204,17 @@ fn without_a_session_the_audio_settings_carry_no_value() {
                 "state": "temporarily_unavailable", "reason": "no_session",
                 "message": "Start a stream to change this." })
     );
+}
+
+#[test]
+fn a_host_that_says_nothing_of_its_live_changes_keeps_them() {
+    let mut value: Json = serde_json::from_str(&fixture("audio")).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("changes_end_with_stream");
+    let audio: Audio = serde_json::from_value(value).unwrap();
+    assert!(!audio.changes_end_with_stream);
 }
 
 #[test]

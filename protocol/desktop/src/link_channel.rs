@@ -1,4 +1,4 @@
-//! Hands a pairing link to the Nightjar that is already open.
+//! Hands a link to the Nightjar that is already open.
 //!
 //! The system starts a new Nightjar for every link it opens. That one offers the link here first
 //! and exits when an open window took it; with no window open it becomes the window itself. A
@@ -9,7 +9,7 @@
 //! user: a named pipe open to this user alone, refusing remote clients and with an owner the sender
 //! checks, on Windows; a Unix socket in `XDG_RUNTIME_DIR` whose peer each side checks elsewhere. Every step has a
 //! time limit, so neither side can hang the other. What arrives is only ever a link for
-//! the window to ask about, and it is never written to the log.
+//! the window to ask about, or one to a game (`play_link`), and it is never written to the log.
 //!
 //! `control_channel` asks the open windows for their state over channels of the same kind.
 
@@ -34,6 +34,20 @@ impl Inbox {
 
     pub fn take(&self) -> Option<String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "tvos", test))]
+    pub fn discard_if(&self, kind: impl Fn(&str) -> bool) {
+        let mut waiting = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.as_deref().is_some_and(kind) {
+            *waiting = None;
+        }
+    }
+
+    /// Whether the link that waits is one `kind` says yes to.
+    pub fn waits_with(&self, kind: impl Fn(&str) -> bool) -> bool {
+        let waiting = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.as_deref().is_some_and(kind)
     }
 }
 
@@ -144,6 +158,13 @@ fn thread(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
         .spawn(run)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+// A short private socket path fits macOS's 104-byte limit even with a long TMPDIR.
+// Unlink it at test exit, including on panic, while process-wide listeners still exist.
+#[cfg(all(test, unix))]
+pub(crate) fn socket_folder() -> crate::tests::Folder {
+    crate::tests::Folder::new_in(std::path::Path::new("/tmp"), "lc")
 }
 
 // Linux and macOS (unix): single-instance deep-link IPC over Unix domain sockets (iOS stub returns None).
@@ -439,17 +460,6 @@ pub(crate) mod os {
     mod tests {
         use super::*;
 
-        fn temp_base() -> PathBuf {
-            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Keep Unix socket test paths well below macOS's 104-byte SUN_LEN limit
-            // even when $TMPDIR is a long /var/folders/... path.
-            let base = Path::new("/tmp").join(format!("nj-lc-o-{}-{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            std::fs::create_dir_all(&base).unwrap();
-            base
-        }
-
         #[test]
         fn bounded_private_socket_path_falls_back_under_sun_len_when_base_is_long() {
             let short_base = Path::new("/tmp/nj");
@@ -477,7 +487,7 @@ pub(crate) mod os {
 
         #[test]
         fn private_socket_dir_is_0700_socket_is_0600_and_unlinked_on_drop() {
-            let base = temp_base();
+            let base = socket_folder();
             let uid = current_euid();
             let path = private_socket_path(&base, uid);
             let dir = path.parent().unwrap();
@@ -506,12 +516,11 @@ pub(crate) mod os {
                 std::fs::symlink_metadata(&path).is_err(),
                 "socket is unlinked when the listener drops"
             );
-            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]
         fn private_socket_dir_rejects_broad_permissions_and_symlinks() {
-            let base = temp_base();
+            let base = socket_folder();
             let uid = current_euid();
             let path = private_socket_path(&base, uid);
             let dir = path.parent().unwrap();
@@ -528,12 +537,11 @@ pub(crate) mod os {
             assert!(verify_private_dir(dir, uid).is_err());
             assert!(bind_at(&path, true).is_err());
             assert!(!send_with(&path, "rubylight://pair?v=1", true));
-            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]
         fn drop_does_not_unlink_a_replaced_socket() {
-            let base = temp_base();
+            let base = socket_folder();
             let path = private_socket_path(&base, current_euid());
             let first = bind_at(&path, true).unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -543,7 +551,6 @@ pub(crate) mod os {
             assert!(path.exists(), "replacement socket remains intact");
             drop(second);
             assert!(std::fs::symlink_metadata(&path).is_err());
-            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
@@ -1199,33 +1206,23 @@ mod tests {
         assert_eq!(socket_path(Some("".into()), None), None);
     }
 
-    #[cfg(windows)]
-    fn test_address(tag: &str) -> String {
-        format!(r"\\.\pipe\nightjar-link-test-{}-{tag}", std::process::id())
-    }
-
-    // Linux and macOS (unix): temporary Unix domain socket path for link-channel tests.
-    #[cfg(unix)]
-    fn test_address(_tag: &str) -> std::path::PathBuf {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        // Keep Unix socket test paths well below macOS's 104-byte SUN_LEN limit
-        // even when $TMPDIR is a long /var/folders/... path.
-        let base = std::path::Path::new("/tmp").join(format!("nj-lc-t-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let path = os::private_socket_path(&base, os::current_euid());
-        assert!(
-            path.as_os_str().len() < 80,
-            "socket path too long: {path:?}"
-        );
-        os::ensure_private_dir(path.parent().unwrap(), os::current_euid()).unwrap();
-        path
-    }
-
     #[test]
     fn a_link_crosses_the_real_channel() {
-        let address = test_address("real");
+        #[cfg(windows)]
+        let address = format!(r"\\.\pipe\nightjar-link-test-{}-real", std::process::id());
+        // Linux and macOS: keep the Unix socket directory until both links have arrived.
+        #[cfg(unix)]
+        let (_base, address) = {
+            let base = socket_folder();
+            let uid = os::current_euid();
+            let path = os::private_socket_path(&base, uid);
+            assert!(
+                path.as_os_str().len() < 80,
+                "socket path too long: {path:?}"
+            );
+            os::ensure_private_dir(path.parent().unwrap(), uid).unwrap();
+            (base, path)
+        };
         assert!(
             !os::send_to(&address, "rubylight://pair?v=1"),
             "no window yet: this process opens one"

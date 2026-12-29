@@ -14,6 +14,8 @@ import java.util.Locale;
  */
 class FrameLatencyStats {
     static final int WINDOW_SIZE = 600;
+    /** The two one-second windows Artemis and Moonlight average their overlay's values over. */
+    static final long STATISTICS_WINDOW_NS = 2_000_000_000L;
     // Cover the five-second callback timeout at the maximum 1000 FPS stream rate.
     static final int MAX_PENDING = 8192;
     static final long CALLBACK_TIMEOUT_NS = 5000000000L;
@@ -82,9 +84,14 @@ class FrameLatencyStats {
     // Keep counting submissions and callback delivery, but treat the decoder's display
     // times as unavailable until its next reset.
     private boolean echoesDisplayTime;
+    private long timedReleaseNs;
+    private long timedRenderNs;
     // Present intervals for the overlay's frame pacing lines; records only while the overlay is on.
     private final PresentJitter presentJitter = new PresentJitter();
-    // Lowest latency and Balanced: watches the display's queue through the waits of handed-off frames.
+    private DisplayedIntervals displayedIntervals;
+    // The whole stream's, for its row in the problem report.
+    private final ScreenTimes screenTimes = new ScreenTimes();
+    // Low latency and Balanced: watches the display's queue through the waits of handed-off frames.
     private DisplayQueueWatch displayQueueWatch;
     // Self-detecting keepalive monitor for compositor stalls / post-handoff judder.
     private CompositorWatch compositorWatch;
@@ -289,6 +296,7 @@ class FrameLatencyStats {
         CompositorWatch cw;
         DisplayQueueWatch watch;
         long handoffNs;
+        long plannedNs;
         long renderNs;
         long presentedNs;
         int frameNumber = -1;
@@ -297,6 +305,7 @@ class FrameLatencyStats {
             cw = null;
             watch = null;
             handoffNs = 0L;
+            plannedNs = 0L;
             renderNs = 0L;
             presentedNs = 0L;
             frameNumber = -1;
@@ -377,7 +386,8 @@ class FrameLatencyStats {
                         discard(ptsUs, "surface_changed");
                     } else {
                         scratch.ensureRenderedCapacity(eventCount);
-                        if (renderedLocked(ptsUs, timeNs, pollNs, timeNs, scratch.rendered[renderedCount])) {
+                        if (renderedLocked(ptsUs, timeNs, pollNs, timeNs, DisplayedIntervals.Source.PYROWAVE,
+                                scratch.rendered[renderedCount])) {
                             renderedCount++;
                         }
                     }
@@ -549,6 +559,7 @@ class FrameLatencyStats {
             if (!render) {
                 finish(frame, "dropped");
             } else if (!hasRenderCallback) {
+                if (displayedIntervals != null) displayedIntervals.reset(releaseNs);
                 // Without render callbacks the release is the closest moment to the screen.
                 latencyProbe.onFrameRendered(frame.receiveNs, releaseNs);
                 presentJitter.record(releaseNs, true);
@@ -663,6 +674,17 @@ class FrameLatencyStats {
         return metrics.describeDrops(notShown);
     }
 
+    /** What the screen did with the stream's pictures, for the same row; null when nothing is known. */
+    synchronized String describeScreen(long vsyncNs) {
+        return screenTimes.describe(vsyncNs);
+    }
+
+    /** The screen had this refresh until now; the pictures after this are counted in the new one. */
+    synchronized void onRefreshChange(long oldVsyncNs) {
+        screenTimes.settle(oldVsyncNs);
+        resetDisplayedIntervals();
+    }
+
     /** The local queue timestamp for a still-owned output buffer, or zero when untracked. */
     synchronized long getEnqueueTimeNsForOutput(int outputIndex) {
         Frame frame = outputTable.get(outputIndex);
@@ -671,28 +693,36 @@ class FrameLatencyStats {
 
     void onFrameRendered(long ptsUs, long renderNs) { onFrameRendered(ptsUs, renderNs, 0); }
 
-    /** Codec render callback or PyroWave display report, including unverified codec timestamps. */
+    /** Codec render callback, including unverified codec timestamps. */
     void onFrameRendered(long ptsUs, long renderNs, long callbackReceivedNs) {
-        renderedAndNotify(ptsUs, renderNs, callbackReceivedNs, renderNs);
+        renderedAndNotify(ptsUs, renderNs, callbackReceivedNs, renderNs, DisplayedIntervals.Source.CODEC);
     }
 
     /** Vulkan report: queuedNs ends display wait; scanoutNs (<= 0 when unknown) goes to screen stage, Presented FPS and jitter. */
     void onFrameShown(long ptsUs, long queuedNs, long scanoutNs, long callbackReceivedNs) {
-        renderedAndNotify(ptsUs, queuedNs > 0 ? queuedNs : scanoutNs, callbackReceivedNs, Math.max(0, scanoutNs));
+        renderedAndNotify(ptsUs, queuedNs > 0 ? queuedNs : scanoutNs, callbackReceivedNs, Math.max(0, scanoutNs),
+                DisplayedIntervals.Source.VULKAN);
     }
 
     synchronized void setDisplayQueueWatch(DisplayQueueWatch watch) { displayQueueWatch = watch; }
 
     synchronized void setCompositorWatch(CompositorWatch watch) { compositorWatch = watch; }
 
+    synchronized boolean displayTimesUsable() { return !echoesDisplayTime; }
+
+    static boolean confirmedScreenTime(long outputNs, long screenNs, long callbackReceivedNs) {
+        return outputNs > 0 && screenNs >= outputNs && (callbackReceivedNs <= 0 || screenNs <= callbackReceivedNs);
+    }
+
     // screenNs: when the frame reached the screen, 0 when unknown.
     // Performs watcher JNI calls and logging OUTSIDE synchronized (this) to prevent priority
     // inversion against VideoRecv / Video - Renderer.
-    private void renderedAndNotify(long ptsUs, long renderNs, long callbackReceivedNs, long screenNs) {
+    private void renderedAndNotify(long ptsUs, long renderNs, long callbackReceivedNs, long screenNs,
+                                   DisplayedIntervals.Source source) {
         RenderedNotify notify = renderNotifyScratch.get();
         boolean populated;
         synchronized (this) {
-            populated = renderedLocked(ptsUs, renderNs, callbackReceivedNs, screenNs, notify);
+            populated = renderedLocked(ptsUs, renderNs, callbackReceivedNs, screenNs, source, notify);
         }
         if (populated) {
             dispatchRenderedNotify(notify);
@@ -701,7 +731,8 @@ class FrameLatencyStats {
     }
 
     private boolean renderedLocked(
-            long ptsUs, long renderNs, long callbackReceivedNs, long screenNs, RenderedNotify out) {
+            long ptsUs, long renderNs, long callbackReceivedNs, long screenNs,
+            DisplayedIntervals.Source source, RenderedNotify out) {
         Frame frame = pending.get(ptsUs);
         if (frame == null) return false;
         frame.renderNs = renderNs;
@@ -713,13 +744,31 @@ class FrameLatencyStats {
                 && frame.releaseTimestampNs == renderNs) {
             echoesDisplayTime = true;
             metrics.discardPresentationTimes();
+            screenTimes.repeatsThePlan();
             presentJitter.clear();
+            resetDisplayedIntervals();
             presentJitter.record(frame.releaseNs, true);
         }
-        if (valid && echoesDisplayTime) {
-            // Same fallback as a codec without display timestamps. Preserve both raw clocks
-            // in the CSV, and keep the callback watchdog alive without inventing a cadence.
-            latencyProbe.onFrameRendered(frame.receiveNs, frame.releaseNs);
+        // The Shield can report an earlier screen time for a later buffer in the
+        // same callback batch. Compare release order, not callback order. A delayed
+        // report for an older buffer is still valid and must not move this pair back.
+        boolean confirmed = confirmedScreenTime(frame.outputNs, screenNs, callbackReceivedNs);
+        boolean reversed = false;
+        if (valid && !echoesDisplayTime && frame.handoffNs != 0 && screenNs == renderNs
+                && confirmed && frame.releaseNs > timedReleaseNs) {
+            reversed = renderNs < timedRenderNs;
+            if (!reversed) {
+                timedReleaseNs = frame.releaseNs;
+                timedRenderNs = renderNs;
+            }
+        }
+        if (displayedIntervals != null && frame.awaitingRender && !echoesDisplayTime && !reversed) {
+            displayedIntervals.record(source, frame.releaseNs, valid && confirmed ? screenNs : 0, callbackReceivedNs);
+        }
+        if (valid && (echoesDisplayTime || reversed || (screenNs == renderNs && !confirmed))) {
+            // Preserve the raw clocks and keep the watchdog alive. Only a codec
+            // that cannot measure display time uses release time for the probe.
+            if (echoesDisplayTime) latencyProbe.onFrameRendered(frame.receiveNs, frame.releaseNs);
             out.cw = compositorWatch;
             out.handoffNs = frame.releaseNs;
             finish(frame, "render_time_unverified");
@@ -727,22 +776,26 @@ class FrameLatencyStats {
         }
         if (valid) {
             // Presented FPS and present-interval jitter use scanoutNs when known (Vulkan passes queuedNs as renderNs).
-            long presentedNs = screenNs > 0 && screenNs >= frame.outputNs ? screenNs : renderNs;
+            long presentedNs = confirmed ? screenNs : renderNs;
             metrics.onFramePresented(presentedNs);
+            screenTimes.record(frame.releaseTimestampNs, presentedNs);
             if (frame.handoffNs == 0) {
                 metrics.addSample(2, frame.outputNs, renderNs);
                 metrics.addSample(3, clientStartNs(frame), renderNs);
             }
             latencyProbe.onFrameRendered(frame.receiveNs, renderNs);
             presentJitter.record(presentedNs);
-            out.frameNumber = frame.number;
+            // Vulkan can report only a queue time. It keeps FPS and the watchdog
+            // running, but does not confirm display to the capture latency tracker.
+            if (confirmed) out.frameNumber = frame.number;
             out.presentedNs = presentedNs;
             out.handoffNs = frame.handoffNs;
+            out.plannedNs = frame.releaseTimestampNs;
             out.renderNs = renderNs;
             out.cw = compositorWatch;
             out.watch = (frame.handoffNs != 0 && renderNs >= frame.handoffNs) ? displayQueueWatch : null;
         }
-        if (screenNs > 0 && frame.outputNs > 0 && screenNs >= frame.outputNs) {
+        if (confirmed) {
             metrics.recordScanout(screenNs - frame.outputNs, screenNs);
         }
         finish(frame, valid ? "rendered" : "invalid_render_time");
@@ -758,7 +811,7 @@ class FrameLatencyStats {
             else notify.cw.onUntimedCallback(notify.handoffNs);
         }
         if (notify.watch != null) {
-            notify.watch.onRendered(notify.renderNs - notify.handoffNs, notify.renderNs);
+            notify.watch.onShown(notify.handoffNs, notify.plannedNs, notify.renderNs);
             String event = notify.watch.takeEvent();
             if (event != null) com.limelight.LimeLog.info(event);
         }
@@ -789,6 +842,7 @@ class FrameLatencyStats {
         if (frame != null) {
             // Vulkan discovers missing display timing when polling after the first release.
             if ("render_unavailable".equals(reason)) metrics.markRenderCallbacksUnavailable();
+            if ("render_unavailable".equals(reason) || "surface_changed".equals(reason)) resetDisplayedIntervals();
             finish(frame, reason);
         }
     }
@@ -811,10 +865,42 @@ class FrameLatencyStats {
             finish(pending.oldest, reason);
         }
         lastOutputNs = lastReleaseNs = 0;
+        timedReleaseNs = timedRenderNs = 0;
         echoesDisplayTime = false;
         metrics.onDiscardPending();
+        screenTimes.pause();
         lastRenderRelease = null;
         presentJitter.clear();
+        resetDisplayedIntervals();
+    }
+
+    synchronized void setDisplayedIntervalsEnabled(boolean enabled) {
+        if (enabled == (displayedIntervals != null)) return;
+        if (enabled) displayedIntervals = new DisplayedIntervals();
+        resetDisplayedIntervals();
+        if (!enabled) displayedIntervals = null;
+    }
+
+    synchronized void resetDisplayedIntervals() {
+        if (displayedIntervals != null) displayedIntervals.reset(System.nanoTime());
+    }
+
+    /** The reports still in the queue follow the gap and can start the next window. */
+    synchronized void onPresentReportsLost() {
+        if (displayedIntervals != null) displayedIntervals.reset(0);
+    }
+
+    DisplayedIntervals.Reading displayedInterval(long nowNs) {
+        DisplayedIntervals window;
+        long generation;
+        long[] samples;
+        synchronized (this) {
+            window = displayedIntervals;
+            if (window == null) return DisplayedIntervals.UNAVAILABLE;
+            generation = window.generation();
+            samples = window.snapshot(nowNs);
+        }
+        return window.reading(generation, samples);
     }
 
     /** Records present intervals only while the overlay shows them; switching starts an empty window. */
@@ -917,6 +1003,14 @@ class FrameLatencyStats {
     /** As summarize(), with each stage's median added as a fifth value: what the debug overlay shows. */
     double[][] summarizeWithMedian() {
         return summarize(0, 0, false, true);
+    }
+
+    /**
+     * The averages of the overlay's Statistics lines: the last two seconds, as its decode time and host processing.
+     * The last-N-frame summary keeps a stream's slow first pictures, or one spike, for ten seconds at 60 FPS.
+     */
+    double[][] summarizeForStatistics(long nowNs) {
+        return summarizeRecent(nowNs, STATISTICS_WINDOW_NS);
     }
 
     // Unlike the overlay's last-N-frame summary, a diagnostic tick must not revive a stage

@@ -81,8 +81,12 @@ pub(crate) fn display_of_with_info(
     }
 }
 
-/// The screen a stream starts at: the window's own, and on an iPhone Duo always its inner one.
+/// The screen a stream starts at: the window's own, and on an iPhone Duo always its inner one. With
+/// a monitor connected to an iPhone or iPad that the start may use, that monitor.
 pub(crate) fn stream_display_of(window: *mut SDL_Window) -> Display {
+    if let Some(scene) = ios_bridge::monitor::for_next_stream(ios_bridge::uikit_window(window)) {
+        return stream::display_of_monitor(&scene.monitor());
+    }
     duo_inner(display_of(window))
 }
 
@@ -237,6 +241,9 @@ pub(crate) fn mobile_context_with_info(
             ui::safe_area::classify_form_factor(true, is_pad, width_pt, height_pt)
         },
         touch_device: !cfg!(target_os = "tvos"),
+        // The launcher's own: it knows what the player last used.
+        finger: false,
+        clicked: false,
         duo: duo_layout(window, zoom),
     }
 }
@@ -246,12 +253,12 @@ pub(crate) fn mobile_context_with_info(
 fn duo_layout(window: *mut SDL_Window, zoom: f32) -> Option<ui::safe_area::Duo> {
     let ui_window = ios_bridge::uikit_window(window);
     ios_bridge::is_foldable(ui_window).then(|| ui::safe_area::Duo {
+        zoom,
         fold: ios_bridge::fold_division(ui_window).map(|f| {
             egui::Rect::from_min_size(egui::pos2(f.x, f.y) / zoom, egui::vec2(f.w, f.h) / zoom)
         }),
-        // Both are the launcher's: the rail's side is set with its room (`with_rail_room`).
+        // The launcher's: set with the rail's room (`with_rail_room`).
         rail_right: false,
-        finger: false,
     })
 }
 
@@ -317,21 +324,8 @@ pub(crate) fn panel_pixels(id: SDL_DisplayID) -> Option<(u32, u32)> {
     {
         return pixels;
     }
-    let mut bounds = SDL_Rect {
-        x: 0,
-        y: 0,
-        w: 0,
-        h: 0,
-    };
-    // SAFETY: a display query with a valid out-pointer.
-    if !unsafe { SDL_GetDisplayBounds(id, &mut bounds) } {
-        // Not kept: the next call asks again.
-        return None;
-    }
-    let (x, y) = (
-        f64::from(bounds.x) + f64::from(bounds.w) / 2.0,
-        f64::from(bounds.y) + f64::from(bounds.h) / 2.0,
-    );
+    // None is not kept: the next call asks again.
+    let (x, y) = sdl::display_middle(id)?;
     let pixels = mac_display::native_pixels(&mac_display::modes_at(x, y));
     *panel = Some((id, pixels));
     pixels
@@ -366,6 +360,13 @@ pub(crate) fn another_display(kind: SDL_EventType) -> bool {
         kind,
         SDL_EVENT_WINDOW_DISPLAY_CHANGED | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
     )
+}
+
+/// Whether the window's display may now have other colors: another display, another mode, or
+/// another color profile chosen for the same one.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn other_display_colors(kind: SDL_EventType) -> bool {
+    another_display(kind) || kind == SDL_EVENT_WINDOW_ICCPROF_CHANGED
 }
 
 /// The display from SDL's current mode (width, height, pixel density, refresh rate), if it gave
@@ -476,7 +477,9 @@ pub(crate) fn log_display(window: *mut SDL_Window, display: Display) {
         (true, None) => ", no native mode listed".to_owned(),
     };
     // Own Space's Native stops below a MacBook's notch (`space_notch_rows`).
-    let notch = match panel_pixels(id).map(|(_, h)| space_notch_rows(window, id, h)) {
+    let notch = match panel_pixels(id)
+        .filter(|&(_, h)| space_notch_rows(window, id, h) > 0)
+        .map(|(_, h)| h.saturating_sub(display.height)) {
         Some(rows) if rows > 0 => format!(", {rows} rows beside the notch left out for Own Space"),
         _ => String::new(),
     };
@@ -626,11 +629,18 @@ fn log_pyrowave_probe_error(ten_bit: bool, reason: &str) {
 
 /// Converts Unix UTC seconds to the local calendar day index since 1970-01-01.
 pub(crate) fn local_day(secs: u64) -> i64 {
+    i64::try_from(secs)
+        .unwrap_or(0)
+        .saturating_add(utc_offset(secs))
+        .div_euclid(86_400)
+}
+
+/// How far the local time is ahead of UTC at `secs` (Unix), in seconds; 0 where the system cannot say.
+pub(crate) fn utc_offset(secs: u64) -> i64 {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::Foundation::FILETIME;
         use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-        use windows::Win32::System::Time::FileTimeToSystemTime;
         let ticks = secs
             .saturating_mul(10_000_000)
             .saturating_add(116_444_736_000_000_000);
@@ -638,36 +648,27 @@ pub(crate) fn local_day(secs: u64) -> i64 {
             dwLowDateTime: ticks as u32,
             dwHighDateTime: (ticks >> 32) as u32,
         };
-        let (mut local_ft, mut st) = (FILETIME::default(), SYSTEMTIME::default());
+        let mut local = FILETIME::default();
         // SAFETY: valid pointers to local structs filled by Win32 time conversion.
-        if unsafe {
-            FileTimeToLocalFileTime(&ft, &mut local_ft).is_ok()
-                && FileTimeToSystemTime(&local_ft, &mut st).is_ok()
-        } {
-            return platform_hooks::days_from_civil(
-                i64::from(st.wYear),
-                u32::from(st.wMonth),
-                u32::from(st.wDay),
-            );
+        if unsafe { FileTimeToLocalFileTime(&ft, &mut local) }.is_ok() {
+            let local = (u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime);
+            return (local as i64).wrapping_sub(ticks as i64) / 10_000_000;
         }
     }
-    // Unix (Linux and macOS): convert UTC seconds to local calendar day via `localtime_r`.
+    // Unix (Linux and Apple systems): `localtime_r` says the offset with the local time, in a
+    // number that is shorter on 32-bit systems.
     #[cfg(unix)]
+    #[allow(clippy::useless_conversion)]
     {
         if let Ok(t) = libc::time_t::try_from(secs) {
             // SAFETY: zeroed `libc::tm` written by thread-safe POSIX `localtime_r`.
             let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-            let out = unsafe { libc::localtime_r(&t, &mut tm) };
-            if !out.is_null() {
-                return platform_hooks::days_from_civil(
-                    i64::from(tm.tm_year) + 1900,
-                    (tm.tm_mon + 1).max(1) as u32,
-                    tm.tm_mday.max(1) as u32,
-                );
+            if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+                return i64::from(tm.tm_gmtoff);
             }
         }
     }
-    (secs / 86_400) as i64
+    0
 }
 
 /// tvOS can empty Library/Caches. The pairing key and the hosts' Internet Play rendezvous
@@ -707,7 +708,7 @@ pub(crate) fn register_hooks() {
         });
         nightjar_core::hosts::io::set_backup_on_save(config::back_up_copy);
     }
-    nightjar_desktop_config::register_internet_hook(nightjar_core::internet::set_enabled);
+    nightjar_desktop_config::register_internet_hook(private_networks::setting_changed);
     shortcuts_runtime::register_hooks();
     platform_hooks::register(platform_hooks::PlatformHooks {
         pyrowave_probe: |device, ten_bit, auto_renderer| {
@@ -730,6 +731,7 @@ pub(crate) fn register_hooks() {
         audio_playback_devices: stream::audio_playback_devices,
         audio_recording_devices: stream::audio_recording_devices,
         self_update_checks: || self_update::current().checks(),
+        installed_by: || self_update::installed_by().map(|package| (package.name, package.command)),
         kms_active: kms::active,
         fills_screen: handheld::fills_screen,
         fullscreen_spaces: sdl::fullscreen_spaces_on,
@@ -756,6 +758,15 @@ pub(crate) fn register_hooks() {
         },
         local_day,
         copy_text: sdl::copy_text,
+        #[cfg(target_os = "ios")]
+        game_sheet: |id, title, labels, cancel| {
+            use crate::ios_bridge::launcher::{Menu, game_sheet};
+            Some(match game_sheet(id, title, labels, cancel)? {
+                Menu::Open => crate::ui::MenuOutcome::Open,
+                Menu::Dismissed => crate::ui::MenuOutcome::Dismissed,
+                Menu::Chosen(n) => crate::ui::MenuOutcome::Chosen(n),
+            })
+        },
         reduces_motion: font_loader::os_reduces_motion,
         conn_test_start: conn_test::start,
         pin_store: Some(pin_clock::open_store),
@@ -833,34 +844,75 @@ pub(crate) fn prepare_process_env() -> Vec<String> {
     // Before SDL, VAAPI or Vulkan load Mesa.
     #[cfg(target_os = "linux")]
     {
+        let setting = saved_amd_low_latency_decode();
+        let has_battery = amd_decode::system_has_battery();
         let get = |name: &str| std::env::var(name).ok();
         notes.push(amd_decode_note(
+            setting,
             get("NIGHTJAR_AMD_LOW_LATENCY_DECODE").as_deref(),
+            has_battery,
             get("AMD_DEBUG").as_deref(),
             get("R600_DEBUG").as_deref(),
             get("RADV_PERFTEST").as_deref(),
         ));
-        amd_decode::request();
+        amd_decode::request_with(setting, has_battery);
     }
     notes
+}
+
+/// Reads `amd_low_latency_decode` directly from saved `settings.json` without creating folders or
+/// touching backup state (called in `prepare_process_env` before `logpipe::start` and `apply_pending`).
+#[cfg(target_os = "linux")]
+pub(crate) fn saved_amd_low_latency_decode() -> config::AmdLowLatencyDecode {
+    let Ok(dir) = config::config_dir() else {
+        return config::AmdLowLatencyDecode::default();
+    };
+    saved_amd_low_latency_decode_in(&dir)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn saved_amd_low_latency_decode_in(dir: &std::path::Path) -> config::AmdLowLatencyDecode {
+    #[derive(serde::Deserialize)]
+    struct SavedAmdDecode {
+        #[serde(default)]
+        amd_low_latency_decode: config::AmdLowLatencyDecode,
+    }
+    let Ok(text) = std::fs::read_to_string(dir.join("settings.json")) else {
+        return config::AmdLowLatencyDecode::default();
+    };
+    serde_json::from_str::<SavedAmdDecode>(&text)
+        .map(|saved| saved.amd_low_latency_decode)
+        .unwrap_or_default()
 }
 
 /// Formats the AMD low-latency decode environment note before Mesa loads so `main` can write it
 /// once `logpipe` captures stderr.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn amd_decode_note(
+    setting: config::AmdLowLatencyDecode,
     switch: Option<&str>,
+    has_battery: bool,
     amd_debug: Option<&str>,
     r600_debug: Option<&str>,
     radv_perftest: Option<&str>,
 ) -> String {
-    match amd_decode::variables(switch, amd_debug, r600_debug, radv_perftest) {
-        Some((amd, radv)) => format!(
-            "nightjar: AMD low-latency decode asked for: AMD_DEBUG={amd} RADV_PERFTEST={radv} (Mesa drivers with lowlatencydec use it)"
+    match amd_decode::decide(
+        setting,
+        switch,
+        has_battery,
+        amd_debug,
+        r600_debug,
+        radv_perftest,
+    ) {
+        amd_decode::Decision::Enable {
+            amd_debug: amd,
+            radv_perftest: radv,
+            reason,
+        } => format!(
+            "nightjar: AMD low-latency decode asked for ({reason}): AMD_DEBUG={amd} RADV_PERFTEST={radv} (Mesa drivers with lowlatencydec use it)"
         ),
-        None => {
-            "nightjar: AMD low-latency decode not asked for (NIGHTJAR_AMD_LOW_LATENCY_DECODE=0)"
-                .to_owned()
+        amd_decode::Decision::Skip { reason } => {
+            format!("nightjar: AMD low-latency decode not asked for ({reason})")
         }
     }
 }
@@ -931,6 +983,32 @@ pub(crate) fn clear_picked_copies(temp: &std::path::Path) {
     }
 }
 
+/// The Siri Remote already sends keys. A clickpad touch must not also move focus or click on
+/// the PC, and the remote must not occupy a gamepad slot.
+#[cfg(any(target_os = "tvos", test))]
+fn remote_hints(mut set: impl FnMut(*const std::ffi::c_char, &std::ffi::CStr)) {
+    // Keep gamepads out of UIKit. A keyless Menu press then belongs to the remote.
+    set(SDL_HINT_APPLE_TV_CONTROLLER_UI_EVENTS, c"0");
+    set(SDL_HINT_TV_REMOTE_AS_JOYSTICK, c"0");
+    set(SDL_HINT_TOUCH_MOUSE_EVENTS, c"0");
+}
+
+#[test]
+fn siri_remote_sends_keys_without_a_mouse_or_gamepad() {
+    let mut hints = Vec::new();
+    remote_hints(|key, value| {
+        // SAFETY: SDL hint names are static NUL-terminated strings.
+        hints.push((unsafe { std::ffi::CStr::from_ptr(key) }, value.to_owned()));
+    });
+    for key in [
+        c"SDL_APPLE_TV_CONTROLLER_UI_EVENTS",
+        c"SDL_TV_REMOTE_AS_JOYSTICK",
+        c"SDL_TOUCH_MOUSE_EVENTS",
+    ] {
+        assert!(hints.contains(&(key, c"0".to_owned())));
+    }
+}
+
 /// Sets SDL hints, resolves Linux KMS/desktop backend selection, and initializes SDL subsystems.
 pub(crate) fn init_sdl() -> Result<(), String> {
     sdl::set_hint(SDL_HINT_APP_NAME, c"Nightjar");
@@ -945,23 +1023,30 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // context on X11 as well (Wayland's always is), as moonlight-qt forces it.
     #[cfg(target_os = "linux")]
     sdl::set_hint(SDL_HINT_VIDEO_FORCE_EGL, c"1");
+    // Cocoa otherwise marks a built-in trackpad's fingers as synthetic mouse touches,
+    // which SDL drops. Indirect touches still leave the launcher's ordinary mouse alone.
+    #[cfg(target_os = "macos")]
+    sdl::set_hint(SDL_HINT_TRACKPAD_IS_TOUCH_ONLY, c"1");
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
-        sdl::set_hint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, c"2");
+        // A stream holds back the swipes from the screen's edges (`App::hold_edge_swipes`).
+        sdl::set_hint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, c"0");
         sdl::set_hint(SDL_HINT_ORIENTATIONS, ios_bridge::ANY_ORIENTATION);
         sdl::set_hint(SDL_HINT_RETURN_KEY_HIDES_IME, c"1");
         ios_bridge::start_network_monitor();
     }
     #[cfg(target_os = "ios")]
     clear_picked_copies(&std::env::temp_dir());
-    // The Siri Remote drives the launcher with its keys (arrows, Return, Escape for Menu). As a
-    // joystick it would also reach the PC as a second controller, a DualSense nobody holds.
     #[cfg(target_os = "tvos")]
-    sdl::set_hint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, c"0");
+    remote_hints(|key, value| {
+        // SAFETY: the remote routing contract requires these static hints even with an
+        // environment override. SDL copies the strings before returning.
+        unsafe { SDL_SetHintWithPriority(key, value.as_ptr(), SDL_HINT_OVERRIDE) };
+    });
     // Keep Alt+Tab and the Windows key for the host while the keyboard is grabbed.
     sdl::set_hint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, c"0");
     sdl::set_hint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, c"0");
-    sdl::set_hint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, c"480");
+    sdl::set_hint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, sdl::AUDIO_FRAMES);
     sdl::set_hint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1");
     // Advertise controller sensor/rumble capabilities without switching Bluetooth pads into
     // high-rate enhanced HID reports until motion or effects actually need them (Nightjar #179).
@@ -1086,14 +1171,18 @@ pub(crate) fn choose_renderer_gpu(
     #[cfg(target_os = "linux")]
     let vulkan_choice = vulkan_video::Choice::from_environment();
     #[cfg(target_os = "linux")]
+    let overrides = || {
+        hosts
+            .iter()
+            .flat_map(|host| host.settings.iter().chain(host.app_settings.values()))
+            .chain(profiles.entries.iter().map(|profile| &profile.settings))
+    };
+    // A renderer that has it from the start is not made again for the stream that wants it.
+    #[cfg(target_os = "linux")]
+    sdl::want_optical_flow(any_chip_search(settings, overrides()));
+    #[cfg(target_os = "linux")]
     let vulkan_video = vulkan_video_possible(
-        any_hardware_decoding(
-            settings,
-            hosts
-                .iter()
-                .flat_map(|host| host.settings.iter().chain(host.app_settings.values()))
-                .chain(profiles.entries.iter().map(|profile| &profile.settings)),
-        ),
+        any_hardware_decoding(settings, overrides()),
         vulkan_choice,
         vaapi_map_switched_on(),
     );
@@ -1167,7 +1256,15 @@ pub(crate) fn open_window_and_renderer(
         } else {
             create_window_flags(start, defer_fullscreen)
         };
-        let window = SDL_CreateWindow(c"Nightjar".as_ptr(), width, height, flags);
+        let placement = start
+            .restore_place
+            .then(|| store.window_placement())
+            .flatten();
+        // Windows only; elsewhere it is still created on the primary display.
+        let display = cfg!(windows)
+            .then(|| window_place::opens_on(second_screen::point(), placement.as_ref()))
+            .flatten();
+        let window = window_place::create(c"Nightjar", (width, height), flags, display);
         if window.is_null() {
             return Err(format!("No window: {}", sdl::error()));
         }
@@ -1183,7 +1280,7 @@ pub(crate) fn open_window_and_renderer(
                     ));
                 }
             } else if start.restore_place {
-                window_place::apply(window, store.window_placement().as_ref());
+                window_place::apply(window, placement.as_ref());
             }
         }
         let renderer = sdl::create_renderer_with(window, gpu, vulkan_video);
@@ -1197,7 +1294,9 @@ pub(crate) fn open_window_and_renderer(
     // the app bundle; calling SDL_SetWindowIcon on macOS overwrites the Retina Dock icon with a
     // 64x64 bitmap (nightjar#270).
     #[cfg(target_os = "linux")]
-    sdl::set_icon(window, &theme::logo_rgba(64), 64);
+    if let Ok(icon) = image::load_from_memory(include_bytes!("../packaging/icons/64.png")) {
+        sdl::set_icon(window, &icon.to_rgba8(), 64);
+    }
     sdl::exclude_from_capture_if_asked(window);
     // Before the window shows, so its first frame already has the dark bar; again when the palette changes.
     blend_title_bar(window, *theme::NIGHT, *theme::ON_SURFACE);
@@ -1214,6 +1313,11 @@ pub(crate) fn open_window_and_renderer(
 pub(crate) fn prime_gui_touch(gui: &mut Gui) {
     // A launcher on a touch screen scrolls by dragging from the first finger: egui offers that
     // once it has seen a touch, so one is announced before the window shows (gui::prime_touch).
+    gui.prime_touch(has_touch_screen());
+}
+
+/// Whether a touch screen is here.
+pub(crate) fn has_touch_screen() -> bool {
     // SAFETY: SDL is up; the list SDL returns is freed here.
     unsafe {
         let mut count = 0;
@@ -1231,7 +1335,7 @@ pub(crate) fn prime_gui_touch(gui: &mut Gui) {
             || windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
                 windows::Win32::UI::WindowsAndMessaging::SM_MAXIMUMTOUCHES,
             ) > 0;
-        gui.prime_touch(screen);
+        screen
     }
 }
 
@@ -1247,6 +1351,37 @@ pub(crate) fn refresh_linux_vrr_support(window: *mut SDL_Window, launcher: &mut 
         None
     };
     launcher.tearing_supported = capable != Some(false);
+}
+
+/// Asks the Mac's screen `window` is on whether a stream can use Real VRR there. The stream then sees
+/// for itself whether the screen follows (`stream::macos_metal_present::Follows`).
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_mac_vrr_support(window: *mut SDL_Window, launcher: &mut Launcher) {
+    // SAFETY: SDL's live window, on the main thread.
+    let timing = unsafe {
+        mac_display::of_window(SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window),
+            SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+            std::ptr::null_mut(),
+        ))
+    };
+    launcher.tearing_supported =
+        mac_display::real_vrr(timing, stream::env_flag("NIGHTJAR_MAC_VRR"));
+    match timing {
+        Some(timing) => {
+            let (slowest, fastest) = timing.range_hz();
+            eprintln!(
+                "nightjar: the display refreshes at {slowest:.0} to {fastest:.0} Hz, steps of {:.2} ms, Real VRR {}",
+                timing.display_update_granularity * 1000.0,
+                if launcher.tearing_supported {
+                    "on offer"
+                } else {
+                    "off"
+                }
+            );
+        }
+        None => eprintln!("nightjar: the display reports no refresh range"),
+    }
 }
 
 /// Probes display tearing / VRR support for the launcher and logs the active renderer and display.
@@ -1287,36 +1422,7 @@ pub(crate) fn configure_display_tearing(
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: SDL's live window, on the main thread.
-        let timing = unsafe {
-            mac_display::of_window(SDL_GetPointerProperty(
-                SDL_GetWindowProperties(window),
-                SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
-                std::ptr::null_mut(),
-            ))
-        };
-        let variable = timing.is_some_and(|timing| timing.variable_refresh());
-        match timing {
-            Some(timing) => {
-                let (slowest, fastest) = timing.range_hz();
-                eprintln!(
-                    "nightjar: the display refreshes at {slowest:.0} to {fastest:.0} Hz{}",
-                    if variable {
-                        ", a variable refresh rate"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            None => eprintln!("nightjar: the display reports no refresh range"),
-        }
-        // Real VRR on a Mac is built and was not seen on a display: `NIGHTJAR_MAC_VRR=1` turns
-        // it on for a display with a refresh range, where a stream then presents synchronised at
-        // the PC's frame times (`stream::present::sync_interval`).
-        launcher.tearing_supported = variable && stream::env_flag("NIGHTJAR_MAC_VRR") == Some(true);
-        if launcher.tearing_supported {
-            eprintln!("nightjar: Real VRR on this display (NIGHTJAR_MAC_VRR)");
-        }
+        refresh_mac_vrr_support(window, launcher);
     }
     launcher.gpu_device = renderer_gpu_device(renderer).map(|d| d.0 as usize);
     // Off Windows the swapchain's present mode decides tearing, logged when a stream starts.

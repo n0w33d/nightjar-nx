@@ -3,9 +3,13 @@
 //! (`%APPDATA%\Nightjar` on Windows, `~/.config/nightjar` on Linux).
 
 mod art;
+pub mod backup;
 mod defaults_gen;
 mod enums;
+mod files;
 mod host;
+mod kinds;
+mod merge;
 mod migrate;
 mod override_fields;
 mod profiles;
@@ -31,6 +35,8 @@ pub use defaults_gen::{
 };
 pub use enums::*;
 pub use host::*;
+pub use kinds::SETTINGS_TOGETHER;
+pub(crate) use override_fields::{apply_field, capture_field};
 pub use profiles::*;
 pub use start_bitrate::*;
 #[cfg(test)]
@@ -43,8 +49,9 @@ pub struct Settings {
     /// Schema migration marker for `settings.json` (1 = one-time `auto_reconnect` and `ui_zoom`
     /// default migrations applied; 2 = one-time `mouse_mode` Capture -> Automatic default
     /// migration applied; 3 = one-time `hide_connection_warnings` false -> true default
-    /// migration applied; 4 = on Windows, a Lowest latency saved while it was the default is asked
-    /// about once, `balanced_pacing_notice`).
+    /// migration applied; 4 = on Windows, a Low latency saved while it was the default is asked
+    /// about once, `balanced_pacing_notice`; 5 = one-time `wifi_keepawake` true -> false; 6 = on a
+    /// Mac with Apple silicon, one-time `pyrowave_decoder` Cpu -> Gpu).
     pub settings_version: u32,
     /// 0x0 is the display's native resolution.
     pub width: u32,
@@ -78,12 +85,15 @@ pub struct Settings {
     pub prefer_yuv444: bool,
     /// "10-bit color (SDR)" (Experimental): offers Main10 without asking for HDR.
     pub sdr_10bit: bool,
-    /// "Native decoders": decode with the built-in hardware decoders instead of
-    /// FFmpeg where available (the native rungs in `stream::pipeline`).
-    pub native_decoders: bool,
+    /// "Native decoders": what may decode instead of FFmpeg with Nightjar's own hardware
+    /// decoders (the native rungs in `stream::pipeline`).
+    pub native_decoding: NativeDecoding,
     pub audio: AudioChannels,
     /// Preferred SDL playback device name; empty uses the OS default audio output.
     pub audio_output_device: String,
+    /// "Spatial sound": this device or the PC places the sound around the player
+    /// (`nightjar_policy::spatial_sound`).
+    pub spatial_sound: bool,
     pub play_audio_on_host: bool,
     /// "Mute audio": the stream's audio is received and never opened on an output
     /// (`pipeline::audio_renderer`).
@@ -93,6 +103,8 @@ pub struct Settings {
     pub mute_on_focus_loss: bool,
     /// Ask the PC for PCM audio instead of Opus (`pipeline::passthrough_codecs`).
     pub audio_passthrough: bool,
+    /// "Sound buffer": the least sound waits for late packets (`audio_reserve::SoundBuffer`).
+    pub sound_buffer: nightjar_policy::audio_reserve::SoundBuffer,
     pub window_mode: WindowMode,
     /// Keep the desktop launcher in an ordinary window even when `window_mode` is Fullscreen or
     /// Borderless; streams still use `window_mode`. Ignored under gamescope and KMS.
@@ -124,22 +136,38 @@ pub struct Settings {
     pub overlay: bool,
     pub overlay_mode: OverlayMode,
     pub overlay_position: OverlayCorner,
-    /// How opaque the performance overlay is, in percent (`OVERLAY_OPACITY`, Android's
-    /// `performance_overlay_opacity`); 100 is how it always looked.
-    pub overlay_opacity: u32,
+    /// The performance overlay's size in percent of its full text size: one of
+    /// `nightjar_policy::overlay::OVERLAY_SIZE_STEPS`, or 0 for Automatic (`SizeOn` there, Android's
+    /// `performance_overlay_size`).
+    pub overlay_size: u32,
+    /// How opaque the performance overlay's panel is, in percent (`nightjar_policy::overlay::OPACITY`,
+    /// Android's `performance_overlay_panel_opacity`): 100 is solid. Up to 8.1.1 `overlay_opacity` was
+    /// a share of the panel's own 80 %.
+    pub overlay_panel_opacity: u32,
     /// Append this device's battery percentage and local clock time to the compact performance overlay.
     pub compact_overlay_device_info: bool,
     pub mouse_mode: MouseMode,
+    /// In Automatic mouse mode, capture the mouse while dragging with the right button.
+    pub right_drag_camera: bool,
     pub mouse_speed: u32,
     pub mouse_nav_buttons: bool,
     /// A touchpad's fingers go to a PC that takes touchpad contacts (Foundation Sunshine,
     /// Rubylight) instead of the pointer the system makes of them: Raw Input on Windows, evdev
     /// on Linux, the trackpad's touches on macOS.
     pub native_touchpad: bool,
+    /// macOS only. While sending native contacts with a captured mouse, ask macOS to leave
+    /// trackpad swipes to the PC. Never takes effect without a compatible PC.
+    pub exclusive_trackpad: bool,
     pub right_alt_as_meta: bool,
     /// macOS only: swap Command (`LGUI`/`RGUI`) with Alt (`LALT`/`RALT`) so Command sends Alt and
     /// Option sends the Windows key (when Send system keys is enabled).
     pub swap_macos_modifiers: bool,
+    /// macOS only: a mouse wheel turned while Shift is held reaches the PC as the vertical turn
+    /// it was, not as the sideways one macOS makes of it.
+    pub shift_wheel_vertical: bool,
+    /// macOS only: a game's relative mouse motion is what the mouse itself reported, without the
+    /// tracking speed and pointer acceleration macOS applies to it.
+    pub raw_mouse: bool,
     /// Send Alt+Tab, the Windows key and similar to the host while the stream has focus.
     pub capture_system_keys: bool,
     /// With `capture_system_keys`: only while the stream's window is full screen (the Fullscreen
@@ -156,6 +184,8 @@ pub struct Settings {
     /// Nintendo layout: swap A/B and X/Y.
     pub swap_face_buttons: bool,
     pub controller_motion: bool,
+    /// "Gyro button": the button that lets a gyro through (Android's `list_gyro_button`).
+    pub gyro_button: nightjar_policy::controller::gyro_button::GyroButton,
     pub controller_audio: bool,
     pub back_opens_menu: bool,
     /// "Back button as Guide": the controller's Back (Select, View) sends Guide to the PC (Android's
@@ -171,9 +201,15 @@ pub struct Settings {
     /// What Y, X, LB and RB run while the stream menu is open; a button not here keeps its own.
     pub stream_menu_buttons: nightjar_policy::stream_menu::Buttons,
     pub controller_mouse: bool,
+    /// "Remote as mouse": every new stream on an Apple TV starts with the Siri Remote as the PC's
+    /// mouse. The Control Center changes only the running stream. Off by default.
+    pub siri_remote_pointer: bool,
     /// Hold Start (400 ms) 8-sector radial quick wheel. Off by default so Hold-Start controller
     /// mouse mode (750 ms) is preserved unless opted in.
     pub gamepad_radial_wheel: bool,
+    /// What sits in the wheel's 8 places (`nightjar_policy::wheel_slots::Wheel`), for every PC and
+    /// game alike. Empty is the usual wheel.
+    pub radial_wheel_slots: String,
     pub analog_scrolling: AnalogScrolling,
     pub mouse_fixed_step: bool,
     /// Controller mouse sensitivity in percent (25 to 200; 100 is default).
@@ -202,6 +238,9 @@ pub struct Settings {
     pub graphics_card: GraphicsCard,
     /// Where Nightjar shows itself on Linux ([`DisplayOutput`]); for the whole app, read at start.
     pub display_output: DisplayOutput,
+    /// Whether Nightjar asks AMD's Linux Mesa drivers for low-latency VCN decoding
+    /// (`lowlatencydec`); for the whole app, read at start before Mesa loads.
+    pub amd_low_latency_decode: AmdLowLatencyDecode,
     /// Opt-in SteamOS pre-stream recovery for BenQ GR10 docks when a VRR-capable display loses its
     /// DRM `vrr_capable` state. Off by default; has zero effect on non-Steam-Deck / non-GR10 hardware.
     pub steamos_dock_vrr_recovery: bool,
@@ -228,6 +267,17 @@ pub struct Settings {
     /// hints, and stutter popups (Android's `checkbox_disable_warnings`). On by default; manual
     /// Stream Doctor in the Control Center remains available on demand.
     pub hide_connection_warnings: bool,
+    /// Desktop-only: the command line run on this computer just before a stream starts, as typed
+    /// with the player's own rights. Empty means none. Per-PC and per-game layers win as a whole.
+    pub client_command_start: String,
+    /// Desktop-only: the command line run on this computer when a stream ends for good. Empty
+    /// means none; reconnects and resolution changes do not run it.
+    pub client_command_end: String,
+    /// Desktop-only: whether the launch waits up to 10 seconds for `client_command_start`.
+    pub client_command_wait: bool,
+    /// "Stream tips": keeps a small summary of each stream on this device and suggests a setting
+    /// that did better here (`crate::tips`). Off deletes the summaries.
+    pub stream_tips: bool,
     /// Client roaming (Experimental): keep the stream when this device changes networks, with a
     /// Rubylight PC that supports it. On by default.
     pub client_roaming: bool,
@@ -256,6 +306,8 @@ pub struct Settings {
     /// USB forwarding (Experimental): attach USB devices plugged in here to the PC from the
     /// stream controls (src/usb.rs). Off by default.
     pub usb_forwarding: bool,
+    /// Attach the saved Automatic list during this stream. Turning it off leaves manual USB available.
+    pub usb_auto_forwarding: bool,
     /// The USB devices (vendor:product, `usb::auto_key`) attached to the PC whenever they are
     /// plugged in during a stream; ticked per device in the stream controls. Empty by default.
     pub usb_auto: Vec<String>,
@@ -270,6 +322,11 @@ pub struct Settings {
     /// reports its text fields (0x553B) is asked to, so the on-screen keyboard opens and closes
     /// with them where SDL has one (stream/text_field.rs). On by default.
     pub keyboard_follows_text_fields: bool,
+    /// The groups of keys the on-screen PC keyboard shows (Android's `checkbox_pc_keyboard_*`); its
+    /// header changes them during a stream too.
+    pub pc_keyboard_function_keys: bool,
+    pub pc_keyboard_number_row: bool,
+    pub pc_keyboard_navigation_keys: bool,
     /// Dual screen mode (Android's `checkbox_dual_screen`): with a second monitor and a PC that keeps
     /// a device's second stream beside its first, a stream starts a second one of the same game,
     /// full screen on the other monitor (`second_screen.rs`). Off by default.
@@ -311,6 +368,10 @@ pub struct Settings {
     /// picture keeps moving with the game's camera while the next ones are missing
     /// (`nightjar_core::motion_cover`). Off by default.
     pub motion_cover: bool,
+    /// Frame generation on this device (Android's `list_frame_generation`): the screen's refreshes
+    /// between two pictures of the stream show predicted ones (`stream::frame_gen`), and how their
+    /// motion is found. Off by default.
+    pub frame_generation: FrameGeneration,
     /// What a cold start opens (Android's `list_open_on_start`). Not a per-PC or per-game override.
     pub open_on_start: OpenOnStart,
     /// Open on Home (Continue playing, the library across PCs) when a paired PC has the
@@ -335,6 +396,9 @@ pub struct Settings {
     pub home_layout: HomeLayout,
     pub home_group: HomeGroup,
     pub home_card_size: CardSize,
+    /// iPhone and iPad: the games show in the device's own search (`nightjar_policy::games_outside`;
+    /// Android's `checkbox_games_outside`). Without effect while a PIN lock is on.
+    pub games_outside: bool,
     /// iPhone Duo open: the launcher's side bar stands at the right edge, not the left.
     pub duo_rail_right: bool,
     /// What Home's rows and All games sort by, and which way.
@@ -353,9 +417,14 @@ pub struct Settings {
     pub setup_card_host: Option<u64>,
     /// The card was offered on this install: it never comes back, even after every PC is unpaired.
     pub setup_card_seen: bool,
+    /// The first run's offer to use Moonlight's PCs was answered: it stays away, and Add PC still
+    /// has it. No setting, as `settings_more_open`.
+    pub moonlight_offer_seen: bool,
     /// The Control Center was opened once on this device: the connecting screen stops saying how.
     pub control_center_opened: bool,
-    /// Frame pacing was Lowest latency when Balanced became the default (Windows), and nothing says
+    /// Offer a one-click return to FFmpeg on the first stream decoded natively.
+    pub native_decoders_note: bool,
+    /// Frame pacing was Low latency when Balanced became the default (Windows), and nothing says
     /// whether that was a choice: the launcher asks once, and either answer clears this for good.
     pub balanced_pacing_notice: bool,
     /// The launcher's size in percent: one of [`UI_ZOOM_STEPS`], or 0 for Auto, which follows the
@@ -429,6 +498,8 @@ pub struct Settings {
     pub picture_position_y: i32,
     /// Flip the stream display orientation 180 degrees.
     pub flip_screen: bool,
+    /// iPhone and iPad: a stream shows on a connected monitor or TV, and the device is its touchpad.
+    pub external_display: bool,
     /// Route game rumble to the device Taptic Engine when no rumble gamepad is active.
     pub device_haptics_fallback: bool,
     /// Synthesize real-time tactile feedback from stream audio (`nightjar_policy::audio_haptics`).
@@ -452,6 +523,10 @@ pub struct Settings {
     /// Desktop-only: master switch allowing a local MCP computer-use client to capture frames and
     /// inject input. Disabled by default; never overridable per PC, game, or profile.
     pub mcp_computer_use_enabled: bool,
+    /// Desktop-only: an AI assistant on this device may ask to read stream measurements, settings
+    /// and the redacted log, and to propose settings (`crate::assist`). Each access needs the
+    /// player's Allow. Apart from computer use, off by default, never overridable.
+    pub mcp_troubleshooting_enabled: bool,
     /// Desktop-only: require explicit human approval before an MCP agent can send input.
     pub mcp_require_session_approval: bool,
     /// Desktop-only: cooldown after human input before an MCP agent may resume (500..=60000 ms).
@@ -460,7 +535,8 @@ pub struct Settings {
     /// Desktop-only: sliding 1-second cap on MCP agent input actions (1..=60).
     #[serde(deserialize_with = "migrate::mcp_max_actions_per_sec")]
     pub mcp_max_actions_per_sec: u32,
-    /// Desktop-only: prefer an isolated spectator virtual display during MCP agent control.
+    /// Read by nothing here and without a row: an agent works in the stream's own window, and only
+    /// the host can give it a display of its own. Kept so that settings files keep their value.
     pub mcp_spectator_virtual_display: bool,
 }
 
@@ -514,6 +590,24 @@ pub const DUO_RESOLUTION: (u32, u32) = (2670, 1808);
 pub const DUO_BITRATE_KBPS: u32 = 80_000;
 
 impl Settings {
+    /// The Mac's raw reports arrive separately from SDL's button events.
+    /// They cannot be split reliably at the release of a camera drag.
+    pub fn camera_drag_available(&self, macos: bool) -> bool {
+        !(macos && self.raw_mouse)
+    }
+
+    /// Whether frame generation is on but rests because of a lowest-delay pacing. With `vrr`, as far
+    /// as the display is known to have it, the pacing setting is not in charge.
+    pub fn frame_generation_rests(&self, vrr: bool) -> bool {
+        self.frame_generation.on() && !vrr && !self.frame_pacing.forces_vsync()
+    }
+
+    /// The pacing frame generation works with, picked by the player in one go.
+    pub fn pace_for_frame_generation(&mut self) {
+        self.frame_pacing = FramePacing::Balanced;
+        self.vsync = true;
+    }
+
     /// What a new install starts with on an iPhone Duo instead of the usual defaults; an install
     /// that has settings keeps them. Multi-touch, the glass being the size of a small tablet's. The
     /// keyboard stays down when a text field on the PC takes the focus, as it covers half of the
@@ -609,12 +703,15 @@ pub(super) mod labels {
     pub const STANDARD: &str = en("Standard");
     pub const STRONG: &str = en("Strong");
     pub const SUBTLE: &str = en("Subtle");
-    pub const LOWEST_LATENCY: &str = en("Lowest latency");
+    pub const ULTRA_LOW_LATENCY: &str = en("Ultra low latency");
+    pub const LOW_LATENCY: &str = en("Low latency");
     pub const BALANCED: &str = en("Balanced");
-    pub const BALANCED_FPS_LIMIT: &str = en("Balanced with FPS limit");
+    pub const BALANCED_FPS_LIMIT: &str = en("Balanced with a frame rate limit");
     pub const SMOOTHEST_VIDEO: &str = en("Smoothest video (more delay)");
     pub const ON: &str = en("On");
     pub const OFF: &str = en("Off");
+    pub const NIGHTJARS_OWN: &str = en("Nightjar’s own");
+    pub const GRAPHICS_CHIPS_OWN: &str = en("Graphics chip’s own");
     pub const SYSTEM: &str = en("System");
     pub const DARK: &str = en("Dark");
     pub const OLED_BLACK: &str = en("OLED black");

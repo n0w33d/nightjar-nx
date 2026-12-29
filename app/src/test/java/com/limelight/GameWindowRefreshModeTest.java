@@ -5,6 +5,7 @@ import android.content.pm.PackageManager;
 import android.graphics.SurfaceTexture;
 import android.media.MediaFormat;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -16,6 +17,7 @@ import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.RefreshSwitchDiagnosis;
 import com.limelight.binding.video.RefreshSwitchMonitorTest;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.StreamMessages;
 import com.limelight.ui.StreamView;
 
 import org.junit.Test;
@@ -43,6 +45,12 @@ import static org.junit.Assert.*;
 @Config(sdk = 35, application = Application.class, shadows = GameFrameRateTest.ReconfigureBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class GameWindowRefreshModeTest {
+    /** Each test is a process of its own for what the last streams showed about Android's limit. */
+    @org.junit.Before
+    public void forgetTheScreensOfEarlierStreams() {
+        GameVideoRefresh.userLimitProof = new com.limelight.binding.video.UserLimitProof();
+    }
+
     @Test
     @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
     public void android15PhonePinsWindowModeAndDisablesPowerSavingsThrottleEvenWhenAlreadyAt120Hz() {
@@ -476,6 +484,637 @@ public class GameWindowRefreshModeTest {
         }
     }
 
+    /** A tablet with 30 to 165 Hz, Android's own limit at 120 Hz and a stream at 165 fps (seen on nightjar#320). */
+    private static Display.Mode[] tabletModes() {
+        float[] rates = {30f, 60f, 120f, 144f, 165f};
+        Display.Mode[] modes = new Display.Mode[rates.length];
+        for (int i = 0; i < rates.length; i++) modes[i] = RefreshSwitchMonitorTest.mode(i + 1, rates[i], rates);
+        return modes;
+    }
+
+    private static void userLimit(float hz) {
+        Settings.System.putFloat(RuntimeEnvironment.getApplication().getContentResolver(), "peak_refresh_rate", hz);
+    }
+
+    private static void lowestRate(float hz) {
+        Settings.System.putFloat(RuntimeEnvironment.getApplication().getContentResolver(), "min_refresh_rate", hz);
+    }
+
+    private static void begin(PanelFixture fx) {
+        fx.prepareDisplay();
+        fx.attachSurface();
+        fx.vote();
+        ReflectionHelpers.callInstanceMethod(fx.activity.videoOutput, "startRefreshSwitchPolling");
+    }
+
+    private static void settle(PanelFixture fx) {
+        fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+        ShadowSystemClock.advanceBy(Duration.ofMillis(RefreshSwitchDiagnosis.Watcher.SETTLE_MS));
+        fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+    }
+
+    /** The next look, a second later. */
+    private static void lookAgain(PanelFixture fx) {
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(1));
+        fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+    }
+
+    private static void assertAsks(PanelFixture fx, float hz, int modeId, String because) {
+        GameFrameRateTest.FrameRateSurface vote = Shadow.extract(fx.surface);
+        assertEquals(because, hz, vote.frameRate, 0f);
+        assertEquals(because, Surface.CHANGE_FRAME_RATE_ALWAYS, vote.strategy);
+        assertEquals(because, modeId, fx.activity.getWindow().getAttributes().preferredDisplayModeId);
+        assertEquals(because, hz, fx.activity.getWindow().getAttributes().preferredRefreshRate, 0f);
+    }
+
+    private static void assertVotes(PanelFixture fx, float hz, String because) {
+        GameFrameRateTest.FrameRateSurface vote = Shadow.extract(fx.surface);
+        assertEquals(because, hz, vote.frameRate, 0f);
+    }
+
+    /** The game now holds this rate, and the next vote for it is due. */
+    private static void contentRate(PanelFixture fx, int milliHz) {
+        ContentRateRenderer renderer = new ContentRateRenderer(fx.activity, fx.activity.prefConfig);
+        renderer.contentMilliHz = milliHz;
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(3));
+        ReflectionHelpers.setField(fx.activity, "decoderRenderer", renderer);
+        ReflectionHelpers.callInstanceMethod(fx.activity.videoOutput, "voteContentRate");
+        ReflectionHelpers.setField(fx.activity, "decoderRenderer", null);
+    }
+
+    private static com.limelight.ui.StreamPresentation onAnotherDisplay(Game game) {
+        int id = org.robolectric.shadows.ShadowDisplayManager.addDisplay("w1920dp-h1080dp");
+        return new com.limelight.ui.StreamPresentation(game,
+                game.getSystemService(android.hardware.display.DisplayManager.class).getDisplay(id), false);
+    }
+
+    private static String limitNote(PanelFixture fx, String wanted, String active, String limit) {
+        return fx.activity.getString(R.string.refresh_diag_user_limit, wanted, active, limit);
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aStreamAboveAndroidsOwnLimitAsksForTheHighestRateWithinItAndHoldsThat() {
+        Display.Mode[] modes = tabletModes();
+        userLimit(120f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(165, 165f, modes[1], modes)) {
+            StreamMessages messages = ReflectionHelpers.getField(fx.activity, "messages");
+            begin(fx);
+            assertAsks(fx, 165f, 5, "the stream's own rate first");
+
+            // Android drops a wish above its limit whole: the screen stays at 60 Hz.
+            settle(fx);
+            assertAsks(fx, 120f, 3, "then the highest rate within the limit");
+
+            RefreshSwitchMonitorTest.FakePanel.set(modes[2], modes);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertEquals(java.util.Collections.singletonList(limitNote(fx, "165", "120", "120")), messages.notes());
+
+            // Idle drops it again: the recovery holds the 120 Hz like any other rate.
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            settle(fx);
+            assertAsks(fx, 120f, 3, "asked for again");
+            settle(fx);
+            assertNotNull(fx.activity.videoOutput.refresh.refreshHeartbeat);
+            assertEquals(120f, fx.activity.videoOutput.refresh.refreshHeartbeat.dot().getRequestedFrameRate(), 0f);
+
+            // Raised while the stream runs, as the note says.
+            RefreshSwitchMonitorTest.FakePanel.set(modes[2], modes);
+            userLimit(165f);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertAsks(fx, 165f, 5, "the limit was raised");
+            RefreshSwitchMonitorTest.FakePanel.set(modes[4], modes);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertTrue(messages.notes().isEmpty());
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void withoutALimitThatHoldsTheScreenTheVoteStaysTheStreams() {
+        Display.Mode[] modes = tabletModes();
+        // None, the screen's top rate, no upper end, and an old value the system doesn't go by.
+        for (float limit : new float[] {0f, 165f, Float.POSITIVE_INFINITY, 120f}) {
+            userLimit(limit);
+            boolean stale = limit == 120f;
+            try (PanelFixture fx = PanelFixture.openForRecovery(165, 165f, modes[stale ? 4 : 1], modes)) {
+                begin(fx);
+                for (int i = 0; i < 2; i++) {
+                    settle(fx);
+                    assertAsks(fx, 165f, 5, "limit " + limit);
+                }
+                assertEquals("the recovery acts as before", !stale, fx.activity.videoOutput.refresh.refreshHeartbeat != null);
+            } finally {
+                userLimit(0f);
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void withinTheLimitAnEvenRateGoesBeforeAFasterOneAndNoWindowModeAboveItIsPinned() {
+        Display.Mode m60 = RefreshSwitchMonitorTest.mode(1, 60f, 90f, 120f), m90 = RefreshSwitchMonitorTest.mode(2, 90f, 60f, 120f),
+                m120 = RefreshSwitchMonitorTest.mode(3, 120f, 60f, 90f);
+        userLimit(90f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, m90, m60, m90, m120)) {
+            begin(fx);
+            assertAsks(fx, 120f, 3, "a 60 fps stream asks for 120 Hz where it can");
+            settle(fx);
+            assertAsks(fx, 60f, 1, "90 Hz would show 60 fps unevenly, and 120 is above the limit");
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aLowestRateAboveThePeakLiftsTheLimit() {
+        // Android goes by the larger of its two settings.
+        Display.Mode[] modes = tabletModes();
+        userLimit(60f);
+        lowestRate(120f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(165, 165f, modes[2], modes)) {
+            begin(fx);
+            for (int i = 0; i < 2; i++) {
+                settle(fx);
+                assertAsks(fx, 120f, 3, "held at 120 Hz, not at the 60 of the other setting");
+            }
+        } finally {
+            userLimit(0f);
+            lowestRate(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aScreenThatRanAboveTheSettingIsntHeldByIt() {
+        // An old value nobody goes by, on a phone that drops to 60 Hz when nobody touches it (#168).
+        Display.Mode m60 = RefreshSwitchMonitorTest.mode(1, 60f, 120f), m120 = RefreshSwitchMonitorTest.mode(2, 120f, 60f);
+        userLimit(60f);
+        try {
+            try (PanelFixture fx = PanelFixture.openForRecovery(120, 0f, m120, m60, m120)) {
+                begin(fx);
+                lookAgain(fx);
+                // A look at a monitor says nothing about the phone's own screen.
+                fx.activity.externalPresentation = onAnotherDisplay(fx.activity);
+                lookAgain(fx);
+                fx.activity.externalPresentation = null;
+                assertStaysAt120AsWithoutALimit(fx, m60, m60, m120);
+            }
+            // A reconnect starts a new stream screen, here while the display idles at 60 Hz.
+            try (PanelFixture fx = PanelFixture.openForRecovery(120, 0f, m60, m60, m120)) {
+                begin(fx);
+                assertStaysAt120AsWithoutALimit(fx, m60, m60, m120);
+
+                // Set anew, it counts again.
+                userLimit(0f);
+                lookAgain(fx);
+                userLimit(60f);
+                settle(fx);
+                assertAsks(fx, 60f, 1, "the new setting holds the screen");
+            }
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    private static void assertStaysAt120AsWithoutALimit(PanelFixture fx, Display.Mode now, Display.Mode... modes) {
+        RefreshSwitchMonitorTest.FakePanel.set(now, modes);
+        StreamMessages messages = ReflectionHelpers.getField(fx.activity, "messages");
+        for (int i = 0; i < 2; i++) {
+            settle(fx);
+            assertAsks(fx, 120f, 2, "a touch brings 120 Hz back");
+            assertFalse(messages.notes().toString(), messages.notes().contains(limitNote(fx, "120", "60", "60")));
+        }
+        assertNotNull("the recovery for idle drops acts", fx.activity.videoOutput.refresh.refreshHeartbeat);
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aMomentAboveTheLimitDoesntUndoIt() {
+        // Android's lock screen with the fingerprint sensor under the display, just before the stream comes back.
+        Display.Mode[] modes = tabletModes();
+        userLimit(120f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(165, 165f, modes[4], modes)) {
+            begin(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            settle(fx);
+            assertAsks(fx, 120f, 3, "the highest rate within the limit all the same");
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aLimitSetDuringTheStreamCountsOnceTheScreenFollowsIt() {
+        Display.Mode m60 = RefreshSwitchMonitorTest.mode(1, 60f, 120f), m120 = RefreshSwitchMonitorTest.mode(2, 120f, 60f);
+        userLimit(120f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(120, 0f, m120, m60, m120)) {
+            begin(fx);
+            settle(fx);
+            userLimit(60f);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertAsks(fx, 120f, 2, "not before the screen shows it");
+            RefreshSwitchMonitorTest.FakePanel.set(m60, m60, m120);
+            settle(fx);
+            assertAsks(fx, 60f, 1, "the screen follows the new limit");
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void anExternalScreenIsntHeldToTheLimit() {
+        // A 120 Hz monitor on a phone limited to 60, whose switch takes longer than the check waits.
+        Display.Mode m60 = RefreshSwitchMonitorTest.mode(1, 60f, 120f), m120 = RefreshSwitchMonitorTest.mode(2, 120f, 60f);
+        userLimit(60f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(120, 120f, m60, m60, m120)) {
+            fx.activity.desiredRefreshRate = 120f;
+            fx.activity.externalPresentation = onAnotherDisplay(fx.activity);
+            fx.attachSurface();
+            fx.vote();
+            ReflectionHelpers.callInstanceMethod(fx.activity.videoOutput, "startRefreshSwitchPolling");
+            for (int i = 0; i < 2; i++) {
+                settle(fx);
+                assertVotes(fx, 120f, "the monitor keeps its time to switch");
+            }
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void theLimitStaysWithTheScreenItHolds() {
+        Display.Mode[] modes = tabletModes();
+        userLimit(120f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(165, 165f, modes[1], modes)) {
+            begin(fx);
+            settle(fx);
+            assertAsks(fx, 120f, 3, "the tablet's own screen");
+            fx.activity.externalPresentation = onAnotherDisplay(fx.activity);
+            fx.vote();
+            assertVotes(fx, 165f, "a monitor");
+            settle(fx);
+            assertVotes(fx, 165f, "a monitor that stays behind");
+            fx.activity.externalPresentation = null;
+            fx.vote();
+            assertAsks(fx, 120f, 3, "back on the tablet");
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void votesForTheGameStayWithinTheLimitAndTheStatusLineDoesntBlameItForThem() {
+        ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+        Display.Mode[] modes = tabletModes();
+        userLimit(120f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(165, 165f, modes[1], modes)) {
+            StreamMessages messages = ReflectionHelpers.getField(fx.activity, "messages");
+            fx.activity.prefConfig.contentRateFrameRate = true;
+            begin(fx);
+            settle(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[2], modes);
+            contentRate(fx, 144_000);
+            assertVotes(fx, 120f, "a game at 144 fps, above the limit");
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertEquals(java.util.Collections.singletonList(limitNote(fx, "165", "120", "120")), messages.notes());
+
+            // With a lower refresh rate allowed the screen follows the game: no longer the limit's doing.
+            fx.activity.prefConfig.reduceRefreshRate = true;
+            contentRate(fx, 60_000);
+            assertVotes(fx, 60f, "a game at 60 fps");
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertTrue(messages.notes().toString(), messages.notes().isEmpty());
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void withVrrTheHighestRateWithinTheLimitCountsEvenOrNot() {
+        ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+        float[] rates = {60f, 80f, 100f, 120f};
+        Display.Mode[] modes = new Display.Mode[rates.length];
+        for (int i = 0; i < rates.length; i++) modes[i] = RefreshSwitchMonitorTest.mode(i + 1, rates[i], rates);
+        userLimit(100f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[0], modes)) {
+            StreamMessages messages = ReflectionHelpers.getField(fx.activity, "messages");
+            fx.activity.prefConfig.vrr = true;
+            fx.activity.vrrRefreshRate = 120f;
+            begin(fx);
+            assertAsks(fx, 120f, 4, "the screen's top rate first");
+            settle(fx);
+            assertAsks(fx, 100f, 3, "100 Hz isn't even for 60 fps");
+            RefreshSwitchMonitorTest.FakePanel.set(modes[2], modes);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertEquals(java.util.Collections.singletonList(limitNote(fx, "120", "100", "100")), messages.notes());
+
+            contentRate(fx, 60_000);
+            assertVotes(fx, 60f, "a game at 60 fps doesn't get its 120 Hz above the limit");
+            contentRate(fx, 40_000);
+            assertVotes(fx, 80f, "a game at 40 fps gets twice its rate");
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            fx.activity.videoOutput.refresh.pollRefreshSwitchTick();
+            assertTrue(messages.notes().toString(), messages.notes().isEmpty());
+        } finally {
+            userLimit(0f);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void theRateWithinTheLimitIsEvenByTheSameMeasureAsEverywhere() {
+        float[][] cases = {
+                // stream, limit, wanted, then the screen's modes
+                {60f, 90f, 59.94f, 59.94f, 90f, 119.88f},
+                // Without an even rate the highest one, as on a 90 Hz screen without a limit.
+                {120f, 90f, 90f, 60f, 90f, 120f},
+                {165f, 120f, 120f, 60f, 90f, 120f, 165f},
+        };
+        for (float[] c : cases) {
+            Display.Mode[] modes = new Display.Mode[c.length - 3];
+            for (int i = 0; i < modes.length; i++) modes[i] = RefreshSwitchMonitorTest.mode(i + 1, c[i + 3]);
+            try (PanelFixture fx = PanelFixture.open(new PreferenceConfiguration(), modes[0], modes)) {
+                assertEquals(java.util.Arrays.toString(c), c[2], com.limelight.binding.video.DisplayFrameRatePolicy.withinUserLimit(
+                        c[c.length - 1], c[1], Math.round(c[0]), fx.activity.videoOutput.getVideoDisplay()), 0f);
+            }
+        }
+    }
+
+    /** The HONOR tablet: 60, 90 and 120 Hz, and it goes to 60 or 90 by itself whatever is asked for. */
+    private static final float[] TABLET = {60f, 90f, 120.00001f};
+
+    private static Display.Mode[] modesAt(float... rates) {
+        Display.Mode[] modes = new Display.Mode[rates.length];
+        for (int i = 0; i < rates.length; i++) modes[i] = RefreshSwitchMonitorTest.mode(i + 1, rates[i], rates);
+        return modes;
+    }
+
+    /** One whole try of the recovery at the screen's present rate: asked again, the heartbeat, the pause and its end. */
+    private static void tryInVain(PanelFixture fx) {
+        settle(fx);
+        for (int i = 0; i < 6; i++) lookAgain(fx);
+        assertNull("the try is over", fx.activity.videoOutput.refresh.refreshHeartbeat);
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(18));
+    }
+
+    /** From here on every vote of ours shows: whatever the screen does, none may come. */
+    private static void assertAsksForNothingMore(PanelFixture fx, Display.Mode[] modes, int... ids) {
+        GameFrameRateTest.FrameRateSurface vote = Shadow.extract(fx.surface);
+        vote.frameRate = -1f;
+        for (int round = 0; round < 3; round++) {
+            for (int id : ids) {
+                RefreshSwitchMonitorTest.FakePanel.set(modes[id - 1], modes);
+                for (int i = 0; i < 25; i++) {
+                    lookAgain(fx);
+                    assertNull(fx.activity.videoOutput.refresh.refreshHeartbeat);
+                }
+            }
+        }
+        assertVotes(fx, -1f, "no vote of ours any more");
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aScreenThatRefusesARateTwiceIsAskedForOneThatFitsTheStreamAndLeftAlone() {
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[2], modes)) {
+            begin(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            assertAsks(fx, 120.00001f, 3, "after the first try");
+            // By itself at 60 for a while, where 60 fps look even: no try.
+            RefreshSwitchMonitorTest.FakePanel.set(modes[0], modes);
+            for (int i = 0; i < 20; i++) lookAgain(fx);
+            assertNull(fx.activity.videoOutput.refresh.refreshHeartbeat);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            assertAsks(fx, 60f, 1, "after the second one, though the screen ran at 90 too");
+            // Followed, for longer than a rate has to stay, or not: nothing more from us.
+            assertAsksForNothingMore(fx, modes, 1, 1, 2, 3, 2);
+            fx.vote();
+            assertAsks(fx, 60f, 1, "a new surface in the same stream");
+        }
+        // The next stream asks for the best rate again, also while the screen is still at 60 Hz.
+        RefreshSwitchMonitorTest.FakePanel.set(modes[0], modes);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[0], modes)) {
+            begin(fx);
+            assertAsks(fx, 120.00001f, 3, "the next stream");
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aScreenThatOnlyDipsKeepsItsRate() {
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[2], modes)) {
+            begin(fx);
+            // Back at the first try, then at the second one after a first in vain, each time for longer.
+            for (int before = 0; before < 2; before++) {
+                RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+                for (int i = 0; i < before; i++) tryInVain(fx);
+                settle(fx);
+                RefreshSwitchMonitorTest.FakePanel.set(modes[2], modes);
+                for (int i = 0; i < 40; i++) lookAgain(fx);
+                assertAsks(fx, 120.00001f, 3, "back after " + before + " tries in vain");
+            }
+            // It dips once more: that is a first try again.
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            assertAsks(fx, 120.00001f, 3, "tries that lie far apart don't add up");
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aRateThatComesBackForAMomentOnlyIsRefusedAllTheSame() {
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[2], modes)) {
+            begin(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[2], modes);
+            for (int i = 0; i < 10; i++) lookAgain(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            assertAsks(fx, 60f, 1, "ten seconds at 120 Hz, as after a touch");
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aScreenThatHoldsNeitherRateIsLeftAloneToo() {
+        // 50 fps are even at none of the three: the fastest rate the screen did run at, and then it doesn't hold that either.
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(50, 120f, modes[2], modes)) {
+            begin(fx);
+            assertAsks(fx, 120.00001f, 3, "at first");
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            tryInVain(fx);
+            assertAsks(fx, 90f, 2, "after two tries");
+            assertAsksForNothingMore(fx, modes, 1, 2, 1, 1, 3);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void noStreamIsGivenARateBelowItsOwn() {
+        float[][] cases = {{120f, 60f, 90f, 120f}, {90f, 60f, 90f}};
+        for (float[] c : cases) {
+            Display.Mode[] modes = modesAt(java.util.Arrays.copyOfRange(c, 1, c.length));
+            int top = modes.length;
+            try (PanelFixture fx = PanelFixture.openForRecovery((int) c[0], c[0], modes[top - 1], modes)) {
+                begin(fx);
+                RefreshSwitchMonitorTest.FakePanel.set(modes[top - 2], modes);
+                for (int i = 0; i < 3; i++) {
+                    tryInVain(fx);
+                    assertAsks(fx, c[0], top, c[0] + " fps, try " + i);
+                }
+                // Then the tries go on as before (#168): a touch may bring the rate back any time.
+                settle(fx);
+                assertNotNull(c[0] + " fps", fx.activity.videoOutput.refresh.refreshHeartbeat);
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aStreamThatIsEvenAtTheScreensOwnChoiceNeedsNoTry() {
+        // 30 fps at 60 and 90 Hz; 60 fps on a 60 and 90 Hz screen asks for 60 from the start.
+        Object[][] cases = {{30, modesAt(TABLET), 120.00001f, 3}, {60, modesAt(60f, 90f), 60f, 1}};
+        for (Object[] c : cases) {
+            Display.Mode[] modes = (Display.Mode[]) c[1];
+            try (PanelFixture fx = PanelFixture.openForRecovery((int) c[0], modes.length == 2 ? 90f : 120f, modes[modes.length - 1], modes)) {
+                begin(fx);
+                assertAsks(fx, (float) c[2], (int) c[3], c[0] + " fps");
+                assertAsksForNothingMore(fx, modes, 2, 1, 2);
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void withVrrTheScreensTopRateIsAskedForAsBefore() {
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[2], modes)) {
+            fx.activity.prefConfig.vrr = true;
+            begin(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            for (int i = 0; i < 3; i++) {
+                tryInVain(fx);
+                assertVotes(fx, 120f, "try " + i);
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void theOtherSideOfAFoldableIsAskedAnew() {
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[2], modes)) {
+            begin(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            tryInVain(fx);
+            assertAsks(fx, 60f, 1, "the side that refuses 120 Hz");
+            Display.Mode cover60 = RefreshSwitchMonitorTest.mode(1, 904, 2316, 60f), cover120 = RefreshSwitchMonitorTest.mode(3, 904, 2316, 120f);
+            RefreshSwitchMonitorTest.FakePanel.set(cover60, cover60, cover120);
+            // Android's word of the fold, without the check for another picture size, then the next look.
+            ReflectionHelpers.setField(fx.activity, "connected", false);
+            ReflectionHelpers.callInstanceMethod(fx.activity.videoOutput, "onDisplayModesChanged");
+            ReflectionHelpers.setField(fx.activity, "connected", true);
+            assertEquals("the window", 3, fx.activity.getWindow().getAttributes().preferredDisplayModeId);
+            lookAgain(fx);
+            assertVotes(fx, 120.00001f, "the other side has refused nothing");
+            assertEquals("the window still", 3, fx.activity.getWindow().getAttributes().preferredDisplayModeId);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aStreamThatBecomesFasterThanTheRateTakenStartsAnew() {
+        Display.Mode[] modes = modesAt(TABLET);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 120f, modes[2], modes); RatesTaken taken = new RatesTaken()) {
+            begin(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            tryInVain(fx);
+            assertAsks(fx, 60f, 1, "60 fps");
+            lookAgain(fx);
+            streamRate(fx, 120);
+            for (int i = 0; i < 4; i++) {
+                assertAsks(fx, 120.00001f, 3, "120 fps after " + i + " tries");
+                tryInVain(fx);
+            }
+            assertEquals("no word of a rate that wasn't taken", 1, taken.lines);
+            // 90 fps: its first try counts as the first one, whatever failed before.
+            streamRate(fx, 60);
+            assertAsks(fx, 60f, 1, "60 fps again");
+            lookAgain(fx);
+            streamRate(fx, 90);
+            for (int i = 0; i < 3; i++) lookAgain(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[0], modes);
+            tryInVain(fx);
+            assertAsks(fx, 120.00001f, 3, "90 fps after the first try");
+            tryInVain(fx);
+            assertAsks(fx, 90f, 2, "90 fps after the second one");
+            assertEquals(2, taken.lines);
+            assertAsksForNothingMore(fx, modes, 1, 2, 1);
+        }
+    }
+
+    /** What a change of the stream's frame rate does to the vote. */
+    private static void streamRate(PanelFixture fx, int fps) {
+        fx.activity.prefConfig.fps = fps;
+        fx.activity.videoOutput.refresh.refreshSurfaceFrameRateVote();
+    }
+
+    /** The log's lines about a rate the stream has taken, from here on. */
+    private static final class RatesTaken extends java.util.logging.Handler implements AutoCloseable {
+        private final java.util.logging.Logger logger = java.util.logging.Logger.getLogger(LimeLog.class.getName());
+        int lines;
+
+        RatesTaken() {
+            logger.addHandler(this);
+        }
+
+        @Override public void publish(java.util.logging.LogRecord record) {
+            if (record.getMessage().contains("Hz until the stream ends")) lines++;
+        }
+
+        @Override public void flush() {}
+
+        @Override public void close() {
+            logger.removeHandler(this);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void aRateAboveTheVoteIsNoneTheScreenSettledFor() {
+        Display.Mode[] modes = modesAt(60f, 90f, 120.00001f, 144f);
+        try (PanelFixture fx = PanelFixture.openForRecovery(60, 144f, modes[2], modes)) {
+            begin(fx);
+            assertAsks(fx, 120.00001f, 3, "144 Hz would be uneven");
+            RefreshSwitchMonitorTest.FakePanel.set(modes[3], modes);
+            lookAgain(fx);
+            RefreshSwitchMonitorTest.FakePanel.set(modes[1], modes);
+            tryInVain(fx);
+            tryInVain(fx);
+            assertAsks(fx, 60f, 1, "the screen ran at 144 too");
+        }
+    }
+
     @Test
     public void fractionalLaunchRefreshRateIsPreservedInClientRefreshRateX100() {
         // Issue #119: explicit fractional stream rate (e.g. 120.04 on nominal 120.0 Hz Fold7)
@@ -487,6 +1126,15 @@ public class GameWindowRefreshModeTest {
         assertEquals(12000, GameStreamUiSetup.clientRefreshRateX100(0, 120, 120.0f));
         assertEquals(5994, GameStreamUiSetup.clientRefreshRateX100(0, 60, 59.94f));
         assertEquals(6000, GameStreamUiSetup.clientRefreshRateX100(12004, 60, 60.0f));
+    }
+
+    @Test
+    public void thePcIsToldTheScreensRateAndNeverMoreThanTheScreenHas() {
+        assertEquals(12000, GameStreamUiSetup.screenRateX100(120f, 120f));
+        assertEquals(5994, GameStreamUiSetup.screenRateX100(59.94f, 120f));
+        // VRR asks for the rate chosen in Settings when that is above the screen's.
+        assertEquals(9000, GameStreamUiSetup.screenRateX100(144f, 90f));
+        assertEquals(6000, GameStreamUiSetup.screenRateX100(60f, 0f));
     }
 
     @Test

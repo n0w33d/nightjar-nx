@@ -197,13 +197,73 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
                 display_hdr
             ));
         }
-        assert!(windows_needs_linear(
-            &config::Settings {
-                hdr: true,
-                ..default.clone()
-            },
-            display_hdr
-        ));
+    }
+    // An HDR stream follows the window's HDR, whatever it asks for beside it. The display's state is
+    // the one from Nightjar's start: HDR switched on since must give scRGB, or every HDR stream
+    // would be refused until Nightjar restarts, and HDR switched off since must not.
+    for (sdr_10bit, upscaling) in [
+        (false, config::Upscaling::Bilinear),
+        (true, config::Upscaling::Bilinear),
+        (false, config::Upscaling::Ai),
+    ] {
+        let hdr = config::Settings {
+            hdr: true,
+            sdr_10bit,
+            upscaling,
+            ..default.clone()
+        };
+        for window_hdr in [false, true] {
+            for display_hdr in [false, true] {
+                assert_eq!(
+                    win_renderer::windows_needs_linear_with(&hdr, window_hdr, display_hdr, false),
+                    window_hdr,
+                    "10-bit SDR {sdr_10bit}, {upscaling:?}, display {display_hdr}"
+                );
+            }
+        }
+    }
+    // AI enhancement, 10-bit SDR and the calibration page go by the display as it is now.
+    for (case, window_hdr, monitor_hdr, scrgb) in [
+        (
+            "HDR off, or switched off since the start",
+            false,
+            false,
+            false,
+        ),
+        ("HDR on, or switched on since the start", true, true, true),
+        (
+            "moved from an HDR display to an SDR one",
+            true,
+            false,
+            false,
+        ),
+        (
+            "moved from an SDR display to an HDR one",
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let display_hdr = win_renderer::windows_display_hdr(window_hdr, || monitor_hdr);
+        assert_eq!(display_hdr, scrgb, "calibration: {case}");
+        for hybrid in [false, true] {
+            let sdr10_scrgb =
+                win_renderer::windows_sdr10_uses_scrgb(display_hdr, hybrid && !display_hdr, None);
+            for asked in [&ai, &sdr10] {
+                assert_eq!(
+                    win_renderer::windows_needs_linear_with(
+                        asked,
+                        window_hdr,
+                        display_hdr,
+                        sdr10_scrgb
+                    ),
+                    scrgb,
+                    "{:?}, 10-bit SDR {}: {case}",
+                    asked.upscaling,
+                    asked.sdr_10bit
+                );
+            }
+        }
     }
     // 10-bit SDR stays on 8-bit BGRA (dithered) when Windows HDR is off, and uses scRGB only on
     // HDR-active displays without hybrid Optimus mismatch.
@@ -223,7 +283,7 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
         Some("0")
     ));
     assert!(!win_renderer::windows_needs_linear_with(
-        &sdr10, true, false
+        &sdr10, true, true, false
     ));
     assert_eq!(
         win_renderer::WINDOWS_SDR10_SCRGB_ENV,
@@ -296,6 +356,42 @@ fn stream_sleep_avoids_busy_spin() {
     assert_eq!(
         stream_sleep(Duration::from_millis(8), Some(Duration::from_millis(16))),
         StreamSleep::EventTimeoutMs(7)
+    );
+}
+
+#[test]
+fn background_controller_polling_follows_the_stream_override() {
+    for enabled in [true, false] {
+        let main = config::Settings {
+            background_controllers: !enabled,
+            ..Default::default()
+        };
+        let mut own = config::Overrides::default();
+        own.set("background_controllers", Some(enabled.into()));
+        let stream = own.apply(&main);
+        assert!(controller_focus_allows(&stream, true));
+        assert_eq!(controller_focus_allows(&stream, false), enabled);
+        assert_eq!(controller_focus_allows(&main, false), !enabled);
+    }
+}
+
+#[test]
+fn pad_poll_follows_a_controller_on_the_other_side_alone() {
+    let now = Instant::now();
+    let mut poll = PadPoll::default();
+    let (active, last) = PadPoll::for_sides((false, 0), Some((true, 123)));
+    poll.sync_direct(last, now);
+    assert_eq!(
+        poll.interval(now, true, true, active, true),
+        PadPoll::STREAM_ACTIVE_INTERVAL
+    );
+    assert_eq!(
+        PadPoll::for_sides((true, 456), Some((true, 123))),
+        (true, 456)
+    );
+    assert_eq!(
+        PadPoll::for_sides((false, 0), Some((false, 123))),
+        (false, 0)
     );
 }
 
@@ -705,11 +801,67 @@ fn pyrowave_probe_error_logs_once_per_distinct_reason() {
 
 #[test]
 fn amd_decode_note_formats_enabled_and_disabled_for_logfile() {
-    let enabled = startup::amd_decode_note(None, Some("mem"), None, Some("dcc"));
+    use config::AmdLowLatencyDecode::{Automatic, Off, On};
+    let enabled = startup::amd_decode_note(Automatic, None, false, Some("mem"), None, Some("dcc"));
     assert!(enabled.contains("AMD_DEBUG=") && enabled.contains("RADV_PERFTEST="));
-    assert!(enabled.contains("lowlatencydec"));
-    let disabled = startup::amd_decode_note(Some("0"), Some("mem"), None, Some("dcc"));
+    assert!(enabled.contains("lowlatencydec") && enabled.contains("no system battery"));
+    let battery_skipped =
+        startup::amd_decode_note(Automatic, None, true, Some("mem"), None, Some("dcc"));
+    assert!(battery_skipped.contains("system battery present"));
+    let forced_on = startup::amd_decode_note(On, None, true, Some("mem"), None, Some("dcc"));
+    assert!(forced_on.contains("enabled in settings") && forced_on.contains("lowlatencydec"));
+    let forced_off = startup::amd_decode_note(Off, None, false, Some("mem"), None, Some("dcc"));
+    assert!(forced_off.contains("disabled in settings"));
+    let disabled =
+        startup::amd_decode_note(On, Some("0"), false, Some("mem"), None, Some("dcc"));
     assert!(disabled.contains("NIGHTJAR_AMD_LOW_LATENCY_DECODE=0"));
+}
+
+#[test]
+fn saved_amd_low_latency_decode_in_handles_missing_valid_and_malformed_files() {
+    use config::AmdLowLatencyDecode::{Automatic, Off, On};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("nightjar-saved-amd-decode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Missing directory returns Automatic and does not create the directory.
+    let missing = root.join("nonexistent");
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&missing), Automatic);
+    assert!(!missing.exists());
+
+    std::fs::create_dir_all(&root).unwrap();
+    let settings = root.join("settings.json");
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"On"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), On);
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"Off"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Off);
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"Automatic"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    // Valid setting survives an unknown/invalid sibling field in settings.json.
+    std::fs::write(
+        &settings,
+        r#"{"amd_low_latency_decode":"On","future_setting":"UnknownVariant"}"#,
+    )
+    .unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), On);
+
+    // Missing field, invalid variant, and malformed JSON all fall back to Automatic.
+    std::fs::write(&settings, r#"{}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"Bogus"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    std::fs::write(&settings, r#"{not json"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -802,7 +954,12 @@ fn retry_reads_a_failed_list_only_when_the_same_launch_needs_it() {
         "the PC already reports this running session"
     );
     assert!(!retry_needs_apps(pc, 7, true, LaunchKind::JoinRunning));
-    assert!(!retry_needs_apps(pc, 0, false, LaunchKind::MicOnly));
+    assert!(!retry_needs_apps(
+        pc,
+        0,
+        false,
+        LaunchKind::AudioOnly(stream::AudioOnly::Microphone)
+    ));
     pc.apps = Apps::Loading;
     assert!(!retry_needs_apps(pc, 7, false, LaunchKind::Stream));
     pc.apps = Apps::Loaded(Arc::new(Vec::new()));
@@ -938,7 +1095,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
         uploaded
     };
 
-    // Draw launcher once to populate logo + ambient stage textures, and load a game cover.
+    // Draw launcher once to populate logo + stage textures, and load a game cover.
     let initial = draw_launcher(&gui, &hosts, &mut launcher);
     assert!(
         !initial.is_empty(),
@@ -965,7 +1122,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
     assert_eq!(gui_overlay, kms_renderer);
     assert!(overlay.curtain_art.is_none());
     reset_launcher_textures(&mut hosts, &mut launcher, &gui.ctx);
-    assert!(!hosts.list[0].art.contains_key(&7) && hosts.list[0].ambient.is_empty());
+    assert!(!hosts.list[0].art.contains_key(&7));
 
     // Simulate cover/launcher textures drawn while on the overlay, then leaving via `overlay_back_to_main`.
     hosts.insert_test_cover(7, &gui.ctx);
@@ -977,7 +1134,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
         &mut launcher
     ));
     assert!(gui_overlay.is_null());
-    assert!(!hosts.list[0].art.contains_key(&7) && hosts.list[0].ambient.is_empty());
+    assert!(!hosts.list[0].art.contains_key(&7));
     assert!(
         hosts.has_cover_version(7),
         "cover version stays so launcher reloads from cache"
@@ -1006,7 +1163,7 @@ fn kms_overlay_leave_and_switch_reset_host_covers_and_launcher_textures() {
     ));
     assert!(gui_overlay.is_null());
     reset_launcher_textures(&mut hosts, &mut launcher, &gui.ctx);
-    assert!(!hosts.list[0].art.contains_key(&7) && hosts.list[0].ambient.is_empty());
+    assert!(!hosts.list[0].art.contains_key(&7));
     let after_midstream_switch = draw_launcher(&gui, &hosts, &mut launcher);
     assert!(
         after_midstream_switch
@@ -1059,6 +1216,7 @@ fn away_wake_outcome_awake_waits_for_online_reach_without_disarming_open_play() 
         }),
         waking,
         network: true,
+        poll: Default::default(),
         busy: false,
         streaming: false,
         left_by_player: false,
@@ -1272,11 +1430,86 @@ fn join_running_target_resolves_without_loaded_apps_or_reported_running_game() {
     );
 }
 
+/// A plan as a launch makes it, for a PC that streams nothing.
+pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
+    let (pacing, vrr) = stream::present::pacing_for(&settings, true, false);
+    LaunchPlan {
+        host_id: 1,
+        profile_id: None,
+        record: Default::default(),
+        host_name: "PC".into(),
+        info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
+        native: None,
+        listed: true,
+        app: nightjar_core::http::App {
+            name: "Game".into(),
+            id: 1,
+            hdr_supported: false,
+            uuid: String::new(),
+            host_index: None,
+            art_version: String::new(),
+            control: nightjar_core::http::AppControl::None,
+            monitor_resume: false,
+        },
+        resume: false,
+        reconnecting: false,
+        pyrowave_fallback_shown: false,
+        negotiated_packet_size: 0,
+        join: false,
+        joined: false,
+        small_stream_input_only: false,
+        audio_only: None,
+        settings,
+        identity: Arc::new(ClientIdentity::generate().expect("identity")),
+        display: Display {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 120.0,
+            refresh_reported: true,
+        },
+        hardware: Hardware::None,
+        device: Default::default(),
+        dmabuf: false,
+        kms_planes: false,
+        metal_renderer: false,
+        gpu_renderer: false,
+        gpu_decoder: None,
+        packed_modes: 0,
+        without_444: None,
+        color_decodable: (0, String::new()),
+        base_decodable: stream::color_probe::Base::software(),
+        pacing,
+        vrr,
+        gamepad_mask: 0,
+        launch_controllers: Default::default(),
+        controllers_from: Default::default(),
+        microphone_muted: false,
+        bitrate_limit_kbps: 0,
+        network: Default::default(),
+        pace: None,
+        host_link_mbps: 0,
+        recovery: None,
+        video_shown: false,
+        confirm_replace: false,
+        pause_and_play: None,
+        display_luminance: None,
+        hdr_calibration: None,
+        color_lut_store: Default::default(),
+        lut_assets_dir: std::path::PathBuf::new(),
+        display_id: String::new(),
+        display_name: String::new(),
+        bitrate_before_manual: None,
+        start_or_resume: false,
+        resume_bitrate_kbps: None,
+        resume_quality: None,
+        client_commands: Default::default(),
+    }
+}
+
 #[test]
 fn dock_vrr_recovery_does_not_force_vrr_pacing_and_refresh_recomputes_plan_vrr() {
-    use crate::stream::LaunchPlan;
     use crate::stream::present::PacingMode;
-    use std::sync::Arc;
 
     let settings = config::Settings {
         vrr: true,
@@ -1306,74 +1539,7 @@ fn dock_vrr_recovery_does_not_force_vrr_pacing_and_refresh_recomputes_plan_vrr()
         (false, false)
     );
 
-    let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
-    let (pacing, vrr) = stream::present::pacing_for(&settings, true, false);
-    let mut plan = LaunchPlan {
-        host_id: 1,
-        record: Default::default(),
-        host_name: "PC".into(),
-        info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
-        native: None,
-        listed: true,
-        app: nightjar_core::http::App {
-            name: "Game".into(),
-            id: 1,
-            hdr_supported: false,
-            uuid: String::new(),
-            host_index: None,
-            art_version: String::new(),
-            control: nightjar_core::http::AppControl::None,
-            monitor_resume: false,
-        },
-        resume: false,
-        reconnecting: false,
-        negotiated_packet_size: 0,
-        join: false,
-        joined: false,
-        small_stream_input_only: false,
-        mic_only: false,
-        settings,
-        identity: Arc::new(ClientIdentity::generate().expect("identity")),
-        display: Display {
-            width: 1920,
-            height: 1080,
-            refresh_hz: 120.0,
-            refresh_reported: true,
-        },
-        hardware: Hardware::None,
-        device: Default::default(),
-        dmabuf: false,
-        kms_planes: false,
-        metal_renderer: false,
-        gpu_renderer: false,
-        gpu_decoder: None,
-        packed_modes: 0,
-        color_decodable: (0, String::new()),
-        base_decodable: stream::color_probe::Base::software(),
-        pacing,
-        vrr,
-        gamepad_mask: 0,
-        playstation_mask: 0,
-        prepared_controllers: String::new(),
-        controllers_from: Default::default(),
-        microphone_muted: false,
-        bitrate_limit_kbps: 0,
-        network: Default::default(),
-        pace: None,
-        host_link_mbps: 0,
-        recovery: None,
-        video_shown: false,
-        confirm_replace: false,
-        display_luminance: None,
-        hdr_calibration: None,
-        color_lut_store: Default::default(),
-        lut_assets_dir: std::path::PathBuf::new(),
-        display_id: String::new(),
-        display_name: String::new(),
-        bitrate_before_manual: None,
-        resume_bitrate_kbps: None,
-        resume_quality: None,
-    };
+    let mut plan = launch_plan(settings);
     // Reached through a router's port 50000, the PC's stream still uses the ports beside its own.
     plan.record.http_port = 50_000;
     assert_eq!(plan.http_port(), 47_989);

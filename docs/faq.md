@@ -4,7 +4,7 @@
 
 ## What do I need?
 
-A device with Android 7.1 or newer, Windows 10 or 11, x86-64 Linux with glibc 2.35 or newer, Linux on ARM64, macOS 13 or newer, iOS or iPadOS 16 or newer, Apple TV 4K with tvOS 17 or newer, or an LG TV with webOS 5 or newer (webOS 4.4 has [its own package](webos.md) when the release includes it); a PC running a Moonlight-compatible host such as Sunshine, Apollo, Vibepollo or Rubylight; and a network between them. Start with the [quick start](quick-start.md). Some features, such as PyroWave, the HDR formats and audio passthrough, have further device or host requirements, listed with each feature.
+A device with Android 7.1 or newer, Windows 10 or 11, x86-64 Linux with glibc 2.35 or newer, Linux on ARM64, macOS 13 or newer, iOS or iPadOS 16 or newer, Apple TV 4K with tvOS 17 or newer, or an LG TV from 2018 or newer ([webOS 4](webos.md#tvs-with-webos-4) and up); a PC running a Moonlight-compatible host such as Sunshine, Apollo, Vibepollo or Rubylight; and a network between them. Start with the [quick start](quick-start.md). Some features, such as PyroWave, the HDR formats and audio passthrough, have further device or host requirements, listed with each feature.
 
 ## Does Nightjar run the game on this device?
 
@@ -36,7 +36,7 @@ Yes. Start the PC's **Remote Input** or **Input-only** entry, or turn on **Input
 
 ## Can I keep Moonlight installed?
 
-Yes. Nightjar has its own application ID and pairs separately, so it installs beside Moonlight and other clients. It can import Artemis on-screen keyboard layouts and Custom Keys files ([import from Artemis](controls.md#import-from-artemis)).
+Yes. Nightjar has its own application ID and pairs separately, so it installs beside Moonlight and other clients. On Windows, macOS and Linux it can also [take over Moonlight's PCs and pairing](pairing.md#from-moonlight), so you don't pair again. It can import Artemis on-screen keyboard layouts and Custom Keys files ([import from Artemis](controls.md#import-from-artemis)).
 
 ## Does it need root?
 
@@ -48,15 +48,19 @@ Nightjar was previously called Butterpollo and then Rubylight Android. The Andro
 
 ## Can I stream outside my home network?
 
-Yes, when this device can reach the host's streaming ports. Pair on the local network first, then connect through a private network such as Tailscale or your own VPN, and add the PC by its address on that network. A PC that offers Play over the internet (Rubylight with the option on) needs no VPN once this device has connected on the PC's network. [Play away from home](remote-setup.md) walks through both.
+Yes, when this device can reach the host's streaming ports. Pair on the local network first, then connect through a private network such as Tailscale or your own VPN, and add the PC by its address on that network. A PC that offers Play over the internet (Rubylight with the option on) needs no VPN once this device has connected to it at home or through a VPN. [Play away from home](remote-setup.md) walks through both.
 
 ## Where do I set device permissions?
 
 In the host's web UI, on hosts with per-device permissions such as Apollo, Vibepollo and Rubylight. Nightjar opens it from an online PC's settings (**Open the PC's web UI** on Android, **The PC’s web UI** on the desktop); sign in with the web UI's own account. Listing apps, viewing, launching, each input type, each clipboard direction and commands are separate permissions. See [pairing](pairing.md#per-device-permissions).
 
-## Does Disconnect close my game?
+<a id="does-disconnect-close-my-game"></a>
 
-No. **Disconnect** ends this device's stream and leaves the game running on the PC; select it again to resume, or turn on **Quick resume** to resume with one tap on the PC. **Quit game**, under every page of the Control Center and in the running game's menu in the library, asks the host to end the game and needs permission and confirmation. To quit a game every time you leave it, turn on **Quit the game when I leave the stream** in that game's menu or on its page. A lost connection never quits the game. See [leaving a game](controls.md#leaving-a-game).
+## Does leaving close my game?
+
+Usually the game stays open. **Leave** ends your stream and **Resume** reconnects to the running game. **Pause** stops the game temporarily on a compatible PC. **Quit game** closes it after confirmation and needs permission.
+
+To quit every time you leave a particular game, enable **Quit game when I leave** on its page. The PC may also have its own rule for the last device leaving. Nightjar never sends a quit request just because the connection dropped. See [leaving a game](controls.md#leaving-a-game).
 
 ## Why did changing a preset do nothing?
 

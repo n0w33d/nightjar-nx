@@ -7,13 +7,17 @@ import android.content.ServiceConnection;
 import android.net.ConnectivityManager;
 
 import com.limelight.AppView;
+import com.limelight.R;
 import com.limelight.discovery.DiscoveryService;
+import com.limelight.grid.assets.ChosenPictures;
+import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.nativeapi.HiddenStore;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.TestHosts;
 import com.limelight.nvstream.http.TestHttpServer;
 import com.limelight.nvstream.jni.NightjarHostsJni;
@@ -28,6 +32,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -39,6 +44,7 @@ import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowConnectivityManager;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -81,6 +87,17 @@ public class ComputerManagerLifecycleTest {
         @Override public boolean bindService(Intent intent, ServiceConnection connection, int flags) {
             return false;
         }
+    }
+
+    /** Import a client identity in each sandbox, distinct from both the test server and the mismatched pin. */
+    @Before
+    public void useExistingClientIdentity() throws IOException {
+        File directory = RuntimeEnvironment.getApplication().getFilesDir();
+        try (InputStream certificate = NativeApiFixtures.class.getResourceAsStream("/other.pem")) {
+            assertNotNull(certificate);
+            Files.copy(certificate, new File(directory, "client.crt").toPath());
+        }
+        Files.write(new File(directory, "client.key").toPath(), NativeApiFixtures.otherIdentity().keys.getPrivate().getEncoded());
     }
 
     @After
@@ -181,13 +198,40 @@ public class ComputerManagerLifecycleTest {
         }
     }
 
+    /** A chosen picture may be somebody's own photo: no copy stays behind, and the PC added again starts anew. */
+    @Test
+    public void deletingComputerRemovesThePicturesChosenForItsApps() {
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        ComputerManagerService service = controller.get();
+        ComputerDetails computer = new ComputerDetails();
+        computer.uuid = "removed-host";
+        NvApp app = new NvApp("Desktop", 42, false);
+        DiskAssetLoader files = new DiskAssetLoader(service);
+        try {
+            assertTrue(ChosenPictures.choose(service, computer.uuid, app, new byte[] {1, 2, 3}));
+            assertTrue(ChosenPictures.choose(service, "another-host", app, new byte[] {4, 5, 6}));
+            File picture = files.getFile(computer.uuid, ChosenPictures.artKey(service, computer.uuid, app));
+            assertTrue(picture.isFile());
+
+            service.removeComputer(computer);
+
+            assertFalse(picture.exists());
+            assertEquals("the PC's own picture again", "42", ChosenPictures.artKey(service, computer.uuid, app));
+            assertTrue(files.getFile("another-host", ChosenPictures.artKey(service, "another-host", app)).isFile());
+        } finally {
+            com.limelight.nativeapi.ConsoleRepository.resetForTests();
+            controller.destroy();
+        }
+    }
+
     @Test
     public void deletingComputerRemovesOnlyItsSavedStreamSettings() {
         ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
         ComputerManagerService service = controller.get();
         ComputerDetails computer = new ComputerDetails();
         computer.uuid = "removed-host";
-        String[] files = {"HostStreamProfiles", "HostDisplayChoices", "AdaptiveBitrate", "PyroWaveBitrate"};
+        String[] files = {"HostStreamProfiles", "HostDisplayChoices", "AdaptiveBitrate", "PyroWaveBitrate",
+                "AdaptiveQuality", "ControllerMapLayers"};
         try {
             for (String file : files) {
                 service.getSharedPreferences(file, 0).edit()
@@ -687,6 +731,46 @@ public class ComputerManagerLifecycleTest {
                     after.contains("off in Nightjar's settings"));
         } finally {
             InternetPlay.setEnabled(true);
+            controller.destroy();
+        }
+    }
+
+    /** Nightjar #440: the row said "Checking…" until the PC read as offline, some 20 seconds after the start. */
+    @Test
+    public void awayFromHomeTheFirstCheckWithoutAnAnswerSaysThatThePcIsLookedForOverTheInternet() throws Exception {
+        ComputerDetails stored = new ComputerDetails();
+        stored.uuid = "away-pc";
+        stored.name = "Studio";
+        stored.serverCert = NativeApiFixtures.certificate();
+        stored.localAddress = new ComputerDetails.AddressTuple("127.0.0.1", 1);
+        seedHost(stored);
+        InternetPlay.save(RuntimeEnvironment.getApplication(), "away-pc", "{\"version\":1,\"enabled\":true,\"secret\":\""
+                + "07".repeat(32) + "\",\"session\":\"" + "01".repeat(16) + "\",\"endpoints\":[],\"ports\":{\"http\":47989,"
+                + "\"https\":47984,\"rtsp\":48010,\"video\":47998,\"audio\":48000,\"control\":47999,\"mic\":48002}}");
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        ComputerManagerService.ComputerManagerBinder binder =
+                (ComputerManagerService.ComputerManagerBinder) service.onBind(null);
+        try {
+            assertTrue(binder.waitForHostManagerReady());
+            ExecutorService setting = ReflectionHelpers.getField(service, "internetPlayCalls");
+            setting.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            // The PC is at home on a network that this machine is not on.
+            new WakeTargets(service).store("away-pc", NativeApiFixtures.wakeOn("203.0.113.255", "02:e0:4c:68:00:01"));
+            org.junit.Assume.assumeTrue("this machine has a network", AwayWake.isAway(service, binder.getComputer("away-pc")));
+            assertEquals("not asked yet", R.string.pc_checking, Away.checkingText(binder.getComputer("away-pc")));
+
+            for (int check = 1; check <= 2; check++) {
+                ComputerDetails silent = binder.pollComputerNow("away-pc");
+                assertEquals(ComputerDetails.State.UNKNOWN, silent.state);
+                assertEquals("check " + check, R.string.pc_looking, Away.checkingText(silent));
+                assertEquals("read again without a check", R.string.pc_looking, Away.checkingText(binder.getComputer("away-pc")));
+            }
+            ComputerDetails offline = binder.pollComputerNow("away-pc");
+            assertEquals(ComputerDetails.State.OFFLINE, offline.state);
+            assertEquals(R.string.pc_offline_looking, Away.offlineText(offline));
+        } finally {
+            InternetPlay.forget(service, "away-pc");
             controller.destroy();
         }
     }

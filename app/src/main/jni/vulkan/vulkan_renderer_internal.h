@@ -48,6 +48,8 @@ void recordError(int priority, const char* format, ...);
 const uint32_t* warpFragShaderCode(size_t* sizeBytes);
 const uint32_t* lutFragShaderCode(size_t* sizeBytes);
 const uint32_t* warpLutFragShaderCode(size_t* sizeBytes);
+// Frame generation's
+const uint32_t* genFragShaderCode(bool warp, bool lut, size_t* sizeBytes);
 
 namespace renderer_detail {
 
@@ -99,6 +101,11 @@ static_assert(vkr::kVkComponentSwizzleIdentity == VK_COMPONENT_SWIZZLE_IDENTITY 
               vkr::kVkComponentSwizzleB == VK_COMPONENT_SWIZZLE_B &&
               vkr::kVkFormatG10X6B10X6R10X6TwoPlane420Unorm3Pack16 ==
                       VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
+static_assert(vkr::kVkYcbcrModel709 == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709 &&
+              vkr::kVkYcbcrModel601 == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601 &&
+              vkr::kVkYcbcrModel2020 == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020 &&
+              vkr::kVkYcbcrRangeFull == VK_SAMPLER_YCBCR_RANGE_ITU_FULL &&
+              vkr::kVkYcbcrRangeNarrow == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW);
 
 // Quarter turns clockwise for a pre-rotation, or -1 for a transform we can't render
 inline int quarterTurns(VkSurfaceTransformFlagBitsKHR transform) {
@@ -151,8 +158,14 @@ inline constexpr size_t kMaxImports = 24;
 // screen, and one being acquired
 inline constexpr int32_t kMaxReaderImages = static_cast<int32_t>(FramePacer::kMaxQueuedFrames) + 4;
 
+// And those frame generation still reads after their draw: the GPU's, and a driver's search's two
+inline constexpr int32_t kFrameGenReaderImages = 4;
+
 inline constexpr uint64_t kFenceTimeoutNs = 1'000'000'000;
 inline constexpr uint64_t kAcquireTimeoutNs = 100'000'000;
+// For a picture drawn below the layer: each of its two waits for the GPU, and before them the one
+// for the render thread. Android's UI thread may be waiting for all three.
+inline constexpr uint64_t kBelowTimeoutNs = 100'000'000;
 // Once the renderer is stopping, waits for the GPU or a swapchain image are cut to this so
 // stop() returns promptly, and a vkDeviceWaitIdle is bounded the same way
 inline constexpr uint64_t kStopWaitNs = 50'000'000;

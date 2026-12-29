@@ -741,6 +741,13 @@ impl Decoder {
             mapped = false;
         }
         self.vaapi_mapped = mapped && decoder.hardware == Hardware::Vaapi;
+        #[cfg(target_os = "linux")]
+        {
+            drop(self.clock_hold.take());
+            if self.vaapi_mapped {
+                self.clock_hold = crate::stream::gpu_clocks::hold::start(setup, self.hardware);
+            }
+        }
         say_cuda_fallback(&self.shared, &mut decoder);
         // The overlay's decoder name, in the log for runs nobody watches.
         eprintln!("nightjar: video decoder {}", decoder.name);
@@ -750,7 +757,15 @@ impl Decoder {
             decoder.hardware.label(),
             decoder.route()
         );
-        *lock(&self.shared.decoder_name) = decoder.name.clone();
+        let vt_acceleration = None;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let vt_acceleration = if decoder.hardware == Hardware::VideoToolbox {
+            Some(super::super::macos_vt::VtAcceleration::Unknown)
+        } else {
+            vt_acceleration
+        };
+        self.shared
+            .set_decoder(decoder.name.clone(), vt_acceleration);
         let on_gpu = mapped || matches!(decoder.hardware, Hardware::Vulkan(_));
         let from_memory = packed_from_memory(setup, on_gpu);
         if let Some((width, height)) = from_memory {
@@ -764,6 +779,7 @@ impl Decoder {
         }
         *lock(&self.shared.packed_from_memory) = from_memory;
         self.packed_mapped = setup.chroma_packing != 0 && mapped;
+        self.ends = media::FrameEnds::of(&decoder);
         self.decoder = Some(decoder);
         self.in_flight.clear();
         self.pictured = false;
@@ -810,6 +826,9 @@ impl Decoder {
                 timing.record_samples += 1;
             }
             drop(timing);
+            if let Some(finish) = output.picture.finish() {
+                self.chip.watch(&self.shared, start, finish);
+            }
             let decoded = Decoded {
                 picture: output.picture,
                 setup,
@@ -974,6 +993,7 @@ impl Decoder {
         let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
         let (shared, in_flight, pool_waiting) =
             (&self.shared, &mut self.in_flight, self.pool_waiting);
+        let (ends, chip) = (&self.ends, &mut self.chip);
         let mut wait = decoder.picture_wait();
         let sent_at = std::time::Instant::now();
         // FFmpeg takes the frame's bytes by reference, not copied; ours goes back after the frame,
@@ -1004,6 +1024,9 @@ impl Decoder {
                 let budget_us = 2_000_000_000 / u64::from(fps_millihz);
                 timing.late += u32::from(ready.saturating_sub(own.enqueue_us) >= budget_us);
                 drop(timing);
+                if let Some(finish) = ends.finish(&picture) {
+                    chip.watch(shared, own.input_us, finish);
+                }
                 let decoded = Decoded {
                     picture: Picture::Frame(picture),
                     setup,
@@ -1074,7 +1097,7 @@ impl Decoder {
         let backend = decoder.hardware;
         let unmapped = self.vaapi_mapped && !decoder.vulkan_mapped();
         if let Some(name) = decoder.renamed().map(str::to_owned) {
-            *lock(&self.shared.decoder_name) = name;
+            self.shared.set_decoder(name, None);
             self.replace_refused(backend);
             return DecodeStatus::NeedIdr;
         }
@@ -1082,6 +1105,8 @@ impl Decoder {
         // it can, from a key frame, before every picture goes through memory.
         if unmapped {
             self.vaapi_mapped = false;
+            #[cfg(target_os = "linux")]
+            drop(self.clock_hold.take());
             if let Some(vulkan) = self.vulkan_instead(true, false, &setup) {
                 self.decoder = None;
                 self.install(vulkan, &setup);

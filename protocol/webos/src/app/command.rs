@@ -16,17 +16,19 @@ use nightjar_desktop_ui::hosts_model::{
     Apps, Host as UiHost, LaunchApp, Reach, launch_target, running_app_unlisted,
 };
 use nightjar_desktop_ui::ui::{
-    ABOUT_SOURCE, Command, ConnectingView, Dialog, GUIDES, Screen, asked_start, join_target,
-    playing_elsewhere, settings_line,
+    ABOUT_SOURCE, Command, ConnectingView, ControllerScope, Dialog, GUIDES, Screen, asked_start,
+    join_target, playing_elsewhere, settings_line,
 };
 use nightjar_policy::continue_here::joins_after_read;
-use nightjar_policy::http::StreamMove;
+use nightjar_policy::game_info::names::is_no_game;
+use nightjar_policy::http::{AppControl, AppRole, StreamMove};
 use nightjar_policy::recovery::Backoff;
 
 use crate::logf;
 use crate::settings::StreamOptions;
 use crate::stream::{self, LaunchIntent};
 
+use super::overlay::StreamShows;
 use super::session::stream_controls_hint;
 use super::{App, Connecting, Event, LaunchSpec, Launcher, UiHosts, send_event};
 
@@ -37,7 +39,12 @@ pub(super) fn wake_allowed(launcher: &Launcher, model: &UiHosts, host: u64) -> b
 
 /// The PC's and the game's own settings over the profile in use and the shared ones, as the desktop
 /// starts them.
-fn start_settings(launcher: &Launcher, pc: &HostRecord, uuid: &str, id: i32) -> Settings {
+pub(super) fn start_settings(
+    launcher: &Launcher,
+    pc: &HostRecord,
+    uuid: &str,
+    id: i32,
+) -> Settings {
     let network = launcher.network.kind(&launcher.profiles.home_wifi);
     let settings = pc.settings(&launcher.profiles.settings(&launcher.settings, network));
     pc.app_settings(uuid, id)
@@ -171,6 +178,14 @@ impl<'a> App<'a> {
         self.dirty = true;
     }
 
+    /// Saves what the open page edits, as leaving it does: a TV can end an app that is behind another
+    /// one, or being closed, without another word.
+    pub(super) fn save_open_page(&mut self) {
+        if let Some(save) = self.launcher.screen.save_command() {
+            self.command(save);
+        }
+    }
+
     pub(super) fn save_settings(&mut self) {
         if let Err(e) = self.store.save_settings(&self.launcher.settings) {
             self.save_failed("settings", &e);
@@ -218,9 +233,13 @@ impl<'a> App<'a> {
     }
 
     fn quit_app(&mut self, host: u64) {
-        if let Some(uuid) = self.uuid_of(host) {
+        if let Some(uuid) = self.uuid_of(host)
+            && let Some(info) = self.model.get(host).and_then(|pc| pc.info.as_ref())
+        {
+            self.hosts.quit_app(&uuid, info);
             self.toast(tr("Closing the game on the PC…").to_owned());
-            self.hosts.quit_app(&uuid);
+        } else {
+            self.running_app_changed();
         }
     }
 
@@ -285,8 +304,20 @@ impl<'a> App<'a> {
                     ..Default::default()
                 },
             ),
+            Command::ControlAction { host, app } => self.control_action(host, app),
+            Command::PauseAndPlay => {
+                if let Some((spec, Some(pause))) = self.pending_replace.take() {
+                    self.launch_with(
+                        spec.host,
+                        spec.app,
+                        LaunchIntent::default(),
+                        None,
+                        Some(pause),
+                    );
+                }
+            }
             Command::ConfirmReplace => {
-                if let Some(mut spec) = self.pending_replace.take() {
+                if let Some((mut spec, _)) = self.pending_replace.take() {
                     spec.intent.confirm_replace = true;
                     spec.intent.ask_first = false;
                     self.launch(spec.host, spec.app, spec.intent);
@@ -314,6 +345,25 @@ impl<'a> App<'a> {
                 Running::Same => self.quit_app(host),
             },
             Command::CloseGame(host) => self.quit_app(host),
+            Command::UpdateGame { host, app } => {
+                let game = self
+                    .model
+                    .get(host)
+                    .and_then(|pc| pc.native.library.as_ref())
+                    .and_then(|library| library.games.iter().find(|game| game.app_id == app))
+                    .cloned();
+                if let Some((uuid, game)) = self.uuid_of(host).zip(game) {
+                    let store = game
+                        .store
+                        .as_ref()
+                        .map(|store| {
+                            nightjar_policy::console::store_name(&store.source, &store.name)
+                        })
+                        .unwrap_or_default();
+                    self.hosts
+                        .update_game(&uuid, game.install_id, store, game.title);
+                }
+            }
             Command::Pair(host) => {
                 if let Some(uuid) = self.uuid_of(host) {
                     let pin = nightjar_core::hosts::pairing::random_pin();
@@ -340,7 +390,7 @@ impl<'a> App<'a> {
                         .pair(&uuid, PairSecret::OneTime { pin, passphrase });
                 }
             }
-            Command::CancelPair => {}
+            Command::CancelPair => self.hosts.pairing.cancel(),
             Command::SleepOffer { host, ask } => self.power(host, ask, None, None),
             Command::Sleep {
                 host,
@@ -432,6 +482,13 @@ impl<'a> App<'a> {
             }
             Command::CancelWake => self.waking.end(),
             Command::Refresh(host) | Command::ReadAppsAgain(host) => {
+                // A missing game's old entry must not stay playable during the new read.
+                if matches!(command, Command::ReadAppsAgain(_))
+                    && let Some(pc) = self.model.get_mut(host)
+                {
+                    pc.apps = Apps::Loading;
+                    pc.native.full_at = None;
+                }
                 if let Some(uuid) = self.uuid_of(host) {
                     self.hosts.refresh(&uuid);
                 }
@@ -445,9 +502,7 @@ impl<'a> App<'a> {
                 }
             }
             Command::OpenApps(host) => {
-                if !matches!(self.model.get(host).map(|h| &h.apps), Some(Apps::Loaded(_))) {
-                    self.load_apps(host);
-                }
+                self.ensure_apps(host, false);
                 self.launcher.open(Screen::Apps(host));
             }
             Command::RequestArt { host, app, version } => {
@@ -455,33 +510,53 @@ impl<'a> App<'a> {
                 if let (Some(uuid), Some(h)) = (uuid, self.model.get_mut(host))
                     && let Some(version) = h.begin_art(app, &version)
                 {
-                    self.hosts.load_cover(&uuid, app, &version);
+                    let no_game = h.app_name(app).is_some_and(is_no_game);
+                    self.hosts
+                        .load_cover(self.art_frame, &uuid, app, &version, no_game);
+                }
+            }
+            Command::RequestHeroArt { host, app, version } => {
+                let uuid = self.uuid_of(host);
+                if let (Some(uuid), Some(h)) = (uuid, self.model.get_mut(host))
+                    && let Some(version) = h.begin_hero_art(app, &version)
+                {
+                    self.hosts
+                        .load_wide_art(self.art_frame, &uuid, app, &version);
                 }
             }
             Command::SaveSettings => {
                 self.save_settings();
                 self.pads.configure(&self.launcher.settings);
                 self.pads_view = self.pads.view();
+                if self.launcher.settings.stream_tips {
+                    self.tip_due.now = true;
+                } else {
+                    self.launcher.tip = None;
+                    let records = self.model.list.iter_mut().map(|host| &mut host.record);
+                    if let Err(error) = self
+                        .hosts
+                        .save_and_reload(|| self.store.disable_tips(records))
+                    {
+                        self.save_failed("stream tips", &error);
+                    }
+                }
             }
+            Command::Tip(action) => self.tip_action(action),
             Command::ControllerSettings => {
                 self.command(Command::SaveSettings);
-                self.launcher.open(Screen::Controllers);
-                if self.launcher.controller_key.is_empty()
-                    && let Some(pad) = self.pads_view.pads.first()
-                {
-                    let (key, name) = (pad.key.clone(), pad.name.clone());
-                    self.command(Command::EditController { key, name });
-                }
+                self.launcher
+                    .open_controllers(ControllerScope::Main, &self.pads_view);
             }
             Command::EditController { key, name } => {
                 self.command(Command::SaveControllerMapping);
-                self.launcher.controller_mapping =
-                    self.pads.mappings.get(&key).cloned().unwrap_or_default();
-                self.launcher.controller_mapping.name = name;
-                self.launcher.controller_key = key;
+                let main = self.pads.mappings.get(&key).cloned();
+                self.launcher.edit_controller(key, name, main);
             }
             Command::SaveControllerMapping => {
-                if !self.launcher.controller_key.is_empty() {
+                // A PC's or game's remaps are saved with its settings, never as the main mapping.
+                if let Some(save) = self.launcher.controller_scope.save_command() {
+                    self.command(save);
+                } else if !self.launcher.controller_key.is_empty() {
                     let mut mappings = self.pads.mappings.clone();
                     mappings.insert(
                         self.launcher.controller_key.clone(),
@@ -608,6 +683,7 @@ impl<'a> App<'a> {
             | Command::SetSignIn(_)
             | Command::SetGameInfoKeys(_)
             | Command::WantFacts(_)
+            | Command::StoreFacts { .. }
             | Command::PinPassed
             | Command::PinCancelled => {}
             // No browser to open a page in: its address, to open elsewhere.
@@ -722,6 +798,25 @@ impl<'a> App<'a> {
         });
     }
 
+    /// Runs a Disconnect or Terminate tile on a worker; its answer is `Event::ControlAction`.
+    fn control_action(&mut self, host: u64, app_id: i32) {
+        let Some(uuid) = self.uuid_of(host) else {
+            return;
+        };
+        let Some(Apps::Loaded(apps)) = self.model.get(host).map(|h| &h.apps) else {
+            return;
+        };
+        let Some(app) = apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        let client = self.hosts.selected_client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = client.and_then(|client| stream::control_action(&client, &app));
+            send_event(&tx, Event::ControlAction { uuid, result });
+        });
+    }
+
     /// Approves (with the PIN the device shows) or denies a device waiting to pair with the PC.
     fn answer_pairing(&mut self, host: u64, request: String, name: String, pin: Option<String>) {
         let Some(uuid) = self.uuid_of(host) else {
@@ -760,7 +855,9 @@ impl<'a> App<'a> {
                 let overrides = &self.launcher.edit_overrides;
                 if let Some(h) = self.model.get_mut(host) {
                     h.record.settings = (!overrides.is_empty()).then(|| overrides.clone());
+                    h.record.save_pc_maps(self.launcher.edit_maps.clone());
                 }
+                self.tip_due.now = true;
             }
             Command::SaveAppSettings(host) => {
                 if let (Some(h), Some(app)) =
@@ -771,6 +868,8 @@ impl<'a> App<'a> {
                         app.id,
                         self.launcher.edit_overrides.clone(),
                     );
+                    let maps = self.launcher.edit_maps.clone();
+                    h.record.save_game_maps(&app.uuid, app.id, maps);
                 }
             }
             Command::SetQuitOnLeave {
@@ -793,7 +892,8 @@ impl<'a> App<'a> {
         self.save_records();
     }
 
-    fn save_records(&mut self) {
+    /// Writes the PCs' records, which the engine's host manager then reads again.
+    pub(super) fn save_records(&mut self) {
         let records: Vec<_> = self.model.list.iter().map(|h| h.record.clone()).collect();
         let saved = self
             .hosts
@@ -805,7 +905,8 @@ impl<'a> App<'a> {
     }
 
     /// The bitrate the next start of the running game begins with; None where the settings hold
-    /// PyroWave's, which the TV does not play, or where the PC took the number for its encoder's.
+    /// PyroWave's, which the TV does not play, where the PC took the number for its encoder's, or
+    /// where this TV would not let a start keep it.
     pub(super) fn next_start_kbps(&self) -> Option<u32> {
         if !self.overlay.rates.counts_as_start() {
             return None;
@@ -818,7 +919,7 @@ impl<'a> App<'a> {
         }
         let options =
             StreamOptions::from_settings(&settings, self.launcher.display, self.multichannel);
-        Some(options.bitrate_kbps)
+        options.next_start_kbps(older_limit(), running.bitrate_kbps)
     }
 
     /// The player keeps the bitrate set in this stream for the next ones, as on the desktop.
@@ -859,7 +960,7 @@ impl<'a> App<'a> {
     }
 
     pub(super) fn launch(&mut self, host: u64, app_id: i32, intent: LaunchIntent) {
-        self.launch_with(host, app_id, intent, None);
+        self.launch_with(host, app_id, intent, None, None);
     }
 
     /// [`Self::launch`], or with `recovery` the automatic way back into a stream that dropped.
@@ -869,6 +970,7 @@ impl<'a> App<'a> {
         app_id: i32,
         intent: LaunchIntent,
         recovery: Option<Recovery>,
+        pause: Option<Box<stream::PauseStart>>,
     ) {
         if self.connecting.is_some() || self.running.is_some() {
             return;
@@ -890,17 +992,32 @@ impl<'a> App<'a> {
             );
             return;
         };
+        let intent = LaunchIntent {
+            control_tile: app.control != AppControl::None,
+            ..intent
+        };
         let Some(endpoint) = self.hosts.endpoint(&uuid) else {
             return;
         };
         let settings = start_settings(&self.launcher, &h.record, &app.uuid, app.id);
         let mut options =
             StreamOptions::from_settings(&settings, self.launcher.display, self.multichannel);
-        let is_legacy_ndl = crate::ndl::media_path() == crate::ndl::MediaPath::Legacy;
-        let legacy_adjusted = is_legacy_ndl && options.limit_to_legacy_for(&settings);
-        if let Some(recovery) = &recovery {
-            options.bitrate_kbps = recovery.bitrate_kbps;
+        let input_only = app.role(false) == AppRole::InputOnly;
+        if input_only {
+            options.for_input_only();
         }
+        let older_limit = older_limit();
+        let legacy_adjusted =
+            older_limit.is_some_and(|limit| options.limit_to_legacy_for(&settings, limit));
+        let saved_kbps = options.bitrate_kbps;
+        if let Some(recovery) = &recovery {
+            recovery.keep_bitrate(&mut options);
+            if recovery.backoff.video_tried() {
+                options.simplify_picture(&settings);
+            }
+        }
+        self.tip_due.temporary_settings =
+            options.bitrate_kbps != saved_kbps || options.hides_picture_choice(&settings);
         let recovering = recovery.is_some();
         // Chosen on another device: the TV has no PyroWave decoder, and says so (below).
         let pyrowave = settings.codec.is_pyrowave();
@@ -917,7 +1034,9 @@ impl<'a> App<'a> {
         self.stream_mouse_nav_buttons = settings.mouse_nav_buttons;
         self.stream_controllers_off = controllers_off(&self.launcher, &h.record, &app.uuid, app.id);
         self.stream_capture_system_keys = settings.capture_system_keys;
+        self.stream_follows_text = settings.keyboard_follows_text_fields;
         self.stream_auto_reconnect = settings.auto_reconnect;
+        self.stream_shows = StreamShows::of(&settings);
         logf!(
             "launch {} on {}: {}x{}@{} {} kbps {}",
             app.name,
@@ -930,18 +1049,17 @@ impl<'a> App<'a> {
         );
         // Until the Control Center was opened once on this TV, the connecting screen says how.
         // Not on the way back into a stream.
-        let hint = (!self.launcher.settings.control_center_opened
-            && !intent.resume_only
-            && app.role(false) != nightjar_core::http::AppRole::InputOnly)
-            .then(|| {
-                stream_controls_hint(self.pads.count(), settings.capture_system_keys).to_owned()
-            });
+        let hint =
+            (!self.launcher.settings.control_center_opened && !intent.resume_only && !input_only)
+                .then(|| {
+                    stream_controls_hint(self.pads.start_back_count(), settings.capture_system_keys)
+                        .to_owned()
+                });
         let names_other_device = h.info.as_ref().is_some_and(|info| {
             info.capabilities
                 .has(nightjar_policy::http::Feature::ContinueHere)
         });
-        let wants_controller =
-            !recovering && app.role(false) == nightjar_core::http::AppRole::Stream;
+        let wants_controller = !recovering && app.role(false) == AppRole::Stream;
         self.next_session_id += 1;
         let session_id = self.next_session_id;
         let interrupt = Interrupt::default();
@@ -963,19 +1081,30 @@ impl<'a> App<'a> {
                 intent,
             },
             recovering,
+            guarded: pause.is_some(),
             wants_controller,
             mode: settings_line((width, height, fps, bitrate_kbps)),
             pending_events: Vec::new(),
         });
+        let auto_rate = settings.bitrate_kbps == 0
+            && !settings.lower_bitrate.keeps()
+            && !pyrowave
+            && !recovering
+            && !intent.join_running
+            && app.role(false) == AppRole::Stream;
         let request = stream::Request {
             session_id,
             uuid: uuid.clone(),
+            auto_rate,
+            measured: (auto_rate && self.launcher.settings.stream_tips)
+                .then(|| (self.store.dir().to_owned(), h.record.server_id().to_owned())),
             address: endpoint.address,
             http_port: endpoint.port,
             app,
             options,
             gamepad_mask: self.pads.launch_mask(),
             intent,
+            pause,
             names_other_device,
             recovery: recovery.map(|r| r.backoff),
         };
@@ -986,13 +1115,19 @@ impl<'a> App<'a> {
             interrupt,
         );
         self.dirty = true;
-        if recovering {
-            // The first start said what follows.
+        if recovering || input_only {
+            // The first start said what follows, and Remote Input shows no picture to speak of.
             return;
         }
         // One toast shows at a time, so what the start has to say goes in one.
         let mut notices = Vec::new();
-        if legacy_adjusted {
+        let adjusted = legacy_adjusted.then(|| {
+            trf(
+                "This TV plays H.264 with stereo sound. This stream runs at {}×{} and {} fps.",
+                &[&width, &height, &fps],
+            )
+        });
+        if let Some(adjusted) = adjusted.as_deref() {
             logf!(
                 "legacy NDL v1 path: adjusted stream to {}x{}@{} H.264 stereo at {} kbps",
                 width,
@@ -1000,8 +1135,8 @@ impl<'a> App<'a> {
                 fps,
                 bitrate_kbps
             );
-            notices.push(tr("This TV plays H.264 up to 1080p at 60 fps with stereo sound, so this stream uses that."));
-        } else if !is_legacy_ndl
+            notices.push(adjusted);
+        } else if older_limit.is_none()
             && self.legacy_panel_limits
             && (settings.width == 0 || settings.height == 0 || settings.fps == 0)
         {
@@ -1030,11 +1165,29 @@ impl<'a> App<'a> {
     }
 }
 
+/// What a TV with the older decoder path takes now; None on webOS 5 and later.
+fn older_limit() -> Option<crate::decoder_limit::Limit> {
+    crate::ndl::legacy().map(|ndl| crate::decoder_limit::older_path(ndl.reports_pictures()))
+}
+
 /// What a dropped stream takes along into its automatic reconnect.
 pub(super) struct Recovery {
     pub(super) backoff: Backoff,
-    /// The bitrate the stream had, which the player may have changed in it.
+    /// The bitrate the stream had, or zero to use the setting that Undo just restored.
     pub(super) bitrate_kbps: u32,
+    pub(super) bitrate_automatic: bool,
+}
+
+impl Recovery {
+    /// The stream comes back with the bitrate it had, and with who chose it: the limit of an older
+    /// TV ([`StreamOptions::limit_to_legacy`]) looks at both once more when it connects.
+    pub(super) fn keep_bitrate(&self, options: &mut StreamOptions) {
+        if self.bitrate_kbps == 0 {
+            return;
+        }
+        options.bitrate_kbps = self.bitrate_kbps;
+        options.bitrate_automatic = self.bitrate_automatic;
+    }
 }
 
 /// What the run's first failed save tells the player (title, text); `told` keeps later ones quiet.

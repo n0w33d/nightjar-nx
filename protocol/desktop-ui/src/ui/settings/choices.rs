@@ -33,12 +33,14 @@ pub(in crate::ui) fn preset_key(preset: Preset) -> &'static str {
     }
 }
 
-fn preset_pacing(pacing: FramePacing) -> presets::Pacing {
+/// None for Ultra low latency, which no preset sets.
+fn preset_pacing(pacing: FramePacing) -> Option<presets::Pacing> {
     match pacing {
-        FramePacing::Latency => presets::Pacing::Latency,
-        FramePacing::CapFps => presets::Pacing::CapFps,
-        FramePacing::Balanced => presets::Pacing::Balanced,
-        FramePacing::Smoothness => presets::Pacing::Smoothness,
+        FramePacing::Ultra => None,
+        FramePacing::Latency => Some(presets::Pacing::Latency),
+        FramePacing::CapFps => Some(presets::Pacing::CapFps),
+        FramePacing::Balanced => Some(presets::Pacing::Balanced),
+        FramePacing::Smoothness => Some(presets::Pacing::Smoothness),
     }
 }
 
@@ -60,8 +62,8 @@ pub(in crate::ui) fn preset_current(s: &Settings, vrr_offered: bool) -> presets:
         default_bitrate: s.bitrate_kbps == 0,
         vrr: vrr_offered.then_some(s.vrr),
         default_upscaling: s.upscaling == defaults.upscaling,
-        pacing: Some(preset_pacing(s.frame_pacing)),
-        standard_pacing: preset_pacing(FramePacing::STANDARD),
+        pacing: preset_pacing(s.frame_pacing),
+        standard_pacing: preset_pacing(FramePacing::STANDARD).unwrap_or(presets::Pacing::Latency),
         ultra_low_latency: !s.vsync,
         // `Preset::Native` enables tear-free VRR (`On`); selecting `Fastest` (`vrr_tear_free = false`)
         // makes presets read as Custom where tear-free VRR applies instead of falsely matching Native.
@@ -94,6 +96,17 @@ pub(in crate::ui) fn preset_section(section: &str) -> bool {
                 .iter()
                 .any(|row| row.iter().any(|key| PRESET_KEYS.contains(key)))
         })
+}
+
+/// The highest layer that sets anything of the Controller section, whose rows the page of a game's
+/// settings shows. Controller remaps are kept apart from these.
+pub(in crate::ui) fn controller_source(
+    profile: Option<&crate::config::Profile>,
+    pc: Option<&Overrides>,
+    game: Option<&Overrides>,
+) -> crate::config::Source {
+    let keys = SECTION_KEYS[section_index(en("Controller"))].concat();
+    crate::config::source(&keys, profile, pc, game)
 }
 
 /// What a preset sets, Android's `StreamPreset.apply` on the desktop's settings. The codec, HDR
@@ -130,8 +143,18 @@ pub(in crate::ui) fn reset_to_defaults(settings: &Settings) -> Settings {
     defaults.apply(settings)
 }
 
-/// The search found nothing: say so, and offer the way back. True when Clear search was clicked.
-pub(super) fn no_results(ui: &mut Ui, query: &str) -> bool {
+/// What the empty search page offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoResults {
+    ConnectionTest,
+    ControllerButtons,
+    Help,
+    Clear,
+}
+
+/// The search found nothing: say so, and offer the pages that answer most questions and the way
+/// back. The one clicked.
+pub(super) fn no_results(ui: &mut Ui, query: &str) -> Option<NoResults> {
     ui.add_space(space::XXL);
     ui.vertical_centered(|ui| {
         ui.label(
@@ -146,9 +169,46 @@ pub(super) fn no_results(ui: &mut Ui, query: &str) -> bool {
                 .color(ON_SURFACE_VARIANT),
         );
         ui.add_space(space::L);
-        quiet_button(ui, "Clear search").clicked()
+        let mut chosen = None;
+        for (page, name) in [
+            (NoResults::ConnectionTest, en("Connection test")),
+            (NoResults::ControllerButtons, en("Button remapping")),
+            (NoResults::Help, en("Help")),
+            (NoResults::Clear, en("Clear search")),
+        ] {
+            if quiet_button(ui, name).clicked() {
+                chosen = Some(page);
+            }
+            ui.add_space(space::S);
+        }
+        chosen
     })
     .inner
+}
+
+/// What "Customized only" says with nothing to list. A PC's, game's or profile's page says above
+/// that it uses the main settings.
+pub(super) fn nothing_customized(ui: &mut Ui, layered: bool) {
+    ui.add_space(space::XXL);
+    ui.vertical_centered(|ui| {
+        if !layered {
+            ui.label(
+                RichText::new(tr("All settings are at their defaults"))
+                    .font(semibold(text::CARD_TITLE))
+                    .color(ON_SURFACE),
+            );
+            ui.add_space(space::XS);
+        }
+        ui.label(
+            RichText::new(if layered {
+                tr("Settings you change here appear in this list.")
+            } else {
+                tr("Settings you change from their defaults appear here.")
+            })
+            .font(regular(text::LABEL))
+            .color(ON_SURFACE_VARIANT),
+        );
+    });
 }
 
 /// Whether a PC's own settings offer PC display scaling, as Android's per-PC "dpi" row: not on a
@@ -236,6 +296,39 @@ pub(in crate::ui) fn host_display_name(mode: HostDisplay) -> &'static str {
     }
 }
 
+/// An Overlay size as the settings and the Control Center name it; 0 is Automatic.
+pub(in crate::ui) fn overlay_size_name(size: u32) -> String {
+    match nightjar_policy::overlay::nearest_size(size) {
+        0 => tr("Automatic").to_owned(),
+        percent => format!("{percent}%"),
+    }
+}
+
+/// Overlay size's `list`: Automatic and the sizes that can be read where the overlay shows (`on`). A
+/// stored size that cannot be read here stays chosen and is named, so opening the list loses nothing.
+pub fn overlay_size_list(
+    ui: &mut Ui,
+    list: Combo,
+    size: &mut u32,
+    on: nightjar_policy::overlay::SizeOn,
+) -> Response {
+    let current = nightjar_policy::overlay::nearest_size(*size);
+    list.selected_text(overlay_size_name(current))
+        .show_ui(ui, |ui| {
+            let steps = nightjar_policy::overlay::OVERLAY_SIZE_STEPS;
+            for step in std::iter::once(0).chain(steps) {
+                if (step == 0 || step == current || on.offers(step))
+                    && ui
+                        .selectable_label(current == step, overlay_size_name(step))
+                        .clicked()
+                {
+                    *size = step;
+                }
+            }
+        })
+        .response
+}
+
 /// An image enhancement's choice: the PC's app setting, on or off.
 pub(in crate::ui) fn enhancement_name(choice: Option<bool>) -> String {
     match choice {
@@ -303,10 +396,10 @@ pub(super) fn window_name(mode: WindowMode) -> &'static str {
     }
 }
 
-/// A row that does nothing with another setting's value says so under its label, naming the value
-/// (client/AGENTS.md), as Android's "Not used with" tags do.
-pub(super) fn unused_with(rows: &mut Rows, value: &str) {
-    rows.note(trf("Not used with {}", &[&value]), *ON_SURFACE_VARIANT);
+/// Why a row does nothing with another setting's value, naming the value (client/AGENTS.md), as
+/// Android's "Not used with" tags do.
+pub(super) fn not_used_with(value: &str) -> String {
+    trf("Not used with {}", &[&value])
 }
 
 pub(super) fn mouse_name(mode: MouseMode) -> &'static str {
@@ -425,6 +518,15 @@ pub(super) fn back_button_name(choice: BackButton) -> &'static str {
         BackButton::Back => en("Back"),
         BackButton::StreamMenu => en("Control Center"),
         BackButton::Guide => en("Guide"),
+    }
+}
+
+/// The two saved switches form one choice on a Mac. Older profiles have only the first.
+pub(super) fn trackpad_name((native, exclusive): (bool, bool)) -> &'static str {
+    match (native, exclusive) {
+        (false, _) => en("Off"),
+        (true, false) => en("On"),
+        (true, true) => en("Exclusive"),
     }
 }
 
@@ -755,7 +857,9 @@ impl Preview {
             .map(|(_, meaning)| tr(meaning))
             .collect();
         match self {
-            Preview::FramePacing => words.extend(FramePacing::ALL.map(|mode| tr(mode.label()))),
+            Preview::FramePacing => {
+                words.extend(FramePacing::ALL.iter().map(|mode| tr(mode.label())))
+            }
             // On and Off name no setting.
             Preview::Hdr => {}
             Preview::Upscaling => words.extend(

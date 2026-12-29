@@ -135,6 +135,7 @@ public class NativeApiClientTest {
         transport.reply("pc", "audio", ok(NativeApiFixtures.audioJson(true, false)));
         NativeAudio audio = client().audio();
         assertEquals(3, audio.revision);
+        assertTrue(audio.changesEndWithStream);
         assertTrue(audio.get(NativeCapabilities.NIGHT_MODE).switchable());
         assertEquals(Boolean.TRUE, audio.get(NativeCapabilities.NIGHT_MODE).value);
         assertEquals(Boolean.FALSE, audio.get(NativeCapabilities.HEADPHONE_SURROUND).value);
@@ -422,6 +423,23 @@ public class NativeApiClientTest {
         } catch (NativeApiException e) {
             assertEquals(NativeApiException.Kind.NETWORK, e.getKind());
         }
+    }
+
+    @Test
+    public void aScopedRefusalNeverAuthorizesAnotherRunOfTheSameGame() throws Exception {
+        String run = "11.b4ee41d4-887d-4c70-8b78-ff9b54b7af35.1";
+        transport.reply("pc", "capabilities", capabilities(true)
+                .replace("session.close_game", "session.targeted_quit"));
+        transport.reply("pc", "close_game_target", "{\"error\":{\"kind\":\"status\",\"message\":\"changed\","
+                + "\"http_status\":409,\"code\":\"not_session_owner\"}}");
+        transport.reply("pc", "library", ok(library("2", game("t-portal", 11, "Portal", null, true))));
+        NvApp portal = new NvApp("Portal", 11, false);
+        portal.setStableId("t-portal");
+        NativeApiException refused = org.junit.Assert.assertThrows(NativeApiException.class,
+                () -> client().closeGameIfAllowed(portal, run));
+        assertEquals(409, refused.getHttpStatus());
+        assertEquals(Arrays.asList("pc|capabilities", "pc|close_game_target"), transport.calls);
+        assertEquals(run, transport.arguments.get(1));
     }
 
     @Test

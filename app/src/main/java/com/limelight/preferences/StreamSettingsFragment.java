@@ -21,10 +21,13 @@ import android.widget.ListView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
+import androidx.lifecycle.Observer;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
+import com.limelight.computers.PrivateNetworks;
+import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.UiHelper;
 
@@ -49,12 +52,14 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     final Map<String, Preference> allPreferences = new HashMap<>();
     /** The category each setting belongs to, so a setting taken out of it can go back to its place. */
     final Map<String, PreferenceGroup> homes = new HashMap<>();
+    private final Map<String, Integer> orders = new HashMap<>();
+    private List<PreferenceCategory> essentialGroups;
     /** Settings that do not apply right now: out of the list and out of search. */
     final Set<String> hidden = new HashSet<>();
     /** Settings behind Customize or their section's More row while it is closed: out of the list, still found by search. */
     final Set<String> folded = new HashSet<>();
     /**
-     * Rows of SettingRules.WHEN_ROWS that can do nothing now and hold their default: out of the list and its More
+     * Inactive rows and automatic compatibility controls at their defaults leave the list and its More
      * count, found by search with the reason.
      */
     final Set<String> idle = new HashSet<>();
@@ -95,6 +100,13 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 }
             };
 
+    // The native loader may still be reading memberships when Android restores Settings.
+    private final Observer<Boolean> privateNetworksChanged = offered -> {
+        if (!setShown("private_networks", offered)) return;
+        placeRows();
+        if (!((StreamSettings) getActivity()).searchQuery.isEmpty()) filterPreferences();
+    };
+
     private final SharedPreferences.OnSharedPreferenceChangeListener summaryUpdater =
             (prefs, key) -> {
                 // Only the VRR keys change what the capability scan reads; a simple choice
@@ -109,8 +121,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 String rowKey = SettingRules.rowKeyFor(key);
                 if (screen != null && !idle.contains(rowKey) && !folded.contains(rowKey) &&
                         !SettingRules.changed(screen, rowKey, prefs)) {
-                    boolean idleRow = SettingRules.WHEN_ROWS.contains(rowKey) &&
-                            !SettingRules.whenApplies(screen, rowKey, prefs, screen.devices());
+                    boolean idleRow = SettingRules.idle(screen, rowKey, prefs, screen.devices());
                     String rowSection = StreamSettings.sectionOfKey(screen, rowKey);
                     boolean foldedRow = rowSection != null &&
                             StreamSettings.foldsInSection(screen, rowSection, rowKey) &&
@@ -121,8 +132,6 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 }
                 searchSummariesStale = true;
                 refreshState();
-                // Show debug settings, or a changed Debug setting, adds or removes Debug's chip.
-                if (screen != null) screen.ui.updateChips();
                 if (PreferenceConfiguration.USB_FORWARDING_PREF_STRING.equals(key)) {
                     com.limelight.binding.usb.UsbForwarding.syncPersistentPermission(getActivity());
                 }
@@ -148,7 +157,9 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
         StreamSettings activity = (StreamSettings) getActivity();
         if (activity == null) return;
-        if (!"simple".equals(newSection) || !activity.searchQuery.isEmpty()) dismissRecommendedReset();
+        // The same list shows another page now.
+        activity.listedPage = activity.shownPage();
+        if (!SettingsEssentials.SECTION.equals(newSection) || !activity.searchQuery.isEmpty()) dismissRecommendedReset();
         SharedPreferences prefs = getPreferenceManager().getSharedPreferences();
         if (refreshOptions) {
             StreamSettingsDisplayOptions.refreshDynamicOptions(this);
@@ -198,6 +209,12 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     void refreshState() {
         // Rules first: a setting that comes back shows the stored value.
         SharedPreferences prefs = getPreferenceManager().getSharedPreferences();
+        if (SettingsCustomized.showing((StreamSettings) getActivity())) {
+            // Which settings are listed follows the stored ones too.
+            searchSummariesStale = true;
+            filterPreferences();
+            return;
+        }
         applySettingRules(prefs);
         StreamSettingsSearchAndSummaries.updateValueSummaries(this, getPreferenceScreen());
         StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs, getPreferenceScreen());
@@ -216,11 +233,17 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         return studioCard != null && isResumed() && studioCard.isShown() ? studioCard : null;
     }
 
+    private com.limelight.ui.ControllerStudioCardView newStudioCard() {
+        com.limelight.ui.ControllerStudioCardView card = new com.limelight.ui.ControllerStudioCardView(getActivity());
+        card.setOnTest(() -> startActivity(ControllerTestActivity.testNow(getActivity())));
+        return card;
+    }
+
     void syncStudioCard() {
         boolean visible = wantsControllerStudio();
         ListView list = getView() == null ? null : getView().findViewById(android.R.id.list);
         if (visible && studioCard == null && list != null && getActivity() != null) {
-            studioCard = new com.limelight.ui.ControllerStudioCardView(getActivity());
+            studioCard = newStudioCard();
         }
         if (studioCard == null) return;
         if (list != null) {
@@ -245,18 +268,38 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
     }
 
-    /** Records whether a setting applies; placeRows then puts it in or out of the list. */
-    void setShown(String key, boolean shown) {
-        if (shown) hidden.remove(key);
-        else hidden.add(key);
+    /** Returns true if the setting's visibility changed. Call placeRows to update the list. */
+    boolean setShown(String key, boolean shown) {
+        return shown ? hidden.remove(key) : hidden.add(key);
     }
 
-    private void place(String key, boolean attached) {
+    /** Puts a row into its own category, or into its group on Essentials, which shows rows of several sections; or out of both. */
+    private void place(String key, boolean attached, boolean essentials) {
         Preference pref = allPreferences.get(key);
         PreferenceGroup home = homes.get(key);
         if (pref == null || home == null) return;
-        if (attached) home.addPreference(pref);
-        else home.removePreference(pref);
+        int index = SettingsEssentials.KEYS.indexOf(key);
+        PreferenceGroup borrowed = index < 0 ? null : essentialGroups().get(SettingsEssentials.groupOf(key));
+        PreferenceGroup target = !attached ? null : essentials ? borrowed : home;
+        if (home != target) home.removePreference(pref);
+        if (borrowed != null && borrowed != target) borrowed.removePreference(pref);
+        if (target == null || target.findPreference(key) == pref) return;
+        // Rows stand in their order in XML, on Essentials in the order they are listed there.
+        pref.setOrder(essentials ? index : orders.get(key));
+        target.addPreference(pref);
+    }
+
+    /**
+     * The groups of the Essentials page, made once. A row takes its preference manager, which reads and stores its value, from the
+     * group it is put into, so the groups get theirs from a screen before they hold any row.
+     */
+    List<PreferenceCategory> essentialGroups() {
+        if (essentialGroups == null) {
+            essentialGroups = SettingsEssentials.groups(getActivity());
+            PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(getActivity());
+            for (PreferenceCategory group : essentialGroups) screen.addPreference(group);
+        }
+        return essentialGroups;
     }
 
     /**
@@ -272,35 +315,49 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     /** The setting rules and groups only; callers call {@link #refreshState} or summary helpers explicitly. */
     void applySettingRules(SharedPreferences prefs, boolean attachGroups) {
         Context context = getActivity();
-        setShown(PreferenceConfiguration.BITRATE_PREF_STRING, SettingRules.bitrateShown(prefs));
+        setShown(SettingsCatalogGen.WAKE_RELAY_PREF_STRING,
+                com.limelight.computers.WakeRelayHost.supported(context));
+        followCodec(prefs);
         setShown(StreamSettings.SHARP_COLOR_KEY, SettingRules.sharpColorApplies(prefs));
         setShown("checkbox_enable_sdr_10bit", SettingRules.sdr10Applies(prefs));
         setShown(SettingRules.FRAME_PACING, SettingRules.framePacingApplies(context, prefs));
         setShown("checkbox_reduce_refresh_rate", SettingRules.reduceRefreshRateApplies(context, prefs));
-        setShown(PreferenceConfiguration.UPSCALING_PREF_STRING, SettingRules.upscalingApplies(prefs));
+        setShown(PreferenceConfiguration.UPSCALING_PREF_STRING, SettingRules.upscalingShown(context, prefs));
         setShown("video_alignment", SettingRules.videoAlignmentApplies(prefs));
         setShown("seekbar_virtual_display_scale", SettingRules.virtualDisplayScaleApplies(prefs));
         boolean controllers = SettingRules.controllersOn(prefs);
         for (String key : SettingRules.CONTROLLER_ROWS) setShown(key, controllers);
         boolean controllerMouse = SettingRules.controllerMouseApplies(prefs);
+        setShown("radial_wheel_places", SettingRules.radialWheelApplies(prefs));
         setShown("analog_scrolling", controllerMouse);
         setShown("checkbox_mouse_emulation_fixed_step", controllerMouse);
         setShown(PreferenceConfiguration.MOUSE_EMULATION_SENSITIVITY_PREF_STRING, controllerMouse);
         setShown("checkbox_usb_bind_all", prefs.getBoolean("checkbox_usb_driver", true));
         setShown("checkbox_usb_dualsense_haptics", prefs.getBoolean("checkbox_usb_dualsense", false));
+        setShown(PreferenceConfiguration.USB_AUTO_FORWARDING_PREF_STRING,
+                prefs.getBoolean(PreferenceConfiguration.USB_FORWARDING_PREF_STRING, false));
         boolean onScreen = SettingRules.onScreenControlsOn(prefs);
         for (String key : SettingRules.ON_SCREEN_ROWS) setShown(key, onScreen);
         boolean mic = SettingRules.micOn(prefs);
         for (String key : SettingRules.MIC_ROWS) setShown(key, mic);
         boolean audioHaptics = prefs.getBoolean(PreferenceConfiguration.AUDIO_HAPTICS_PREF_STRING, false);
         for (String key : SettingRules.AUDIO_HAPTICS_ROWS) setShown(key, audioHaptics);
-        // The rows that do nothing in this mode or on this device leave the list but not search, and a changed value
-        // keeps its row (SettingRules.WHEN_ROWS).
+        // Search still reaches the default controls left out here. A changed value keeps its row.
         StreamSettings activity = (StreamSettings) getActivity();
+        // Keep even a partial account editable and removable, independently of store lookups.
+        com.limelight.console.GameInfoModel.Keys account = com.limelight.console.GameInfo.keys(context);
+        boolean igdb = !account.igdbClientId.isEmpty() || !account.igdbClientSecret.isEmpty()
+                || activity.revealed.contains(SettingRules.IGDB_ID) || activity.revealed.contains(SettingRules.IGDB_SECRET);
+        setShown(SettingRules.IGDB_ID, igdb);
+        setShown(SettingRules.IGDB_SECRET, igdb);
+        setShown(SettingRules.STEAMGRIDDB, account.art() || activity.revealed.contains(SettingRules.STEAMGRIDDB));
         idle.clear();
         Map<String, ?> snapshot = null;
-        for (String key : SettingRules.WHEN_ROWS) {
-            if (activity.revealed.contains(key) || SettingRules.whenApplies(context, key, prefs, activity.devices())) {
+        List<String> canLeave = new ArrayList<>(SettingRules.WHEN_ROWS);
+        canLeave.addAll(SettingRules.TAGGED_ROWS);
+        canLeave.addAll(SettingRules.AUTOMATIC_ROWS);
+        for (String key : canLeave) {
+            if (activity.revealed.contains(key) || !SettingRules.idle(context, key, prefs, activity.devices())) {
                 continue;
             }
             if (snapshot == null && !SettingRules.IGDB_SECRET.equals(key) && prefs.contains(key)) {
@@ -316,6 +373,21 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 && prefs.getBoolean(PreferenceConfiguration.AUDIO_PASSTHROUGH_PREF_STRING, false));
         StreamSettingsRowBindings.updateEmulatedControllerEntries(this, activity.anyGamepadOverridePc);
         placeRows(attachGroups);
+    }
+
+    /**
+     * The bitrate goes as far as the stored codec does. A recommended choice stores one past the codec's own list, which would go on
+     * showing the one it remembers and could not store that one again.
+     */
+    private void followCodec(SharedPreferences prefs) {
+        String stored = prefs.getString(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, PreferenceConfiguration.DEFAULT_VIDEO_FORMAT);
+        ListPreference codec = (ListPreference) findPreference(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING);
+        if (!stored.equals(codec.getValue())) {
+            codec.setValue(stored);
+            StreamSettingsSearchAndSummaries.updateCodecSummary(this, codec, stored, prefs.getBoolean("checkbox_enable_hdr", false));
+        }
+        ((SeekBarPreference) findPreference(PreferenceConfiguration.BITRATE_PREF_STRING)).setMaxValue(
+                StreamConfiguration.maxBitrateKbps("forcepyrowave".equals(stored)));
     }
 
     void placeRows() {
@@ -379,14 +451,13 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
         boolean essentials = SettingsEssentials.showing(activity);
         for (Map.Entry<PreferenceCategory, List<Preference>> entry : searchCategories.entrySet()) {
-            boolean compact = essentials && SettingsEssentials.includesGroup(entry.getKey().getKey());
             for (Preference pref : entry.getValue()) {
                 String key = pref.getKey();
                 if (SettingsPreviews.HDR.equals(key)) {
                     pref.setLayoutResource(essentials ? R.layout.settings_preference : R.layout.settings_preference_preview);
                 }
-                boolean included = compact ? SettingsEssentials.KEYS.contains(key) : !folded.contains(key);
-                place(key, included && !hidden.contains(key) && !idle.contains(key));
+                boolean included = essentials ? SettingsEssentials.KEYS.contains(key) : !folded.contains(key);
+                place(key, included && !hidden.contains(key) && !idle.contains(key), essentials);
             }
         }
         if (attachGroups) {
@@ -398,13 +469,18 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     private void showGroups() {
         String section = StreamSettings.normalizeSection(getArguments() == null ? null : getArguments().getString(ARG_SECTION));
         PreferenceScreen screen = getPreferenceScreen();
-        if (section == null || screen == null || !((StreamSettings) getActivity()).searchQuery.isEmpty()) return;
-        for (String key : SettingsEssentials.SECTION.equals(section) ? SettingsEssentials.GROUPS : StreamSettings.SECTIONS.get(section)) {
-            Preference group = allPreferences.get(key);
+        // Customized settings holds rows of its own (SettingsCustomized.fill).
+        if (section == null || screen == null || SettingsCustomized.SECTION.equals(section)
+                || !((StreamSettings) getActivity()).searchQuery.isEmpty()) return;
+        List<Preference> groups = new ArrayList<>();
+        if (SettingsEssentials.SECTION.equals(section)) groups.addAll(essentialGroups());
+        else for (String key : StreamSettings.SECTIONS.get(section)) groups.add(allPreferences.get(key));
+        for (Preference group : groups) {
             if (!(group instanceof PreferenceGroup)) continue;
             if (((PreferenceGroup) group).getPreferenceCount() > 0) screen.addPreference(group);
             else screen.removePreference(group);
         }
+        StreamSettingsChrome.spaceGroups(screen);
     }
 
     /** What this device offers, asked once: Android answers the same until it updates. */
@@ -460,7 +536,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
     }
 
-    /** A reset belongs to the visible Recommended section, even when two sections share one fragment. */
+    /** A reset belongs to the visible Quick settings page, even when two sections share one fragment. */
     boolean confirmRecommendedReset(Preference row) {
         android.app.Activity activity = getActivity();
         if (!isResumed() || activity == null || activity.isFinishing() || activity.isDestroyed()
@@ -542,6 +618,8 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             searchSummariesStale = true;
         }
         updateSimpleScreenSummary();
+        // The PIN lock's own page is one of the places the player comes back from.
+        StreamSettingsRowBindings.showGamesOutside(this);
         // Microphone access can be withdrawn in Android settings; the switch follows it.
         SwitchPreference mic = (SwitchPreference) findPreference(PreferenceConfiguration.ENABLE_MIC_PREF_STRING);
         boolean micRevoked = false;
@@ -551,6 +629,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             micRevoked = true;
         }
         getPreferenceManager().getSharedPreferences().registerOnSharedPreferenceChangeListener(summaryUpdater);
+        PrivateNetworks.offered().observe((StreamSettings) getActivity(), privateNetworksChanged);
         android.hardware.input.InputManager input = (android.hardware.input.InputManager)
                 getActivity().getSystemService(Context.INPUT_SERVICE);
         if (input != null) input.registerInputDeviceListener(deviceListener, null);
@@ -576,7 +655,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         StreamSettings activity = (StreamSettings) getActivity();
         ListView list = getView().findViewById(android.R.id.list);
         if (list == null) return;
-        StreamSettingsChrome.linkListToSearch(list, activity.findViewById(R.id.settings_search));
+        activity.ui.linkLists();
         if (activity.searchResultKey != null) {
             String key = activity.searchResultKey;
             boolean focus = activity.focusRow;
@@ -619,6 +698,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         dismissRecommendedReset();
         if (studioCard != null) studioCard.clearInput();
         getPreferenceManager().getSharedPreferences().unregisterOnSharedPreferenceChangeListener(summaryUpdater);
+        PrivateNetworks.offered().removeObserver(privateNetworksChanged);
         android.hardware.input.InputManager input = (android.hardware.input.InputManager)
                 getActivity().getSystemService(Context.INPUT_SERVICE);
         if (input != null) input.unregisterInputDeviceListener(deviceListener);
@@ -637,8 +717,8 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     }
 
     /**
-     * Opens or closes a section's More row in place. With a D-pad the selection goes to the first row it showed,
-     * or back to the More row when it closes, instead of staying on whatever row now sits there.
+     * Opens or closes a section's More row in place. With a D-pad the selection goes to the row under it, or back to the
+     * More row when it closes, instead of staying on whatever row now sits there.
      */
     void toggleMore(String section) {
         StreamSettings activity = (StreamSettings) getActivity();
@@ -646,50 +726,50 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         if (open) activity.moreOpen.add(section);
         activity.rememberMore(section, open);
         refreshState();
-        String first = open ? firstUnfolded(section) : null;
-        String select = first != null ? first : StreamSettings.MORE_PREFIX + section;
         ListView list = getView() == null ? null : getView().findViewById(android.R.id.list);
         if (list == null || list.isInTouchMode()) return;
-        list.post(() -> {
-            int position = StreamSettings.RootFragment.positionOf(list, select);
-            // Below the top fade, as focusContentPane places a row: at the very top the fade covered its ring.
-            if (position >= 0) list.setSelectionFromTop(position, list.getVerticalFadingEdgeLength());
-        });
+        list.post(() -> selectAfterMore(list, StreamSettings.MORE_PREFIX + section, open));
+    }
+
+    /**
+     * The first row a D-pad can stand on under an opened More row. A changed setting counts: it stood there with the row
+     * closed too, and skipping it put the focus further down and the first entries out of sight (nightjar#445). The More
+     * row stays where it is, or moves to the list's top when the row under it would not fit. Where both don't fit, in a low window
+     * or with large text, the selected row is the one that stays whole.
+     */
+    static void selectAfterMore(ListView list, String moreKey, boolean open) {
+        int more = StreamSettings.RootFragment.positionOf(list, moreKey);
+        if (more < 0) return;
+        android.widget.ListAdapter rows = list.getAdapter();
+        int target = more;
+        for (int i = more + 1; open && i < rows.getCount(); i++) {
+            if (!rows.isEnabled(i)) continue;
+            target = i;
+            break;
+        }
+        // Below the top fade, as focusContentPane places a row: at the very top the fade covered its ring.
+        int fade = list.getVerticalFadingEdgeLength();
+        int room = list.getHeight() - list.getListPaddingTop() - list.getListPaddingBottom();
+        View fold = list.getChildAt(more - list.getFirstVisiblePosition());
+        int top = fold == null ? fade : Math.max(fade, fold.getTop() - list.getListPaddingTop());
+        int below = 0;
+        for (int i = more; i < target; i++) below += rowHeight(list, i);
+        int height = rowHeight(list, target);
+        if (top + below + height > room) top = fade;
+        list.setSelectionFromTop(target, Math.min(top + below, Math.max(fade, room - height)));
+    }
+
+    /** The height a row will take, asked before the list has laid it out. */
+    private static int rowHeight(ListView list, int position) {
+        View row = list.getAdapter().getView(position, null, list);
+        row.measure(View.MeasureSpec.makeMeasureSpec(list.getWidth() - list.getListPaddingLeft() - list.getListPaddingRight(),
+                View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED);
+        return row.getMeasuredHeight() + list.getDividerHeight();
     }
 
     private static boolean surfacedOutsideFold(StreamSettings activity, String key,
                                                SharedPreferences prefs, Map<String, ?> snapshot) {
         return activity.revealed.contains(key) || SettingRules.changed(activity, key, prefs, snapshot);
-    }
-
-    /**
-     * The first row, in list order, that the section's More row actually hides (excluding rows
-     * already surfaced outside the fold because they are customized) and that applies now; null when none.
-     */
-    String firstUnfolded(String section) {
-        StreamSettings activity = (StreamSettings) getActivity();
-        if (activity == null) return null;
-        SharedPreferences prefs = getPreferenceManager() != null
-                ? getPreferenceManager().getSharedPreferences() : null;
-        Map<String, ?> snapshot = null;
-        for (Map.Entry<PreferenceCategory, List<Preference>> entry : searchCategories.entrySet()) {
-            if (!section.equals(StreamSettings.sectionOf(entry.getKey().getKey()))) continue;
-            for (Preference pref : entry.getValue()) {
-                String key = pref.getKey();
-                if (!hidden.contains(key) && !idle.contains(key)
-                        && StreamSettings.foldsInSection(activity, section, key)) {
-                    if (prefs != null) {
-                        if (snapshot == null && !activity.revealed.contains(key)
-                                && !SettingRules.IGDB_SECRET.equals(key) && prefs.contains(key)) {
-                            snapshot = prefs.getAll();
-                        }
-                        if (surfacedOutsideFold(activity, key, prefs, snapshot)) continue;
-                    }
-                    return key;
-                }
-            }
-        }
-        return null;
     }
 
     @Override
@@ -700,7 +780,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         String raw = getArguments() == null ? null : getArguments().getString(ARG_SECTION);
         String normalized = StreamSettings.normalizeSection(raw);
         if (list != null && StreamSettings.CONTROLLER_SECTION.equals(normalized)) {
-            studioCard = new com.limelight.ui.ControllerStudioCardView(getActivity());
+            studioCard = newStudioCard();
             list.addHeaderView(studioCard, null, false);
             list.setItemsCanFocus(true);
             studioCardAdded = true;
@@ -761,7 +841,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         }
         ListPreference codec = (ListPreference) findPreference("video_format");
         StreamSettingsSearchAndSummaries.updateCodecSummary(this, codec, codec.getValue(), hdr.isChecked());
-        StreamSettingsChrome.stylePreferences(screen, getActivity());
+        StreamSettingsChrome.stylePreferences(screen);
         for (int i = 0; i < screen.getPreferenceCount(); i++) {
             PreferenceCategory category = (PreferenceCategory) screen.getPreference(i);
             List<Preference> preferences = new ArrayList<>();
@@ -771,6 +851,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
                 preferences.add(pref);
                 allPreferences.put(pref.getKey(), pref);
                 homes.put(pref.getKey(), category);
+                orders.put(pref.getKey(), pref.getOrder());
             }
             // A group whose settings this device cannot use is left out entirely.
             if (!preferences.isEmpty()) {

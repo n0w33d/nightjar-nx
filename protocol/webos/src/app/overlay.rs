@@ -15,9 +15,11 @@ use nightjar_desktop_ui::ui::control_center as center;
 use nightjar_desktop_ui::ui::control_center_cards as cards;
 use nightjar_desktop_ui::ui::stream_hud;
 use nightjar_policy::control_center::{Gates, Module, Surface};
+use nightjar_policy::http::AppRole;
 use nightjar_policy::stream_menu::Cell;
 
 use super::App;
+use super::session::stream_controls_hint;
 
 /// The Control Center's page during a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,27 @@ pub(super) enum MenuPage {
     ConfirmCommand(usize),
     /// The Stream Doctor's card: why the stream stutters, and what to do.
     Doctor,
+}
+
+/// What a stream shows over its picture, from the settings it started with: the PC's and the game's
+/// own over the main ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StreamShows {
+    pub(super) overlay: bool,
+    pub(super) overlay_opacity: u32,
+    pub(super) overlay_size: u32,
+    pub(super) hide_warnings: bool,
+}
+
+impl StreamShows {
+    pub(super) fn of(settings: &nightjar_desktop_config::config::Settings) -> Self {
+        Self {
+            overlay: settings.overlay,
+            overlay_opacity: settings.overlay_panel_opacity,
+            overlay_size: settings.overlay_size,
+            hide_warnings: settings.hide_connection_warnings,
+        }
+    }
 }
 
 impl MenuPage {
@@ -78,6 +101,9 @@ pub(super) struct Overlay {
     pub(super) shortcut_held: Option<(Vec<u16>, Instant)>,
     /// What the stream measured once a second, for the Stream Doctor.
     pub(super) health: nightjar_policy::health::StreamHealth,
+    /// The same ticks over the whole stream, for the stream tips on Home.
+    pub(super) tips: nightjar_policy::advice::Meter,
+    pub(super) large: nightjar_policy::advice::LargePictures,
     pub(super) started: Instant,
     /// Consecutive 1-second ticks after startup grace where the TV decoder fell behind.
     pub(super) decoder_behind_ticks: u8,
@@ -85,6 +111,9 @@ pub(super) struct Overlay {
     pub(super) decoder_behind_warned: bool,
     /// The bitrate before the Doctor's step down, for its Undo.
     pub(super) doctor_undo_kbps: Option<u32>,
+    pub(super) auto_trial: nightjar_policy::health::BitrateTrial,
+    pub(super) tried: bool,
+    pub(super) reduction_announced: bool,
     /// The shortcut the Editor page writes.
     pub(super) draft: stream_menu::Draft,
     pub(super) health_drops: u64,
@@ -96,6 +125,8 @@ pub(super) struct Overlay {
     pub(super) suspend: crate::extras::QuickSuspend,
     pub(super) replay: crate::extras::InstantReplay,
     pub(super) host_audio: crate::extras::HostAudio,
+    /// Generated frames of the running game.
+    pub(super) frame_generation: nightjar_desktop_ui::ui::frame_generation::Control,
     /// Controller settings was chosen once: the page says the stream ends before it leaves for them.
     pub(super) settings_asked: bool,
     pub(super) guests: crate::guests::Guests,
@@ -127,10 +158,15 @@ impl Default for Overlay {
             next_start_kbps: None,
             shortcut_held: None,
             health: nightjar_policy::health::StreamHealth::default(),
+            tips: nightjar_policy::advice::Meter::default(),
+            large: nightjar_policy::advice::LargePictures::default(),
             started: Instant::now(),
             decoder_behind_ticks: 0,
             decoder_behind_warned: false,
             doctor_undo_kbps: None,
+            auto_trial: nightjar_policy::health::BitrateTrial::default(),
+            tried: false,
+            reduction_announced: false,
             draft: stream_menu::Draft::default(),
             health_drops: 0,
             health_loss: nightjar_policy::stats::LossWindow::default(),
@@ -139,6 +175,7 @@ impl Default for Overlay {
             suspend: crate::extras::QuickSuspend::default(),
             replay: crate::extras::InstantReplay::default(),
             host_audio: crate::extras::HostAudio::default(),
+            frame_generation: Default::default(),
             settings_asked: false,
             guests: crate::guests::Guests::default(),
             doctor: crate::doctor::Doctor::default(),
@@ -199,7 +236,7 @@ impl<'a> App<'a> {
         let runtime_bitrate = running.runtime_bitrate;
         let set_kbps = running.bitrate_kbps;
         let commands: Vec<String> = running.server_commands.clone();
-        if self.launcher.settings.overlay && !self.overlay.stats.is_empty() {
+        if self.stream_shows.overlay && !self.overlay.stats.is_empty() {
             stream_hud::stats(
                 ctx,
                 Align2::LEFT_TOP,
@@ -208,18 +245,36 @@ impl<'a> App<'a> {
                     title: &title,
                     lines: &self.overlay.stats,
                 },
+                stream_hud::StatsLook::sized(
+                    self.stream_shows.overlay_opacity,
+                    self.stream_shows.overlay_size,
+                    nightjar_desktop_ui::ui::viewport_scale::overlay_size_here(ctx, true),
+                    ctx,
+                ),
             );
+        }
+        if running.role == AppRole::InputOnly && !self.overlay.open {
+            let leave = stream_controls_hint(
+                self.pads.start_back_count(),
+                self.stream_capture_system_keys,
+            );
+            stream_hud::prompt(ctx, "input-only", |ui| {
+                stream_hud::heading(ui, tr("Remote Input connected"));
+                stream_hud::line(ui, &title);
+                stream_hud::line(ui, tr("Keyboard, mouse and controllers control the PC."));
+                stream_hud::line(ui, leave);
+            });
         }
         let problems = self.stream_problems();
         let problems_shown = self.overlay.open
             && self.overlay.page == MenuPage::Grid
-            && self.overlay.center.tab == center::DrawerTab::Quick;
+            && self.overlay.center.tab == Module::Quick;
         // The Control Center's first page says it itself, with Reconnect.
         if self.overlay.stalled && !problems_shown {
             stream_hud::toast(ctx, tr(DECODER_BUSY));
         } else if should_show_poor_connection_toast(
             self.overlay.poor,
-            self.launcher.settings.hide_connection_warnings,
+            self.stream_shows.hide_warnings,
         ) {
             stream_hud::toast(ctx, tr("Poor connection to PC"));
         } else if let Some((text, _)) = &self.overlay.toast {
@@ -228,11 +283,14 @@ impl<'a> App<'a> {
         if !self.overlay.open {
             return;
         }
+        // A remote monitor only shows: nothing goes to the PC.
+        let sends = running.role != AppRole::RemoteMonitor;
         let available = stream_menu::Available {
-            keyboard: self.sdl.has_screen_keyboard(),
-            mouse: (self.pads.count() > 0).then(|| self.pads.mouse_active()),
-            overlay: self.launcher.settings.overlay,
-            shortcuts: true,
+            keyboard: sends && self.sdl.has_screen_keyboard(),
+            mouse: (sends && self.pads.sends() && self.pads.count() > 0)
+                .then(|| self.pads.mouse_active()),
+            overlay: self.stream_shows.overlay,
+            shortcuts: sends,
             microphone: None,
             quality: runtime_bitrate,
             clipboard: false,
@@ -244,6 +302,7 @@ impl<'a> App<'a> {
             controller_audio: false,
             usb: false,
             controller_settings: true,
+            frame_generation: self.overlay.frame_generation.shown(),
             guests: self.overlay.guests.shown(),
             suspend: self.overlay.suspend.tile(),
             dvr: self.overlay.replay.offer(),
@@ -258,6 +317,7 @@ impl<'a> App<'a> {
         let mut editor_done = None;
         let gates = Gates {
             stream_dvr: available.dvr.is_some(),
+            quick_suspend: available.suspend.is_some(),
             ..Gates::default()
         };
         let dock = stream_menu::dock(
@@ -330,7 +390,9 @@ impl<'a> App<'a> {
         };
         let doctor = &self.overlay.doctor;
         let doctor_busy = self.overlay.bitrate_busy || doctor.applying();
-        let undo_bitrate = doctor.undo().is_some() || self.overlay.doctor_undo_kbps.is_some();
+        let undo_bitrate = doctor.undo().is_some()
+            || self.overlay.doctor_undo_kbps.is_some()
+            || self.overlay.auto_trial.original_kbps() > 0;
         let mut doctor_action = None;
         let frame = center::Frame {
             title: &heading,
@@ -339,6 +401,8 @@ impl<'a> App<'a> {
             surface: Surface::Baked,
             input: self.input_source,
             sub_page: page != MenuPage::Grid,
+            side: None,
+            sides: None,
         };
         let (mut chosen, mut confirmed, mut leave) = (None, None, None);
         let mut disconnect_answer = None;
@@ -348,7 +412,7 @@ impl<'a> App<'a> {
         let mut slid = false;
         let next_start = self.overlay.next_start_kbps;
         let mut keep_bitrate = false;
-        let overlay_on = self.launcher.settings.overlay;
+        let overlay_on = self.stream_shows.overlay;
         let mut row_chosen: Option<&'static str> = None;
         let settings_asked = self.overlay.settings_asked;
         let disconnect_quits = self.disconnect_quits();
@@ -390,6 +454,8 @@ impl<'a> App<'a> {
         };
         // The desktop's key combinations do nothing here, so no row names one.
         menu_style::set_keys_named(ctx, false);
+        let mut generated = None;
+        let frame_generation = &self.overlay.frame_generation;
         let menu_focus = &mut self.overlay.menu_focus;
         let shown = center::show(
             ctx,
@@ -400,7 +466,7 @@ impl<'a> App<'a> {
                 nightjar_desktop_ui::gui::follow_focus(ui, menu_focus);
                 match page {
                     MenuPage::Grid => {
-                        if tab == center::DrawerTab::Quick {
+                        if tab == Module::Quick {
                             for line in &problems.lines {
                                 cards::notice_row(ui, line);
                                 ui.add_space(cards::GAP);
@@ -416,8 +482,8 @@ impl<'a> App<'a> {
                         }
                         chosen =
                             stream_menu::tab_cards(ui, &dock, tab, shortcuts, None, focus_first);
-                        let pages = || tab.modules().iter().filter_map(|m| dock.page(*m));
-                        let slider = pages().any(|p| {
+                        let page = dock.page(tab);
+                        let slider = page.is_some_and(|p| {
                             p.cards.iter().any(|cell| {
                                 matches!(cell, Cell::Tile { id, .. } if *id == stream_menu::SLIDER)
                             })
@@ -443,9 +509,14 @@ impl<'a> App<'a> {
                                 });
                             }
                         }
+                        if tab == Module::Picture && frame_generation.shown() {
+                            ui.add_space(cards::GAP);
+                            generated = frame_generation.show(ui);
+                        }
                         // The page's rows, as the desktop draws them (app/control_center/pages.rs), for
                         // what a TV does: exporting statistics and Help are the desktop's.
-                        let rows: Vec<&'static str> = pages()
+                        let rows: Vec<&'static str> = page
+                            .into_iter()
                             .flat_map(|p| p.rows.iter().copied())
                             .filter(|id| {
                                 matches!(
@@ -458,12 +529,13 @@ impl<'a> App<'a> {
                                 )
                             })
                             .collect();
-                        if tab == center::DrawerTab::Picture {
+                        if tab == Module::Picture {
                             ui.add_space(cards::GAP);
-                            if menu_style::action(
+                            if menu_style::lead(
                                 ui,
-                                Icon::Gauge,
+                                stream_menu::card_id("doctor"),
                                 tr("Why did my stream stutter?"),
+                                None,
                                 None,
                             )
                             .clicked()
@@ -539,20 +611,23 @@ impl<'a> App<'a> {
                                             )
                                             .clicked()
                                         }
-                                        "controller_settings" => menu_style::action(
+                                        "controller_settings" => menu_style::lead(
                                             ui,
-                                            Icon::Controller,
+                                            stream_menu::card_id(id),
                                             tr("Controller settings"),
+                                            None,
                                             None,
                                         )
                                         .clicked(),
                                         "picture" => {
-                                            let state =
-                                                if overlay_on { tr("On") } else { tr("Off") };
-                                            let label =
-                                                format!("{}: {state}", tr("Performance overlay"));
-                                            menu_style::action(ui, Icon::Overlay, &label, None)
-                                                .clicked()
+                                            let mut on = overlay_on;
+                                            menu_style::switch(
+                                                ui,
+                                                Icon::Overlay,
+                                                tr("Performance overlay"),
+                                                &mut on,
+                                            )
+                                            .changed()
                                         }
                                         _ => menu_style::action(
                                             ui,
@@ -578,6 +653,13 @@ impl<'a> App<'a> {
                             stream_menu::confirm_disconnect(ui, disconnect_quits, focus_first);
                     }
                     MenuPage::Doctor => {
+                        let back = menu_style::back(ui, tr("Back"), None);
+                        if focus_first {
+                            back.request_focus();
+                        }
+                        if back.clicked() {
+                            next = Some(MenuPage::Grid);
+                        }
                         if let Some(diagnosis) = &diagnosis {
                             doctor_action = nightjar_desktop_ui::ui::doctor_card::show(
                                 ui,
@@ -593,16 +675,9 @@ impl<'a> App<'a> {
                                     replaced: doctor.replaced(),
                                     technical: &technical,
                                     extra_advice: &[],
+                                    colour: &[],
                                 },
                             );
-                        }
-                        ui.add_space(nightjar_desktop_ui::theme::space::M);
-                        let back = menu_style::action(ui, Icon::Back, tr("Back"), None);
-                        if focus_first {
-                            back.request_focus();
-                        }
-                        if back.clicked() {
-                            next = Some(MenuPage::Grid);
                         }
                     }
                     MenuPage::Shortcuts => {
@@ -630,10 +705,14 @@ impl<'a> App<'a> {
                         }
                     }
                     MenuPage::Commands => {
+                        let back = menu_style::back(ui, tr("Back"), None);
+                        if back.clicked() {
+                            next = Some(MenuPage::Grid);
+                        }
                         let mut focused_first = false;
                         for (index, name) in commands.iter().enumerate() {
                             if !name.is_empty() {
-                                let resp = menu_style::action(ui, Icon::Terminal, name, None);
+                                let resp = menu_style::opens(ui, name, None);
                                 if focus_first && !focused_first {
                                     resp.request_focus();
                                     focused_first = true;
@@ -643,18 +722,13 @@ impl<'a> App<'a> {
                                 }
                             }
                         }
-                        ui.add_space(nightjar_desktop_ui::theme::space::M);
-                        let back = menu_style::action(ui, Icon::Back, tr("Back"), None);
                         if focus_first && !focused_first {
                             back.request_focus();
-                        }
-                        if back.clicked() {
-                            next = Some(MenuPage::Grid);
                         }
                     }
                     MenuPage::ConfirmCommand(index) => {
                         let name = commands.get(index).cloned().unwrap_or_default();
-                        menu_style::text_block(ui, &trf("Run ‘{}’ on the PC?", &[&name]));
+                        menu_style::question(ui, &trf("Run ‘{}’ on the PC?", &[&name]));
                         ui.horizontal(|ui| {
                             let yes = menu_style::button(ui, tr("Run command"));
                             let no = menu_style::button(ui, tr("Cancel"));
@@ -687,6 +761,7 @@ impl<'a> App<'a> {
             || kbps != self.overlay.bitrate_kbps
             || doctor_action.is_some()
             || audio_set.is_some()
+            || generated.is_some()
             || !guest_actions.is_empty()
             || row_chosen.is_some()
             || shown.scrim_clicked
@@ -720,6 +795,8 @@ impl<'a> App<'a> {
             Some(nightjar_desktop_ui::ui::doctor_card::Action::UndoBitrate) => {
                 if let Some(trial) = self.overlay.doctor.undo().map(str::to_owned) {
                     self.doctor_step(Some(trial));
+                } else if self.overlay.auto_trial.original_kbps() > 0 {
+                    self.health_trial(true);
                 } else if let Some(kbps) = self.overlay.doctor_undo_kbps.take() {
                     self.overlay.bitrate_by_hand = false;
                     self.set_bitrate(kbps);
@@ -730,6 +807,9 @@ impl<'a> App<'a> {
         }
         if let Some((id, on)) = audio_set {
             self.set_host_audio(id, on);
+        }
+        if let Some(request) = generated {
+            self.ask_frame_generation(Some(request));
         }
         for action in guest_actions {
             use nightjar_desktop_ui::stream_overlay_widgets::GuestUiAction;

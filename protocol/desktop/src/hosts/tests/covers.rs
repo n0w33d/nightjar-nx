@@ -1,9 +1,9 @@
-//! Unit tests for box art cover loading, ambient baking, memory budgeting and sharpening.
+//! Unit tests for box art cover loading, what is prepared beside a cover, memory budgeting and sharpening.
 
 use super::*;
 
 /// Static RSA-2048 client identity fixture (avoids per-test key generation).
-fn test_client_identity() -> Arc<ClientIdentity> {
+pub(super) fn test_client_identity() -> Arc<ClientIdentity> {
     static IDENTITY: std::sync::OnceLock<Arc<ClientIdentity>> = std::sync::OnceLock::new();
     Arc::clone(IDENTITY.get_or_init(|| {
         Arc::new(
@@ -22,7 +22,7 @@ pub(super) fn png(color: [u8; 3]) -> Vec<u8> {
 }
 
 /// A PNG of one colour and `size` pixels: 600 by 900 is the cover a store hands out.
-fn png_of(size: [u32; 2], color: [u8; 3]) -> Vec<u8> {
+pub(super) fn png_of(size: [u32; 2], color: [u8; 3]) -> Vec<u8> {
     let image = image::RgbImage::from_pixel(size[0], size[1], image::Rgb(color));
     let mut bytes = std::io::Cursor::new(Vec::new());
     image
@@ -32,7 +32,7 @@ fn png_of(size: [u32; 2], color: [u8; 3]) -> Vec<u8> {
 }
 
 /// A waker that tells the test of each wake, to wait for a cover loaded on the art threads.
-fn telling_waker() -> (Waker, Receiver<()>) {
+pub(super) fn telling_waker() -> (Waker, Receiver<()>) {
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let waker: Waker = Arc::new(move || {
@@ -48,14 +48,14 @@ pub(super) fn art_store(name: &str) -> (Store, std::path::PathBuf) {
     (Store::at(dir.clone()).expect("a settings folder"), dir)
 }
 
-fn cover_file(store: &Store, app: i32, bytes: &[u8]) -> std::path::PathBuf {
+pub(super) fn cover_file(store: &Store, app: i32, bytes: &[u8]) -> std::path::PathBuf {
     let path = store.art_path("uid", app, "v1");
     std::fs::create_dir_all(path.parent().expect("the PC's folder")).expect("the art cache");
     std::fs::write(&path, bytes).expect("the cover's file");
     path
 }
 
-fn cover_pixels(pc: &Host, app: i32) -> Option<[usize; 2]> {
+pub(super) fn cover_pixels(pc: &Host, app: i32) -> Option<[usize; 2]> {
     match pc.art.get(&app) {
         Some(Art::Ready(texture)) => Some(texture.size()),
         _ => None,
@@ -63,33 +63,24 @@ fn cover_pixels(pc: &Host, app: i32) -> Option<[usize; 2]> {
 }
 
 /// Frees the textures a test loaded, as the renderer would.
-fn end_pass(ctx: &egui::Context) {
+pub(super) fn end_pass(ctx: &egui::Context) {
     let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
     output.textures_delta.clear();
 }
 
 #[test]
-fn a_cover_arrives_with_its_ambient_already_baked() {
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(png([200, 20, 20])), 1.0);
+fn a_cover_arrives_with_what_is_drawn_beside_it() {
+    let (image, prepared, sized) = cover_from(Some(png([200, 20, 20])), 1.0);
     assert_eq!(image.expect("the cover").size, [30, 40]);
     assert!(
         prepared.is_some(),
-        "hero wash and thumbnail are prepared off the UI thread"
+        "its thumbnail is made off the UI thread"
     );
     assert_eq!(sized, None, "a small cover is never made larger");
-    let ambient = ambient.expect("baked with the cover, off the UI thread");
+    assert_eq!(cover_from(None, 1.0), (None, None, None), "no cover");
     assert_eq!(
-        ambient,
-        crate::ambient::bake(&decode_image(&png([200, 20, 20])).expect("the cover"))
-    );
-    assert_eq!(
-        art_and_ambient(None, 1.0),
-        (None, None, None, None),
-        "no cover, no ambient"
-    );
-    assert_eq!(
-        art_and_ambient(Some(b"not an image".to_vec()), 1.0),
-        (None, None, None, None)
+        cover_from(Some(b"not an image".to_vec()), 1.0),
+        (None, None, None)
     );
 }
 
@@ -155,12 +146,11 @@ fn a_cover_is_kept_no_larger_than_the_window_needs() {
 }
 
 #[test]
-fn a_cover_made_smaller_keeps_its_picture_and_its_ambient() {
+fn a_cover_made_smaller_keeps_its_picture_and_its_thumbnail() {
     let bytes = png_of([900, 1350], [200, 20, 20]);
     let full = decode_image(&bytes).expect("the cover");
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(bytes), 1.0);
+    let (image, prepared, sized) = cover_from(Some(bytes), 1.0);
     let image = image.expect("the cover");
-    assert!(prepared.is_some());
     assert_eq!(image.size, [630, 945]);
     assert_eq!(sized, Some(1.0), "the pixels per point it is good for");
     assert!(
@@ -171,9 +161,9 @@ fn a_cover_made_smaller_keeps_its_picture_and_its_ambient() {
         "one colour stays that colour"
     );
     assert_eq!(
-        ambient.expect("the ambient"),
-        crate::ambient::bake(&full),
-        "baked from the cover as its file has it"
+        prepared.expect("the thumbnail"),
+        crate::ambient::PreparedCover::from_cover(&full),
+        "made from the cover as its file has it"
     );
     // On a screen that shows every pixel it is handed over as decoded.
     let (same, sized) = cover_sized(full.clone(), 2.0);
@@ -205,19 +195,18 @@ fn a_clear_part_of_a_cover_does_not_bleed_into_the_picture_when_it_is_made_small
 }
 
 #[test]
-fn the_ambient_lands_with_its_cover_and_goes_with_it() {
+fn a_cover_lands_with_its_soft_copy_and_goes_when_there_is_none() {
     let ctx = egui::Context::default();
     let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
     let id = hosts.list[0].id;
     Arc::make_mut(&mut hosts.list[0].art_versions).insert(7, "v1".into());
     let art = |version: &str, color: Option<[u8; 3]>| {
-        let (image, ambient, prepared, sized) = art_and_ambient(color.map(png), 1.0);
+        let (image, prepared, sized) = cover_from(color.map(png), 1.0);
         Event::Art {
             id,
             app: 7,
             version: version.into(),
             image,
-            ambient,
             prepared,
             sized,
         }
@@ -227,24 +216,19 @@ fn the_ambient_lands_with_its_cover_and_goes_with_it() {
         .send(art("v1", Some([20, 200, 20])))
         .expect("the channel");
     hosts.drain(&ctx);
-    assert!(hosts.list[0].ambient.contains_key(&7));
-    assert!(
-        hosts.list[0].ambient_glow[&7].a() > 0,
-        "its glow lands with it"
-    );
     let Some(Art::Ready(art_tex)) = hosts.list[0].art.get(&7) else {
         panic!("expected Ready art")
     };
-    let amb_id = hosts.list[0].ambient.get(&7).map(egui::TextureHandle::id);
+    let landed = art_tex.id();
     assert!(
-        crate::ambient::hero_for(&ctx, art_tex.id(), amb_id, None, false).is_some(),
-        "prepared hero wash registered with cover"
+        crate::ambient::soft_texture(&ctx, landed).is_some(),
+        "what its worker prepared lands with it"
     );
 
     hosts.sender.send(art("old", None)).expect("the channel");
     hosts.drain(&ctx);
     assert!(
-        hosts.list[0].ambient.contains_key(&7),
+        matches!(hosts.list[0].art.get(&7), Some(Art::Ready(t)) if t.id() == landed),
         "an answer for an older cover changes nothing"
     );
 
@@ -252,20 +236,18 @@ fn the_ambient_lands_with_its_cover_and_goes_with_it() {
     hosts.sender.send(art("v1", None)).expect("the channel");
     hosts.drain(&ctx);
     assert!(
-        matches!(hosts.list[0].art.get(&7), Some(Art::Ready(_))),
+        matches!(hosts.list[0].art.get(&7), Some(Art::Ready(t)) if t.id() == landed),
         "no cover never replaces one that landed"
     );
-    assert!(hosts.list[0].ambient.contains_key(&7));
 
     // Loaded again (given up for room) and found gone.
     Arc::make_mut(&mut hosts.list[0].art).insert(7, Art::Loading);
     hosts.sender.send(art("v1", None)).expect("the channel");
     hosts.drain(&ctx);
     assert!(
-        !hosts.list[0].ambient.contains_key(&7),
-        "no cover any more, no ambient of it"
+        matches!(hosts.list[0].art.get(&7), Some(Art::Missing)),
+        "no cover any more"
     );
-    assert!(!hosts.list[0].ambient_glow.contains_key(&7), "nor its glow");
     let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
     output.textures_delta.clear();
 }
@@ -278,7 +260,7 @@ fn a_new_renderer_drops_the_covers_so_they_load_again() {
     let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
     let id = hosts.list[0].id;
     Arc::make_mut(&mut hosts.list[0].art_versions).insert(7, "v1".into());
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(png([20, 200, 20])), 1.0);
+    let (image, prepared, sized) = cover_from(Some(png([20, 200, 20])), 1.0);
     hosts
         .sender
         .send(Event::Art {
@@ -286,7 +268,6 @@ fn a_new_renderer_drops_the_covers_so_they_load_again() {
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized,
         })
@@ -297,14 +278,8 @@ fn a_new_renderer_drops_the_covers_so_they_load_again() {
     Arc::make_mut(&mut hosts.list[0].art).insert(10, Art::Dropped);
     hosts.renderer_changed();
     let pc = &hosts.list[0];
-    assert!(
-        !pc.art.contains_key(&7) && !pc.ambient.contains_key(&7),
-        "asked for again, from the cache"
-    );
-    assert!(
-        pc.ambient_glow.contains_key(&7) && pc.art_versions.contains_key(&7),
-        "no texture: kept"
-    );
+    assert!(!pc.art.contains_key(&7), "asked for again, from the cache");
+    assert!(pc.art_versions.contains_key(&7), "no texture: kept");
     assert!(
         matches!(pc.art.get(&8), Some(Art::Missing)),
         "no cover is still no cover"
@@ -349,7 +324,6 @@ fn a_cover_whose_download_failed_is_asked_for_again_after_a_wait() {
             app: 8,
             version: "v1".into(),
             image: None,
-            ambient: None,
             prepared: None,
             sized: None,
         })
@@ -376,7 +350,7 @@ fn a_cover_whose_download_failed_is_asked_for_again_after_a_wait() {
         matches!(hosts.list[0].art.get(&7), Some(Art::Loading))
             && !hosts.list[0].art_retry.contains_key(&7)
     );
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(png([20, 200, 20])), 1.0);
+    let (image, prepared, sized) = cover_from(Some(png([20, 200, 20])), 1.0);
     hosts
         .sender
         .send(Event::Art {
@@ -384,7 +358,6 @@ fn a_cover_whose_download_failed_is_asked_for_again_after_a_wait() {
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized,
         })
@@ -406,7 +379,7 @@ fn covers_shown_in(
     let id = hosts.list[0].id;
     for app in 1..=4 {
         Arc::make_mut(&mut hosts.list[0].art_versions).insert(app, "v1".into());
-        let (image, ambient, prepared, sized) = art_and_ambient(Some(png([20, 200, 20])), 1.0);
+        let (image, prepared, sized) = cover_from(Some(png([20, 200, 20])), 1.0);
         hosts
             .sender
             .send(Event::Art {
@@ -414,7 +387,6 @@ fn covers_shown_in(
                 app,
                 version: "v1".into(),
                 image,
-                ambient,
                 prepared,
                 sized,
             })
@@ -457,12 +429,7 @@ fn covers_past_their_budget_are_given_up_longest_off_screen_first() {
         2,
         "what is gone is no longer kept count of"
     );
-    // What it leaves: the version its file is found by. The dropped cover's ambient
-    // and glow go with it, so ambients stay bounded by the same budget.
-    assert!(
-        !pc.ambient.contains_key(&1) && !pc.ambient_glow.contains_key(&1),
-        "its ambient goes with the cover"
-    );
+    // What it leaves: the version its file is found by.
     assert_eq!(pc.art_versions[&1], "v1");
 
     // A cover that is given up is asked for again where it is drawn, as it was.
@@ -508,7 +475,7 @@ fn a_cover_that_just_landed_is_not_the_first_to_go() {
     let (mut hosts, ctx, store, dir) = covers_shown_in("landed", &[&[1, 2, 3, 4], &[3, 4]]);
     let id = hosts.list[0].id;
     Arc::make_mut(&mut hosts.list[0].art_versions).insert(5, "v1".into());
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(png([20, 20, 200])), 1.0);
+    let (image, prepared, sized) = cover_from(Some(png([20, 20, 200])), 1.0);
     hosts
         .sender
         .send(Event::Art {
@@ -516,7 +483,6 @@ fn a_cover_that_just_landed_is_not_the_first_to_go() {
             app: 5,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized,
         })
@@ -592,7 +558,6 @@ fn a_saved_library_restores_only_the_matching_cover_before_reconnecting() {
         );
     }
     assert_eq!(cover_pixels(&hosts.list[0], 7), Some([30, 40]));
-    assert!(hosts.list[0].ambient.contains_key(&7));
     assert!(
         !hosts.list[0].art.contains_key(&8),
         "another host or cover version cannot stand in"
@@ -658,7 +623,103 @@ fn an_offline_placeholder_never_queues_a_cover_download() {
     let job = jobs
         .recv_timeout(Duration::from_secs(20))
         .expect("online fallback still works");
-    assert_eq!((job.id, job.app, job.version.as_str()), (id, 7, "v1"));
+    assert_eq!(
+        (job.id, job.app, job.version.as_deref()),
+        (id, 7, Some("v1"))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The saved list of a PC that is away shows the covers found earlier, from their files. Nobody is asked,
+/// neither the PC nor a service, and one that was never found waits for the PC to be back.
+#[test]
+fn a_pc_that_is_away_shows_found_covers_and_nobody_is_asked() {
+    use nightjar_policy::game_info::cache::{Record, image_file, record_file};
+    use nightjar_policy::game_info::job::{Keys, Request};
+    struct Nobody;
+    impl crate::game_info::Http for Nobody {
+        fn send(&self, request: &Request) -> crate::game_info::Answer {
+            panic!("asked {}", request.url)
+        }
+    }
+
+    let (store, dir) = art_store("found-earlier");
+    let pc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    pc.set_nonblocking(true).unwrap();
+    let port = pc.local_addr().unwrap().port();
+    let record = HostRecord {
+        address: "127.0.0.1".into(),
+        http_port: port,
+        https_port: port,
+        ..paired_record("uid")
+    };
+    let (waker, woken) = telling_waker();
+    let mut hosts = Hosts::without_discovery(vec![record], waker);
+    hosts.set_identity(test_client_identity());
+    // Dota 2, which was looked up, and another game.
+    let mut games = library();
+    for (app, game) in (7..).zip(&mut games.games) {
+        game.app_id = app;
+        game.artwork.version = "v1".into();
+        game.artwork.cover = None;
+    }
+    games.games[1].title = "Space Haven".into();
+    hosts.list[0].native.library = Some(Arc::new(games.clone()));
+    let found = Record {
+        key: "steam:570".into(),
+        cover: Some("https://cdn2.steamgriddb.com/grid/570.png".into()),
+        ..Record::default()
+    };
+    let kept = dir.join("game-info");
+    std::fs::create_dir_all(kept.join("img")).unwrap();
+    let text = serde_json::to_vec(&found).unwrap();
+    std::fs::write(kept.join(record_file(&found.key)), text).unwrap();
+    let image = kept.join("img").join(image_file(&found.cover.unwrap()));
+    std::fs::write(image, png([9, 120, 200])).unwrap();
+    let keys = Keys {
+        steamgriddb: "fixture".into(),
+        ..Keys::default()
+    };
+    let info = crate::game_info::GameInfo::new(&dir, keys, Box::new(Nobody));
+    hosts.game_info = Some(Arc::new(info));
+    let (worker, jobs) = channel();
+    hosts.cover_worker = Some(worker);
+
+    let ctx = egui::Context::default();
+    let id = hosts.list[0].id;
+    let forget = |hosts: &mut Hosts, reach: Reach| {
+        let host = &mut hosts.list[0];
+        host.reach = reach;
+        Arc::make_mut(&mut host.art).clear();
+        Arc::make_mut(&mut host.art_versions).clear();
+    };
+    let land = |hosts: &mut Hosts| {
+        let landed = woken.recv_timeout(Duration::from_secs(20));
+        landed.expect("the disk was looked at");
+        hosts.drain(&ctx);
+    };
+    forget(&mut hosts, Reach::Offline);
+    hosts.request_art(id, 8, "v1", &store);
+    land(&mut hosts);
+    assert!(!hosts.list[0].art.contains_key(&8), "never found");
+    assert_eq!(
+        hosts.list[0].ui_view().cover_request(8),
+        None,
+        "not while away"
+    );
+
+    // A found one stands in, unless the PC has a cover of its own.
+    for own in [None, Some("/appasset?appid=7".to_owned())] {
+        forget(&mut hosts, Reach::Offline);
+        games.games[0].artwork.cover = own.clone();
+        hosts.list[0].native.library = Some(Arc::new(games.clone()));
+        hosts.request_art(id, 7, "v1", &store);
+        land(&mut hosts);
+        let shown = cover_pixels(&hosts.list[0], 7).is_some();
+        assert_eq!(shown, own.is_none(), "{own:?}");
+    }
+    assert!(jobs.try_recv().is_err(), "nothing is looked up");
+    assert!(pc.accept().is_err(), "the PC is not asked");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -708,7 +769,6 @@ fn a_cover_given_up_whose_file_is_gone_waits_for_its_pc() {
     let id = hosts.list[0].id;
     Arc::make_mut(&mut hosts.list[0].art_versions).insert(7, "v1".into());
     Arc::make_mut(&mut hosts.list[0].art).insert(7, Art::Dropped);
-    Arc::make_mut(&mut hosts.list[0].ambient_glow).insert(7, egui::Color32::RED);
     hosts.request_art(id, 7, "", &store);
     woken
         .recv_timeout(Duration::from_secs(20))
@@ -723,10 +783,7 @@ fn a_cover_given_up_whose_file_is_gone_waits_for_its_pc() {
         !pc.art_dropped(7),
         "so the pages do not ask for it while the PC is away"
     );
-    assert!(
-        pc.art_wanted(7, "v1") && pc.ambient_glow.contains_key(&7),
-        "and do when it is back"
-    );
+    assert!(pc.art_wanted(7, "v1"), "and do when it is back");
     end_pass(&ctx);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -746,7 +803,7 @@ fn a_cover_made_smaller_is_loaded_sharper_when_the_window_shows_more_pixels() {
     Arc::make_mut(&mut hosts.list[0].art_versions).insert(7, "v1".into());
     hosts.covers_shown(&ctx, &store);
     assert_eq!(hosts.art_scale, 1.0);
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(bytes), hosts.art_scale);
+    let (image, prepared, sized) = cover_from(Some(bytes), hosts.art_scale);
     hosts
         .sender
         .send(Event::Art {
@@ -754,7 +811,6 @@ fn a_cover_made_smaller_is_loaded_sharper_when_the_window_shows_more_pixels() {
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized,
         })
@@ -824,7 +880,7 @@ fn a_sharper_cover_lands_only_on_the_cover_it_was_read_for() {
             sized: None,
         }
     };
-    let (image, ambient, prepared, _) = art_and_ambient(Some(png([20, 200, 20])), 1.0);
+    let (image, prepared, _) = cover_from(Some(png([20, 200, 20])), 1.0);
     hosts
         .sender
         .send(Event::Art {
@@ -832,7 +888,6 @@ fn a_sharper_cover_lands_only_on_the_cover_it_was_read_for() {
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized: Some(1.0),
         })
@@ -853,9 +908,12 @@ fn a_sharper_cover_lands_only_on_the_cover_it_was_read_for() {
         !hosts.list[0].art_sized.contains_key(&7),
         "all of its file now"
     );
+    let Some(Art::Ready(texture)) = hosts.list[0].art.get(&7) else {
+        panic!("the sharper cover")
+    };
     assert!(
-        hosts.list[0].ambient.contains_key(&7),
-        "the ambient is the cover's own and stays"
+        crate::ambient::soft_texture(&ctx, texture.id()).is_some(),
+        "what was prepared beside the cover stays its own"
     );
 
     // Given up for room in between, it is not brought back by a read that is late.
@@ -888,7 +946,7 @@ fn a_late_sharper_cover_for_an_older_scale_does_not_make_the_cover_blurrier() {
             sized,
         }
     };
-    let (image, ambient, prepared, _) = art_and_ambient(Some(png([20, 200, 20])), 1.0);
+    let (image, prepared, _) = cover_from(Some(png([20, 200, 20])), 1.0);
     hosts
         .sender
         .send(Event::Art {
@@ -896,7 +954,6 @@ fn a_late_sharper_cover_for_an_older_scale_does_not_make_the_cover_blurrier() {
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized: Some(1.0),
         })
@@ -921,7 +978,7 @@ fn a_late_sharper_cover_for_an_older_scale_does_not_make_the_cover_blurrier() {
     assert_eq!(hosts.list[0].art_sized.get(&7), Some(&1.5));
 
     // Loaded again whole (given up for room and fetched): no smaller read replaces it.
-    let (image, ambient, prepared, _) = art_and_ambient(Some(png_of([60, 80], [20, 200, 20])), 1.0);
+    let (image, prepared, _) = cover_from(Some(png_of([60, 80], [20, 200, 20])), 1.0);
     hosts
         .sender
         .send(Event::Art {
@@ -929,7 +986,6 @@ fn a_late_sharper_cover_for_an_older_scale_does_not_make_the_cover_blurrier() {
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized: None,
         })
@@ -961,7 +1017,7 @@ fn a_cover_whose_file_is_gone_keeps_showing_when_the_window_shows_more_pixels() 
     let file = cover_file(&store, 7, &bytes);
     Arc::make_mut(&mut hosts.list[0].art_versions).insert(7, "v1".into());
     hosts.covers_shown(&ctx, &store);
-    let (image, ambient, prepared, sized) = art_and_ambient(Some(bytes), hosts.art_scale);
+    let (image, prepared, sized) = cover_from(Some(bytes), hosts.art_scale);
     hosts
         .sender
         .send(Event::Art {
@@ -969,7 +1025,6 @@ fn a_cover_whose_file_is_gone_keeps_showing_when_the_window_shows_more_pixels() 
             app: 7,
             version: "v1".into(),
             image,
-            ambient,
             prepared,
             sized,
         })
@@ -1013,7 +1068,6 @@ fn a_cover_asked_for_without_a_version_keeps_the_known_one() {
         "not asked for yet"
     );
     assert_eq!(pc.begin_art(7, "v1").as_deref(), Some("v1"));
-    Arc::make_mut(&mut pc.ambient_glow).insert(7, egui::Color32::RED);
 
     assert!(!pc.art_wanted(7, "") && !pc.art_wanted(7, "v1"));
     assert_eq!(
@@ -1023,10 +1077,7 @@ fn a_cover_asked_for_without_a_version_keeps_the_known_one() {
     );
     assert_eq!(pc.begin_art(7, "v1"), None);
     assert_eq!(pc.art_versions[&7], "v1");
-    assert!(
-        matches!(pc.art.get(&7), Some(Art::Loading)) && pc.ambient_glow.contains_key(&7),
-        "kept"
-    );
+    assert!(matches!(pc.art.get(&7), Some(Art::Loading)), "kept");
 
     // Dropped with its renderer, it loads as the cover it was: from the file of that version.
     Arc::make_mut(&mut pc.art).remove(&7);
@@ -1036,10 +1087,6 @@ fn a_cover_asked_for_without_a_version_keeps_the_known_one() {
     assert!(pc.art_wanted(7, "v2"), "a new version is another cover");
     assert_eq!(pc.begin_art(7, "v2").as_deref(), Some("v2"));
     assert_eq!(pc.art_versions[&7], "v2");
-    assert!(
-        !pc.ambient_glow.contains_key(&7),
-        "the old cover's glow goes with it"
-    );
 
     // A PC that gives its covers no version: asked for once.
     assert_eq!(pc.begin_art(8, "").as_deref(), Some(""));
@@ -1111,7 +1158,7 @@ fn covers_load_a_few_at_a_time_and_all_of_them() {
     let asked = ART_WORKERS * 3;
     for cover in 0..asked {
         let (gate, started, done) = (gate.clone(), started.clone(), done.clone());
-        pool.run(move || {
+        pool.run(0, move || {
             started.fetch_add(1, Ordering::SeqCst);
             let (open, opened) = &*gate;
             drop(
@@ -1149,7 +1196,7 @@ fn covers_load_a_few_at_a_time_and_all_of_them() {
 
     // An idle pool starts again for the next cover.
     let (again, landed) = (done.clone(), done.clone());
-    pool.run(move || {
+    pool.run(0, move || {
         again.fetch_add(1, Ordering::SeqCst);
     });
     wait_for("a cover asked for later loads", &|| {
@@ -1206,10 +1253,12 @@ fn hero_art_textures_are_bounded_by_lru_cap() {
         hosts
             .sender
             .send(Event::HeroArt {
+                retry: false,
                 id,
                 app,
                 version: "v1".into(),
                 image: Some(img),
+                prepared: None,
             })
             .expect("hero channel");
         hosts.drain(&ctx);
@@ -1259,6 +1308,94 @@ fn offline_host_loads_cached_hero_art_from_disk() {
         matches!(hosts.list[0].hero_art.get(&9), Some(Art::Ready(_))),
         "cached hero art must load even when host is offline"
     );
+
+    let pc = &mut hosts.list[0];
+    Arc::make_mut(&mut pc.hero_art_retry).insert(9, Instant::now());
+    assert_eq!(pc.begin_hero_art(9, "v1"), None);
+    pc.reach = Reach::Online;
+    let mut snapshot = pc.ui_view();
+    assert_eq!(snapshot.begin_hero_art(9, "v1"), None);
+    assert_eq!(pc.begin_hero_art(9, "").as_deref(), Some("v1"));
+    assert!(!pc.hero_art_retry.contains_key(&9));
+    assert!(matches!(snapshot.hero_art.get(&9), Some(Art::Ready(_))));
+    end_pass(&ctx);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The banner found on SteamGridDB earlier must not hide the one the PC has since: the PC is asked
+/// first, and the found one fills in only while it cannot answer.
+#[test]
+fn a_banner_the_pc_has_since_is_asked_for_before_the_one_found_earlier() {
+    use nightjar_policy::game_info::cache::{Record, image_file, record_file};
+    use nightjar_policy::game_info::job::{Keys, Request};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Nobody;
+    impl crate::game_info::Http for Nobody {
+        fn send(&self, request: &Request) -> crate::game_info::Answer {
+            panic!("asked {}", request.url)
+        }
+    }
+
+    let (store, dir) = art_store("hero-since");
+    // A PC that hangs up on whoever asks, and counts them.
+    let pc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = pc.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        if let Ok((_connection, _)) = pc.accept() {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let record = HostRecord {
+        address: "127.0.0.1".into(),
+        http_port: port,
+        https_port: port,
+        server_certificate: Some(
+            include_str!("../../../../client/tests/fixtures/tls/host.pem").into(),
+        ),
+        ..paired_record("uid")
+    };
+    let (waker, woken) = telling_waker();
+    let mut hosts = Hosts::without_discovery(vec![record], waker);
+    hosts.set_identity(test_client_identity());
+    let mut games = library();
+    games.games[0].app_id = 7;
+    games.games[0].artwork.hero = Some("/appasset?appid=7&AssetType=3".into());
+    hosts.list[0].native.library = Some(Arc::new(games));
+    let found = Record {
+        key: "steam:570".into(),
+        hero: Some("https://cdn2.steamgriddb.com/hero/570.png".into()),
+        ..Record::default()
+    };
+    let kept = dir.join("game-info");
+    std::fs::create_dir_all(kept.join("img")).unwrap();
+    let text = serde_json::to_vec(&found).unwrap();
+    std::fs::write(kept.join(record_file(&found.key)), text).unwrap();
+    let image = kept.join("img").join(image_file(&found.hero.unwrap()));
+    std::fs::write(image, png_of([128, 72], [9, 120, 200])).unwrap();
+    let keys = Keys {
+        steamgriddb: "fixture".into(),
+        ..Keys::default()
+    };
+    let info = crate::game_info::GameInfo::new(&dir, keys, Box::new(Nobody));
+    hosts.game_info = Some(Arc::new(info));
+    let id = hosts.list[0].id;
+    let ctx = egui::Context::default();
+    for (reach, version) in [(Reach::Offline, "v1"), (Reach::Online, "v1")] {
+        hosts.list[0].reach = reach;
+        hosts.request_hero_art(id, 7, version, &store);
+        woken
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the banner job runs");
+        hosts.drain(&ctx);
+        assert!(
+            matches!(hosts.list[0].hero_art.get(&7), Some(Art::Ready(_))),
+            "the found one fills in"
+        );
+        let asked = asked.load(Ordering::SeqCst);
+        assert_eq!(asked > 0, reach == Reach::Online, "{reach:?}: {asked}");
+    }
     end_pass(&ctx);
     let _ = std::fs::remove_dir_all(dir);
 }

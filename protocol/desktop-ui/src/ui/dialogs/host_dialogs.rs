@@ -2,7 +2,38 @@
 
 use super::*;
 
+#[cfg(any(target_os = "ios", test))]
+fn touch_menu(
+    target: u64,
+    title: &str,
+    rows: &[MenuRow],
+    show: crate::platform_hooks::GameSheet,
+) -> Option<MenuOutcome> {
+    // A row that becomes unavailable while UIKit dismisses its sheet must never run
+    // the action now at the same index. Leave more complex rows to the common menu.
+    if rows
+        .iter()
+        .any(|row| row.blocked.is_some() || row.submenu.is_some())
+    {
+        return None;
+    }
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|row| (tr(row.label), row.destructive))
+        .collect();
+    let identity = egui::util::hash((target, title, &labels));
+    match show(identity, title, &labels, tr("Cancel"))? {
+        MenuOutcome::Chosen(i) if i >= rows.len() => Some(MenuOutcome::Dismissed),
+        outcome => Some(outcome),
+    }
+}
+
 impl Launcher {
+    #[cfg(any(target_os = "ios", test))]
+    pub fn uses_touch_menus(&self) -> bool {
+        self.ios && self.input_source == crate::input_source::InputSource::None
+    }
+
     pub(super) fn draw_host_dialog(
         &mut self,
         ctx: &egui::Context,
@@ -97,7 +128,6 @@ impl Launcher {
                         focus,
                         target: Some(target),
                         pc: true,
-                        tv: self.tv,
                         divide,
                     };
                     let (outcome, took) = popover(
@@ -105,7 +135,7 @@ impl Launcher {
                         name,
                         self.menu_anchor,
                         title,
-                        Some((status, *ON_SURFACE_VARIANT)),
+                        Some(status),
                         &rows,
                         note,
                         layout,
@@ -154,6 +184,12 @@ impl Launcher {
                 );
                 focused = took;
                 match outcome {
+                    MenuOutcome::Chosen(n) if n == view.hosts.list.len() => {
+                        next = Some(Dialog::AddHost {
+                            text: String::new(),
+                            error: None,
+                        });
+                    }
                     MenuOutcome::Chosen(n) => {
                         let host = &view.hosts.list[n];
                         // The switcher chooses a PC. Waking it or resuming a game is a separate
@@ -179,12 +215,32 @@ impl Launcher {
                     .map(|menu| (host, menu))
                 }) {
                     Some((host, (title, mut actions))) => {
-                        actions.extend(open_on_start_action(
-                            host,
-                            game,
-                            &self.favourites,
-                            self.open_game.as_ref(),
-                        ));
+                        if super::super::settings::starts_games(self.tv) {
+                            actions.extend(open_on_start_action(
+                                host,
+                                game,
+                                &self.favourites,
+                                self.open_game.as_ref(),
+                            ));
+                        }
+                        let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                        // From a PC's own list it is for that PC's app alone.
+                        let only_here = matches!(self.screen, Screen::Apps(_));
+                        let games = self
+                            .offers_pictures()
+                            .then(|| hide_keys_of(self, host, game, &sources));
+                        let picture = games
+                            .as_deref()
+                            .and_then(|keys| picture_of(host, game, keys, only_here));
+                        if picture.is_some() {
+                            actions.push(GameAction::Picture);
+                        }
+                        if self.play_links
+                            && host.paired()
+                            && open_game_of(host, game, &self.favourites).is_some()
+                        {
+                            actions.push(GameAction::CopyLink);
+                        }
                         if self.end_game_prompt(host, game).is_some() {
                             actions.push(GameAction::End);
                         }
@@ -207,7 +263,6 @@ impl Launcher {
                                 )
                             })
                             .collect();
-                        let on = trf("On {}", &[&host.display_name()]);
                         let target = match game {
                             GameTarget::Classic { .. } => classic_of(host, game, &self.favourites)
                                 .map(|app| {
@@ -221,25 +276,48 @@ impl Launcher {
                                 }),
                             GameTarget::Library { .. } => None,
                         };
-                        let (outcome, took) = popover(
-                            ctx,
-                            "game-menu",
-                            self.menu_anchor,
-                            &title,
-                            Some((on, *ON_SURFACE_VARIANT)),
-                            &rows,
-                            None,
-                            PopoverOptions::first(focus_first, target),
-                        );
+                        #[cfg(any(target_os = "ios", test))]
+                        let native = if self.uses_touch_menus() {
+                            touch_menu(
+                                egui::util::hash((game, running_target(host), target)),
+                                &title,
+                                &rows,
+                                crate::platform_hooks::hooks().game_sheet,
+                            )
+                        } else {
+                            None
+                        };
+                        #[cfg(not(any(target_os = "ios", test)))]
+                        let native = None;
+                        let (outcome, took) = if let Some(result) = native {
+                            if result == MenuOutcome::Open {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            }
+                            (result, true)
+                        } else {
+                            popover(
+                                ctx,
+                                "game-menu",
+                                self.menu_anchor,
+                                &title,
+                                None,
+                                &rows,
+                                None,
+                                PopoverOptions::first(focus_first, target),
+                            )
+                        };
                         focused = took;
                         match outcome {
                             MenuOutcome::Chosen(n) => {
                                 next = self.choose_game_action(host, game, actions[n], commands);
+                                if actions[n] == GameAction::Picture {
+                                    next = picture.and_then(|of| self.picture_dialog(of));
+                                }
                                 close = next.is_none();
                                 if matches!(actions[n], GameAction::Hide | GameAction::Unhide) {
-                                    let sources: Vec<Source> =
-                                        view.hosts.list.iter().map(Source::of).collect();
-                                    let games = hide_keys_of(host, game, &sources);
+                                    let games = games.unwrap_or_else(|| {
+                                        hide_keys_of(self, host, game, &sources)
+                                    });
                                     commands.push(Command::SetHidden {
                                         games,
                                         hidden: actions[n] == GameAction::Hide,
@@ -268,8 +346,6 @@ impl Launcher {
                                     },
                                 ) = (actions[n], game)
                                 {
-                                    let sources: Vec<Source> =
-                                        view.hosts.list.iter().map(Source::of).collect();
                                     let starred =
                                         console::favourite_games(&sources, &self.favourites);
                                     if let Some(index) =
@@ -415,7 +491,7 @@ impl Launcher {
                     .get(id)
                     .map_or(String::new(), |h| h.record.name.clone());
                 modal(ctx, "rename", |ui| {
-                    dialog_width(ui, 420.0);
+                    fit_width(ui, 420.0);
                     let title = dialog_title(ui, tr("Rename PC"));
                     ui.add_space(8.0);
                     // Left empty, the PC goes by the name the placeholder shows.
@@ -462,7 +538,7 @@ impl Launcher {
             } => {
                 let id = *host;
                 modal(ctx, "wake-addresses", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     let title = dialog_title(ui, tr("Other wake addresses"));
                     ui.label(RichText::new(tr("Wake-on-LAN packets also go to these MAC addresses, for a network adapter that can wake the PC when the one used for streaming cannot. One per line, for example 00:11:22:33:44:55.")).color(ON_SURFACE_VARIANT));
                     ui.add_space(8.0);
@@ -515,7 +591,7 @@ impl Launcher {
                 let id = *host;
                 let paired = view.hosts.get(id).is_some_and(|h| h.paired());
                 modal(ctx, "confirm-remove", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, trf("Remove {}?", &[&name]));
                     let body = if paired {
                         tr(
@@ -556,8 +632,8 @@ impl Launcher {
                 let shown: &str = if name.is_empty() { tr("the PC") } else { &name };
                 let title = trf("Pair with {}", &[&shown]);
                 modal(ctx, "confirm-link", |ui| {
-                    pairing_panel::fit_width(ui, 440.0);
-                    name_dialog(ui.heading(RichText::new(title).font(bold(text::TITLE))));
+                    fit_width(ui, 440.0);
+                    dialog_title(ui, title);
                     ui.add(
                         egui::Label::new(
                             RichText::new(trf("Address: {}", &[&link.shown_address()]))
@@ -565,7 +641,7 @@ impl Launcher {
                         )
                         .wrap(),
                     );
-                    pairing_panel::form_actions(ui, |ui| {
+                    dialog_buttons(ui, |ui| {
                         if pairing_panel::form_button(ui, tr("Pair"), Tone::Primary, may_pair)
                             .clicked()
                         {
@@ -601,7 +677,7 @@ impl Launcher {
                     .map_or(0, |d| d.as_secs());
                 let expired = link.expired(unix);
                 modal(ctx, "confirm-invite", |ui| {
-                    dialog_width(ui, 460.0);
+                    fit_width(ui, 460.0);
                     dialog_title(ui, trf("Join {} over the internet?", &[&shown]));
                     if expired {
                         ui.label(
@@ -649,12 +725,9 @@ impl Launcher {
             }
             Dialog::Inviting { name } => {
                 modal(ctx, "inviting", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, trf("Connecting to {} over the internet…", &[name]));
-                    ui.horizontal(|ui| {
-                        spinner(ui, 10.0);
-                        ui.label(tr("This can take up to a minute."));
-                    });
+                    waiting_row(ui, tr("This can take up to a minute."));
                     dialog_buttons(ui, |ui| {
                         // Hiding it leaves the attempt running: its answer comes as a message.
                         let button = quiet_button(ui, "Close");
@@ -671,7 +744,7 @@ impl Launcher {
             Dialog::ConfirmUnpair { host, name } => {
                 let id = *host;
                 modal(ctx, "confirm-unpair", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, trf("Unpair {}?", &[&name]));
                     ui.label(
                         RichText::new(tr("The PC drops this device and its saved library is forgotten. It stays in the list; pair again to stream."))
@@ -696,7 +769,7 @@ impl Launcher {
             Dialog::ConfirmLeave { to } => {
                 let to = *to;
                 modal(ctx, "confirm-leave", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, tr("Cancel the transfers?"));
                     ui.label(
                         RichText::new(tr(
@@ -722,7 +795,7 @@ impl Launcher {
             }
             Dialog::OpenPlay { game, pc, left } => {
                 modal(ctx, "open-play", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, game.as_str());
                     let line = if *left == 0 {
                         trf("Starting on {}", &[&pc])
@@ -745,7 +818,7 @@ impl Launcher {
             }
             Dialog::ConfirmExit => {
                 modal(ctx, "confirm-exit", |ui| {
-                    dialog_width(ui, if self.power.is_empty() { 440.0 } else { 640.0 });
+                    fit_width(ui, if self.power.is_empty() { 440.0 } else { 640.0 });
                     dialog_title(ui, tr("Close Nightjar?"));
                     dialog_buttons(ui, |ui| {
                         // Close Nightjar is the default, one press of A: with a controller it is the
@@ -780,7 +853,7 @@ impl Launcher {
             Dialog::ConfirmStreamReset if self.screen != Screen::Settings => close = true,
             Dialog::ConfirmStreamReset => {
                 modal(ctx, "confirm-stream-reset", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, tr("Reset stream settings?"));
                     ui.label(RichText::new(tr("This replaces custom resolution, frame rate, bitrate, codec, HDR, smoothness and picture quality settings. Console mode stays the same.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -802,7 +875,7 @@ impl Launcher {
             Dialog::ConfirmPreset(preset) => {
                 let preset = *preset;
                 modal(ctx, "confirm-preset", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, tr(preset_label(preset)));
                     ui.label(RichText::new(tr("This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -827,7 +900,7 @@ impl Launcher {
                 let offer = *offer;
                 let action = offer.action;
                 modal(ctx, "confirm-power", |ui| {
-                    dialog_width(ui, 440.0);
+                    fit_width(ui, 440.0);
                     dialog_title(ui, tr(action.question()));
                     dialog_buttons(ui, |ui| {
                         if primary_button(ui, action.label()).clicked() {
@@ -863,5 +936,33 @@ impl Launcher {
         }
         flow.focused |= focused;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_sheet_keeps_quit_destructive_and_rejects_stale_choices() {
+        let mut rows = vec![
+            GameAction::Play.row(false, false),
+            GameAction::End.row(false, false),
+        ];
+        let choice = touch_menu(1, "Game", &rows, |_, title, labels, cancel| {
+            assert_eq!(title, "Game");
+            assert_eq!(labels, &[(tr("Play"), false), (tr("Quit game"), true)]);
+            assert_eq!(cancel, tr("Cancel"));
+            Some(MenuOutcome::Chosen(1))
+        });
+        assert_eq!(choice, Some(MenuOutcome::Chosen(1)));
+        rows.pop();
+        let stale = touch_menu(1, "Game", &rows, |_, _, _, _| Some(MenuOutcome::Chosen(1)));
+        assert_eq!(stale, Some(MenuOutcome::Dismissed));
+        rows[0].blocked = Some("offline");
+        assert_eq!(
+            touch_menu(1, "Game", &rows, |_, _, _, _| unreachable!()),
+            None
+        );
     }
 }

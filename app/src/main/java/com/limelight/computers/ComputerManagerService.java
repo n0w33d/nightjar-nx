@@ -41,9 +41,11 @@ import com.limelight.nvstream.mdns.MdnsDiscoveryListener;
 import com.limelight.nvstream.wol.WakeRelayKeys;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.nvstream.wol.WakeTargetsPoll;
+import com.limelight.outside.GamesOutside;
 import com.limelight.preferences.AppQuitOnLeave;
 import com.limelight.preferences.AppStreamSettings;
 import com.limelight.preferences.AutoBitrateChoice;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.preferences.HostStreamProfile;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -546,10 +548,13 @@ public class ComputerManagerService extends Service {
         PinnedAddresses.set(this, computer.uuid, null);
         AppQuitOnLeave.forget(this, computer.uuid);
         AppStreamSettings.forget(this, computer.uuid);
+        ControllerMapLayers.forget(this, computer.uuid);
         AutoBitrateChoice.forget(this, computer.uuid);
+        getSharedPreferences("AdaptiveQuality", Context.MODE_PRIVATE).edit().remove(computer.uuid).apply();
         getSharedPreferences(AppView.HIDDEN_APPS_PREF_FILENAME, Context.MODE_PRIVATE).edit()
                 .remove(computer.uuid).remove(HiddenStore.Preferences.idsKey(computer.uuid)).apply();
         FrontendExportStore.forgetHost(this, computer.uuid);
+        GamesOutside.forgetHost(computer.uuid);
         CacheHelper.deleteCacheFile(getCacheDir(), "applist", computer.uuid);
         new DiskAssetLoader(this).deleteAssetsForComputer(computer.uuid);
         DiscoveryService.DiscoveryBinder discovery = discoveryBinder;
@@ -847,6 +852,15 @@ public class ComputerManagerService extends Service {
         }
     }
 
+    private ComputerDetails acceptPollSnapshot(Json.Obj snap) {
+        ComputerDetails details = snapshotToDetails(snap);
+        // A failed poll can still say ONLINE during retries. Only a reply can change shortcut access.
+        if (details.state == ComputerDetails.State.ONLINE && snap.optObject("server_info") != null) {
+            GamesOutside.hostAnswered(this, details);
+        }
+        return details;
+    }
+
     private void pumpHostEvents() {
         while (!destroyed) {
             long handle = hostManagerHandle;
@@ -855,8 +869,7 @@ public class ComputerManagerService extends Service {
             if (raw == null || destroyed) continue;
             try {
                 Json.Obj snap = Json.parseObject(raw);
-                ComputerDetails details = snapshotToDetails(snap);
-                if (details == null) continue;
+                ComputerDetails details = acceptPollSnapshot(snap);
                 noteAway(details);
                 RedactedLog.addComputerSecrets(details);
                 if (details.uuid != null && details.caps != null) HostCapabilityCache.save(this, details.uuid, details.caps);
@@ -1062,8 +1075,7 @@ public class ComputerManagerService extends Service {
         target.internetKey = snap.optBoolean("internet_key", false);
         target.ownWay = snap.optBoolean("own_way", false);
         // As last polled: a snapshot is also read on the main thread, where the network interfaces are not.
-        Away.Polled away = !applyReachState || target.uuid == null || target.state != ComputerDetails.State.OFFLINE
-                ? null : polledAway.get(target.uuid);
+        Away.Polled away = !applyReachState || target.uuid == null ? null : polledAway.get(target.uuid);
         (away != null ? away : Away.Polled.NOTHING).noteOn(target);
     }
 
@@ -1087,6 +1099,7 @@ public class ComputerManagerService extends Service {
                 .put("ipv6", fromTuple(d.ipv6Address))
                 .put("remote", fromTuple(d.remoteAddress))
                 .put("pinned", fromTuple(d.pinnedAddress));
+        if (d.typedWithoutPort) dto.put("no_port", true);
         if (internetPlay != null) dto.put("internet_play", internetPlay);
         if (d.serverCert != null) {
             try {

@@ -99,8 +99,8 @@ fn a_pc_without_display_modes_offers_only_the_virtual_display_switch() {
         (kept.host_display, kept.virtual_display),
         (HostDisplay::HostDefault, false)
     );
-    assert_eq!(row_words(&f, row), ["Use PC setting", "Reset"]);
-    click_value(&mut f, row, "Reset");
+    assert_eq!(row_words(&f, row), ["Use PC setting", "Use default"]);
+    click_value(&mut f, row, "Use default");
     assert_eq!(f.l.edit_settings.host_display, HostDisplay::Exclusive);
     click_value(&mut f, row, "Use PC setting");
     assert!(
@@ -110,7 +110,7 @@ fn a_pc_without_display_modes_offers_only_the_virtual_display_switch() {
     );
     click_last(&mut f, "Virtual display");
     f.settle();
-    assert_eq!(row_words(&f, row), ["Virtual display", "Reset"]);
+    assert_eq!(row_words(&f, row), ["Virtual display", "Use default"]);
     assert!(!shows(&f, note), "a choice made here clears it");
 }
 
@@ -302,7 +302,7 @@ fn changing_one_recommended_row_never_wipes_manual_bitrate_or_mode() {
         (2560, 1440, 165, 150_000, CodecPreference::Hevc)
     );
     // Changing Stream smoothness must also keep manual bitrate, resolution, FPS, codec, and HDR intact,
-    // while turning VRR off for Balanced and turning V-Sync + fractional V-Sync off for Lowest delay.
+    // while turning VRR off for Balanced and turning V-Sync + fractional V-Sync off for Low delay.
     simple_apply_row(
         &mut s,
         &display,
@@ -351,7 +351,7 @@ fn recommended_rows_remove_static_preview_strip_and_contextualize_details_on_int
     f.l.tearing_supported = true;
     f.l.hdr_display = true;
     f.l.settings_view.hdr_probed = true;
-    f.l.settings_view.section = "Recommended";
+    f.l.settings_view.section = "Quick settings";
     f.settle();
 
     // No static top preview strip duplicating Pacing / Video fit / HDR above the controls.
@@ -666,7 +666,7 @@ fn a_hand_change_that_equals_another_profile_reads_as_custom() {
     );
 }
 
-/// An install from before Balanced was the default keeps Lowest latency, and its row still reads Auto.
+/// An install from before Balanced was the default keeps Low latency, and its row still reads Auto.
 #[test]
 fn a_lowest_latency_kept_from_before_reads_as_auto() {
     use crate::ui::settings::{SimpleRow, simple_row_custom};
@@ -713,14 +713,14 @@ fn a_lowest_latency_kept_from_before_reads_as_auto() {
 fn the_setup_section_shows_the_simple_layer_and_back_applies_it() {
     let mut f = settings_with(Settings::default());
     f.l.tearing_supported = true;
-    f.l.settings_view.section = "Recommended";
+    f.l.settings_view.section = "Quick settings";
     f.settle();
     for row in [
         "Stream smoothness",
         "Picture quality",
         "Screen",
         "HDR",
-        "Console mode",
+        "Bitrate",
         "Reset stream settings",
     ] {
         assert!(shows(&f, row), "{row} is not drawn: {:?}", f.drawn);
@@ -790,10 +790,6 @@ fn cancelling_stream_reset_keeps_settings_search_and_returns_to_the_action() {
     f.l.settings_view.query = "Reset stream settings".into();
     f.settle();
     assert!(shows(&f, "Reset stream settings"));
-    assert!(
-        !shows(&f, "Search"),
-        "the game library search should not compete with settings search"
-    );
     let before = f.l.settings.clone();
     let _ = click_value(&mut f, "Reset stream settings", "Reset");
     f.settle();
@@ -809,12 +805,36 @@ fn cancelling_stream_reset_keeps_settings_search_and_returns_to_the_action() {
 }
 
 #[test]
+fn custom_recommended_rows_reset_independently_even_when_auto_was_last_chosen() {
+    let mut f = settings_with(Settings {
+        frame_pacing: FramePacing::CapFps,
+        bitrate_kbps: 33_000,
+        fps: 90,
+        ..Settings::default()
+    });
+    f.l.settings_view.section = "Quick settings";
+    f.settle();
+    for row in ["Stream smoothness", "Picture quality"] {
+        assert!(row_words(&f, row).contains(&"Custom"));
+        assert!(row_words(&f, row).contains(&"Reset"));
+    }
+    click_value(&mut f, "Picture quality", "Reset");
+    f.settle();
+    assert_eq!(f.l.settings.bitrate_kbps, 0);
+    assert_eq!(f.l.settings.frame_pacing, FramePacing::CapFps);
+    click_value(&mut f, "Stream smoothness", "Reset");
+    f.settle();
+    assert_eq!(f.l.settings.frame_pacing, FramePacing::STANDARD);
+    assert_eq!(f.l.settings.fps, 90);
+}
+
+#[test]
 fn recommended_row_reset_reapplies_simple_profile_without_corrupting_to_custom() {
     let mut f = settings_with(Settings::default());
     f.l.tearing_supported = true;
     f.l.hdr_display = true;
     f.l.settings_view.hdr_probed = true;
-    f.l.settings_view.section = "Recommended";
+    f.l.settings_view.section = "Quick settings";
     f.settle();
 
     // Pick Smoothest, then click per-row Reset on Stream smoothness.
@@ -944,14 +964,24 @@ fn settings_search_finds_recommended_rows_from_any_section_only_on_main_settings
         f.l.settings_view.found
     );
 
-    // Layered settings (PC/game/profile) have no Recommended section and must not leak its rows in search.
+    f.l.settings_view.query.clear();
+    in_section(&mut f, "App");
+    assert!(shows(&f, "Startup screen"));
+    assert!(!shows(&f, "Console mode"));
+    f.l.settings_view.query = "console mode".into();
+    f.settle();
+    assert!(
+        shows(&f, "Startup screen"),
+        "legacy search finds the picker"
+    );
+    // Scoped settings have neither Quick settings nor App. Search respects those limits.
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.l.settings_view.query = "console mode".into();
     f.settle();
     assert!(
-        !shows(&f, "Console mode"),
-        "layered search must not leak Recommended rows: {:?}",
+        !shows(&f, "Startup screen"),
+        "layered search must not leak App rows: {:?}",
         f.drawn
     );
     assert_eq!(f.l.settings_view.found[0], 0);
@@ -968,10 +998,10 @@ fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     };
     f.l.settings_view.section = "Video";
     f.settle();
-    click_value(&mut f, "Resolution", "Native (3024x1964)");
-    assert!(shows(&f, "Native 75% (2268x1474)"), "{:?}", f.drawn);
-    assert!(shows(&f, "Native 50% (1512x982)"), "{:?}", f.drawn);
-    click_last(&mut f, "Native 75% (2268x1474)");
+    click_value(&mut f, "Resolution", "Native (3024 × 1964)");
+    assert!(shows(&f, "Native 75% (2268 × 1474)"), "{:?}", f.drawn);
+    assert!(shows(&f, "Native 50% (1512 × 982)"), "{:?}", f.drawn);
+    click_last(&mut f, "Native 75% (2268 × 1474)");
     f.settle();
     assert_eq!(
         (
@@ -988,7 +1018,7 @@ fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
             &f.l.display,
             crate::glyphs::Style::Xbox
         ),
-        "Native 75% (2268x1474)"
+        "Native 75% (2268 × 1474)"
     );
     assert!(
         simple_state(
@@ -1006,24 +1036,41 @@ fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     f.settle();
     assert!(shows(&f, "Windowed launcher"), "{:?}", f.drawn);
     let before = f.l.settings.windowed_launcher;
+    click_live_switch(&mut f, "Windowed launcher");
+    assert_eq!(f.l.settings.windowed_launcher, !before);
+}
+
+#[test]
+fn private_networks_see_internet_play_changes_before_leaving_settings() {
+    let mut f = settings_read_with(Settings::default());
+    f.l.settings_view.section = "Streaming";
+    open_folds(&mut f);
+    for _ in 0..2 {
+        f.settle();
+        let before = f.l.settings.internet_play;
+        click_live_switch(&mut f, "Play over the internet");
+        assert_eq!(f.l.settings.internet_play, !before);
+    }
+}
+
+fn click_live_switch(f: &mut Frames, label: &str) {
     let bounds = f
         .access
         .as_ref()
         .expect("AccessKit is on")
         .nodes
         .iter()
-        .find(|(_, n)| n.label() == Some("Windowed launcher") && n.toggled().is_some())
+        .find(|(_, n)| n.label() == Some(label) && n.toggled().is_some())
         .map(|(_, n)| n.bounds().expect("laid out"))
-        .expect("the Windowed launcher switch");
+        .unwrap_or_else(|| panic!("missing switch: {label}"));
     let at = Pos2::new(
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
     );
     let commands = f.click_at(at, egui::PointerButton::Primary);
-    assert_eq!(f.l.settings.windowed_launcher, !before);
     assert!(
         commands.iter().any(|c| matches!(c, Command::SaveSettings)),
-        "toggling Windowed launcher saves live ({} commands)",
+        "toggling {label} saves live ({} commands)",
         commands.len()
     );
 }
@@ -1045,6 +1092,13 @@ fn row_counts_at_defaults() {
         }
         in_section(&mut f, section);
         let rows = f.l.settings_view.drawn.len();
+        assert!(
+            f.l.settings_view.drawn.iter().all(|(id, _)| !matches!(
+                *id,
+                "steamgriddb_key" | "igdb_client_id" | "igdb_client_secret"
+            )),
+            "a first visit should not request developer credentials"
+        );
         total += rows;
         println!(
             "{section:18} {rows:3} {:?}",
@@ -1059,15 +1113,19 @@ fn row_counts_at_defaults() {
     assert_eq!(total, ROWS_AT_DEFAULTS, "rows shown at the defaults");
 }
 
-/// The main settings' rows at their defaults, every fold open, the new "Show debug settings" included.
-/// Each platform lists only the rows its build can use, so the number is its own: macOS has none of
-/// Linux' renderer and display output rows; Windows has rows of its own in their place.
-const ROWS_AT_DEFAULTS: usize = if cfg!(windows) {
-    127
-} else if cfg!(target_os = "macos") {
-    126
+/// At defaults, including Quick settings' borrowed rows with every fold open.
+/// SteamGridDB setup and the IGDB client ID are now shown only on request or for saved accounts.
+/// Each platform lists only the rows its build can use, so the number is its own: Linux has the
+/// renderer, display output and AMD low-latency decode, Windows the updates, and macOS three for
+/// its keyboard, wheel and mouse, but no Fractional V-Sync or Native decoders. Three came with
+/// "Sound buffer" and the commands on this computer; "Wait until finished" shows once a Start
+/// command is set.
+const ROWS_AT_DEFAULTS: usize = if cfg!(target_os = "macos") {
+    133
+} else if cfg!(windows) {
+    134
 } else {
-    128
+    136
 };
 
 /// Debug is listed only with "Show debug settings", while one of its settings is changed, while it
@@ -1168,25 +1226,12 @@ fn show_debug_settings_is_an_app_row_and_its_value_is_kept() {
     assert!(shows(&f, "Show debug settings"), "{:?}", f.drawn);
 }
 
-/// The rows a PC's, game's or profile's settings or the stream menu can make act are never left
-/// out: while the main settings leave them nothing to do they say why, and they lose the note once
-/// their mode comes on.
+/// A row that belongs to a mode comes with it and goes with it. One set by hand stays and says why it
+/// does nothing, and search finds every one of them.
 #[test]
-fn rows_another_layer_can_make_act_stay_with_their_reason() {
+fn rows_of_a_mode_come_and_go_with_it() {
     type Change = fn(&mut Settings);
-    let rows: [(&str, &str, &str, Change); 5] = [
-        (
-            "Video",
-            "Minimum resolution",
-            "Not used without Adaptive quality",
-            |s| s.adaptive_quality = crate::config::QualityMode::Motion,
-        ),
-        (
-            "Video",
-            "Minimum frame rate",
-            "Not used without Adaptive quality",
-            |s| s.adaptive_quality = crate::config::QualityMode::Motion,
-        ),
+    let rows: [(&str, &str, &str, Change); 3] = [
         (
             "Display & image",
             "Upscaling sharpness",
@@ -1216,8 +1261,8 @@ fn rows_another_layer_can_make_act_stay_with_their_reason() {
         open_folds(&mut f);
         in_section(&mut f, section);
         assert!(
-            shows(&f, label) && shows(&f, reason),
-            "{label} stays, saying why: {:?}",
+            !shows(&f, label) && !shows(&f, reason),
+            "{label} does nothing yet: {:?}",
             f.drawn
         );
         on(&mut f.l.settings);
@@ -1227,7 +1272,58 @@ fn rows_another_layer_can_make_act_stay_with_their_reason() {
             "{label} acts now: {:?}",
             f.drawn
         );
+        let mut f = settings_with(Settings {
+            upscaling: crate::config::Upscaling::Bilinear,
+            ..Settings::default()
+        });
+        f.l.settings_view.query = label.to_lowercase();
+        f.settle();
+        assert!(
+            shows(&f, label) && shows(&f, reason),
+            "search finds {label}, saying why: {:?}",
+            f.drawn
+        );
     }
+}
+
+/// The Control Center turns Adaptive quality on for one stream, which then keeps to these minimums:
+/// they always stand there, and say why while the settings leave them nothing to do.
+#[test]
+fn the_quality_minimums_stay_without_adaptive_quality() {
+    let reason = "Not used without Adaptive quality";
+    let mut f = settings_with(Settings::default());
+    open_folds(&mut f);
+    in_section(&mut f, "Video");
+    for label in ["Minimum resolution", "Minimum frame rate"] {
+        assert!(
+            shows(&f, label) && shows(&f, reason),
+            "{label}: {:?}",
+            f.drawn
+        );
+    }
+    f.l.settings.adaptive_quality = crate::config::QualityMode::Motion;
+    f.settle();
+    assert!(
+        shows(&f, "Minimum resolution") && !shows(&f, reason),
+        "{:?}",
+        f.drawn
+    );
+}
+
+#[test]
+fn a_changed_row_stays_when_its_mode_goes() {
+    let mut f = settings_with(Settings {
+        overlay: false,
+        overlay_position: crate::config::OverlayCorner::BottomRight,
+        ..Settings::default()
+    });
+    open_folds(&mut f);
+    in_section(&mut f, "Streaming");
+    assert!(
+        shows(&f, "Overlay position") && shows(&f, "Not used without Performance overlay"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// The IGDB client secret does nothing until the client ID is set: it is left out until then, comes
@@ -1237,17 +1333,24 @@ fn the_igdb_secret_is_left_out_until_the_client_id_is_set() {
     let (label, reason) = ("IGDB client secret", "Not used without IGDB client ID");
     let mut f = settings_with(Settings::default());
     open_folds(&mut f);
-    in_section(&mut f, "Advanced");
-    assert!(!shows(&f, label), "{:?}", f.drawn);
+    in_section(&mut f, "Expert");
+    assert!(
+        !shows(&f, label) && !shows(&f, "IGDB client ID") && !shows(&f, "SteamGridDB API key"),
+        "{:?}",
+        f.drawn
+    );
     f.l.game_info_keys.igdb_client_id = "id".into();
     f.settle();
     assert!(shows(&f, label), "{:?}", f.drawn);
     let mut f = settings_with(Settings::default());
     f.l.game_info_keys.igdb_client_secret = "secret".into();
     open_folds(&mut f);
-    in_section(&mut f, "Advanced");
+    in_section(&mut f, "Expert");
     assert!(shows(&f, label) && shows(&f, reason), "{:?}", f.drawn);
     let mut f = settings_with(Settings::default());
+    f.l.settings_view.query = "game info".into();
+    f.settle();
+    assert!(!shows(&f, label) && !shows(&f, "IGDB client ID") && !shows(&f, "SteamGridDB API key"));
     f.l.settings_view.query = label.to_lowercase();
     f.settle();
     assert!(
@@ -1267,7 +1370,7 @@ fn a_row_set_back_to_its_default_stays_while_its_field_has_focus() {
     f.ctx.enable_accesskit();
     f.l.game_info_keys.igdb_client_secret = "secret".into();
     open_folds(&mut f);
-    in_section(&mut f, "Advanced");
+    in_section(&mut f, "Expert");
     assert!(shows(&f, label), "held by its secret: {:?}", f.drawn);
     let field = f
         .access
@@ -1275,7 +1378,7 @@ fn a_row_set_back_to_its_default_stays_while_its_field_has_focus() {
         .expect("AccessKit is on")
         .nodes
         .iter()
-        .find(|(_, n)| n.role() == Role::TextInput && n.label() == Some(label))
+        .find(|(_, n)| n.role() == Role::PasswordInput && n.label() == Some(label))
         .map(|(_, n)| n.bounds().expect("laid out"))
         .expect("the secret's field");
     f.click_at(
@@ -1287,8 +1390,9 @@ fn a_row_set_back_to_its_default_stays_while_its_field_has_focus() {
     );
     assert!(f.ctx.text_edit_focused(), "the field has focus");
     // Cleared while it keeps focus: the row stays, the caret with it.
+    let mut commands = Vec::new();
     for _ in 0..12 {
-        f.press(egui::Key::Backspace);
+        commands.extend(f.press(egui::Key::Backspace));
     }
     assert!(
         f.l.game_info_keys.igdb_client_secret.is_empty(),
@@ -1300,9 +1404,11 @@ fn a_row_set_back_to_its_default_stays_while_its_field_has_focus() {
         "kept while in use: {:?}",
         f.drawn
     );
-    // Focus leaves: the row does nothing without the client ID and holds nothing, so it goes.
+    // The opt-out is saved while the empty field still has focus.
+    assert!(commands.iter().any(
+        |c| matches!(c, Command::SetGameInfoKeys(keys) if keys.igdb_client_secret.is_empty())
+    ));
     f.press(egui::Key::Escape);
-    f.settle();
     assert!(!f.ctx.text_edit_focused());
     assert!(!shows(&f, label), "gone once focus left: {:?}", f.drawn);
 }

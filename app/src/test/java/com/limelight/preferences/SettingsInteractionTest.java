@@ -180,9 +180,11 @@ public class SettingsInteractionTest {
 
             // A bitrate the user picks stays, even when it equals the current size's default.
             for (int chosen : new int[] {45500, PreferenceConfiguration.getDefaultBitrate("1920x1080", "120")}) {
-                android.preference.Preference bitrate = fragment.findPreference(PreferenceConfiguration.BITRATE_PREF_STRING);
-                assertTrue(bitrate.getOnPreferenceChangeListener().onPreferenceChange(bitrate, chosen));
-                prefs.edit().putInt(PreferenceConfiguration.BITRATE_PREF_STRING, chosen).commit();
+                BitrateSeekBarPreference bitrate = (BitrateSeekBarPreference) fragment.findPreference(
+                        PreferenceConfiguration.BITRATE_PREF_STRING);
+                bitrate.onCreateDialogView().findViewWithTag(BitrateSeekBarPreference.Mode.MANUAL).performClick();
+                bitrate.acceptValue(chosen);
+                assertTrue(PreferenceConfiguration.isBitrateUserSet(prefs));
                 choose(fragment, PreferenceConfiguration.RESOLUTION_PREF_STRING, "1280x720");
                 choose(fragment, PreferenceConfiguration.FPS_PREF_STRING, "60");
                 assertEquals(chosen, prefs.getInt(PreferenceConfiguration.BITRATE_PREF_STRING, 0));
@@ -441,8 +443,13 @@ public class SettingsInteractionTest {
                     android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY));
             decor.layout(0, 0, 1920, 1080);
             android.view.ViewGroup content = screen.findViewById(android.R.id.content);
-            assertTrue("the TV margin is there", content.getPaddingLeft() > 0);
-            assertNotNull("the page has a flat neutral background", content.getBackground());
+            android.graphics.Rect head = new android.graphics.Rect();
+            android.view.View toolbar = screen.findViewById(R.id.host_profile_toolbar);
+            toolbar.getDrawingRect(head);
+            content.offsetDescendantRectToMyCoords(toolbar, head);
+            assertTrue("the TV margin is there", head.left + toolbar.getPaddingLeft() >= 2 * 48);
+            assertTrue("the page has a flat neutral background",
+                    screen.findViewById(R.id.glass_host).getBackground() instanceof android.graphics.drawable.ColorDrawable);
             assertFalse("no sky glow behind the page", content.getChildAt(0) instanceof com.limelight.ui.StageView);
 
             HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)

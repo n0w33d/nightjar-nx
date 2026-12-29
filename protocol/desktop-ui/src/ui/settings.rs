@@ -1,32 +1,38 @@
-//! Settings opens on Essentials, a view over the main controls from Video, Display, Controller and Audio.
-//! The list of sections sits beside the rows or above them on a narrow window. Each section shows its main rows first, as
+//! Settings opens on Quick settings, grouping everyday choices by what they change.
+//! The list of sections sits beside the rows; on a narrow window it comes first and leads to a page per
+//! section (`narrow`). Each section shows its main rows first, as
 //! Android's `settings_tiers.xml` lists them, then a "More settings" fold over the
 //! rest in their groups. A row shows its value; its one-line hint shows while the pointer is over
 //! it or focus is in it. A row that another setting or this device rules out is not drawn. A search
-//! finds rows in every section, folded or not. A PC's, game's or profile's settings show the same
+//! finds rows in every section, folded or not, and "Customized only" lists those changed from their
+//! defaults. A PC's, game's or profile's settings show the same
 //! rows, where an edit or Keep this value stores a choice for that layer.
 
 use super::*;
 use crate::config::FramePacing;
-use nightjar_policy::choices::{BackButton, LowerBitrate, Roaming, SystemKeys};
+use nightjar_policy::choices::{BackButton, BitrateMode, LowerBitrate, Roaming, SystemKeys};
 use nightjar_policy::controllers::Controllers;
 use nightjar_policy::open_play::StartScreen;
 use nightjar_policy::presets::{self, Preset};
+use nightjar_policy::settings_search::{self, Query};
 use nightjar_policy::simple_profile as simple;
 use nightjar_policy::stream_menu::{Hotkey, NO_TILE};
 
 mod essentials;
-use essentials::ESSENTIALS;
+mod shortcut_pages;
+use essentials::QUICK_SETTINGS;
+pub(super) use shortcut_pages::{RowAct, more_button};
 
 pub(super) const STREAM_RESET_LINK: &str = "stream-reset-link";
 pub(super) const COLOR_LUT_LINK: &str = "color-lut-link";
 pub(super) const CONNECTION_TEST_LINK: &str = "connection-test-link";
 pub(super) const PACE_TEST_LINK: &str = "pace-test-link";
+/// The field for the player's SteamGridDB key, which "Choose picture" leads to.
+pub(super) const COVER_KEY_LINK: &str = "cover-key-link";
 
-/// The settings sections in the order Android lists them (App only on the main settings). Recommended is
-/// the simple layer (SimpleProfile): three plain choices over the settings the other sections hold.
+/// Quick settings has its own simple choices and borrows rows from the full sections below.
 pub(super) const SETTINGS_SECTIONS: [&str; SECTION_COUNT] = [
-    en("Recommended"),
+    QUICK_SETTINGS,
     en("Video"),
     en("Display & image"),
     en("Controller"),
@@ -34,7 +40,7 @@ pub(super) const SETTINGS_SECTIONS: [&str; SECTION_COUNT] = [
     en("Audio"),
     en("Streaming"),
     en("App"),
-    en("Advanced"),
+    en("Expert"),
     en("Debug"),
 ];
 /// How many sections there are; Controller is the controller editor, every controller setting in one place.
@@ -44,7 +50,7 @@ pub(super) const SECTION_COUNT: usize = 10;
 /// other sections under them, as Android's overview does (`StreamSettings.RAIL_FOLDED`). A PC's,
 /// game's or profile's settings list every section they have: they are the detail already.
 pub(super) const RAIL_MAIN: [&str; 5] = [
-    en("Recommended"),
+    QUICK_SETTINGS,
     en("Controller"),
     en("Mouse & keyboard"),
     en("Audio"),
@@ -54,7 +60,7 @@ pub(super) const RAIL_MAIN: [&str; 5] = [
 /// Whether this section's entry sits behind "More settings" on the main settings. An Apple TV
 /// lists every section: a fold is one more stop for the remote, and its few sections fit.
 pub(super) fn rail_folded(section: &str) -> bool {
-    !cfg!(target_os = "tvos") && section != ESSENTIALS && !RAIL_MAIN.contains(&section)
+    !cfg!(target_os = "tvos") && !RAIL_MAIN.contains(&section)
 }
 
 /// Shared default [`Settings`] instance so per-frame settings rendering and diff checks never
@@ -98,18 +104,13 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[
         &["width", "height", "native_scale"],
         &["fps"],
-        &["bitrate_kbps"],
+        &["bitrate_kbps", "lower_bitrate"],
         &["hdr"],
         &["hdr_max_brightness"],
-        &["lower_bitrate"],
         &["mobile_bitrate_kbps"],
-        &["codec"],
-        &["hdr_format"],
-        &["prefer_yuv444"],
-        &["sdr_10bit"],
-        &["native_decoders"],
         &["frame_warp"],
         &["motion_cover"],
+        &["frame_generation"],
         &["adaptive_quality"],
         &["quality_min_short_edge"],
         &["quality_min_fps"],
@@ -123,6 +124,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["stream_orientation"],
         &["safe_area_fit"],
         &["flip_screen"],
+        &["external_display"],
         &["vrr", "vrr_tear_free"],
         &["frame_pacing"],
         &["vsync"],
@@ -136,12 +138,23 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["virtual_display_scale"],
         &["virtual_display_dpi"],
     ],
-    // Controller, the controller editor: its main rows, then Controllers, Stream menu and USB.
+    // Controller, the controller editor: its main rows, then Controller
+    // shortcuts, Controllers, Control Center and USB.
     &[
         &["controllers", "multi_controller"],
-        &["deadzone"],
-        &["trigger_deadzone"],
+        &["siri_remote_pointer"],
         &["disable_rumble", "rumble_feel"],
+        &["gamepad_menu_combo"],
+        &["guide_hold_ms"],
+        &["back_opens_menu", "back_as_guide"],
+        &["gamepad_quit_combo"],
+        &["controller_mouse"],
+        &["analog_scrolling"],
+        &["mouse_fixed_step"],
+        &["mouse_emulation_sensitivity"],
+        &["gamepad_radial_wheel"],
+        &["radial_wheel_slots"],
+        &["stream_menu_buttons"],
         &["show_onscreen_controls"],
         &["osc_auto_hide"],
         &["osc_only_l3_r3"],
@@ -152,25 +165,19 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["device_haptics_fallback"],
         &["gamepad_motion_fallback"],
         &["emulated_controller"],
+        &["deadzone"],
         &["stick_outer_deadzone"],
+        &["trigger_deadzone"],
         &["controller_motion"],
+        &["gyro_button"],
         &["swap_face_buttons"],
-        &["gamepad_quit_combo"],
-        &["controller_mouse"],
-        &["analog_scrolling"],
-        &["mouse_fixed_step"],
-        &["mouse_emulation_sensitivity"],
-        &["gamepad_radial_wheel"],
         &["gamepad_touchpad_as_mouse"],
         &["background_controllers"],
         &["disable_ui_gamepad"],
-        &["gamepad_menu_combo"],
         &["control_center_scale"],
-        &["guide_hold_ms"],
-        &["back_opens_menu", "back_as_guide"],
-        &["stream_menu_buttons"],
         &["controller_audio"],
         &["usb_forwarding"],
+        &["usb_auto_forwarding"],
     ],
     // Mouse & keyboard: pointer, touchpad and keyboard rows.
     &[
@@ -179,19 +186,26 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["four_finger_tap"],
         &["pinch_to_zoom"],
         &["mouse_mode"],
+        &["right_drag_camera"],
         &["pointer_region_lock"],
         &["mouse_speed"],
         &["mouse_nav_buttons"],
-        &["native_touchpad"],
+        &["native_touchpad", "exclusive_trackpad"],
         &["keyboard_follows_text_fields"],
         &["clipboard_sync"],
         &["capture_system_keys", "system_keys_fullscreen_only"],
         &["right_alt_as_meta"],
         &["work_shortcut_mode"],
+        &["pc_keyboard_function_keys"],
+        &["pc_keyboard_number_row"],
+        &["pc_keyboard_navigation_keys"],
         &["swap_macos_modifiers"],
+        &["shift_wheel_vertical"],
+        &["raw_mouse"],
     ],
     &[
         &["audio"],
+        &["spatial_sound"],
         &["play_audio_on_host"],
         &["microphone"],
         &["mic_input_device"],
@@ -208,11 +222,13 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["mute_audio"],
         &["mute_on_focus_loss"],
         &["audio_passthrough"],
+        &["sound_buffer"],
     ],
     &[
         &["overlay", "overlay_mode"],
-        &["overlay_position"],
-        &["overlay_opacity"],
+        &["client_command_start"],
+        &["client_command_end"],
+        &["client_command_wait"],
         &["auto_reconnect"],
         &["client_roaming", "roaming_metered"],
         &["network_grace_ms"],
@@ -221,6 +237,10 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["internet_play"],
         &["wake_on_lan"],
         &["hide_connection_warnings"],
+        &["stream_tips"],
+        &["overlay_position"],
+        &["overlay_size"],
+        &["overlay_panel_opacity"],
         &["compact_overlay_device_info"],
         &["floating_stream_button"],
         &["dual_screen"],
@@ -239,6 +259,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["minimize_to_tray"],
         &["home_card_size"],
         &["home_artwork"],
+        &["games_outside"],
         &["duo_rail_right"],
         &["show_debug_settings"],
         &["ui_zoom"],
@@ -246,15 +267,21 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["reduce_motion"],
     ],
     &[
+        &["codec"],
         &["graphics_card"],
         &["renderer"],
+        &["hdr_format"],
+        &["prefer_yuv444"],
+        &["sdr_10bit"],
+        &["native_decoding"],
         &["display_output"],
+        &["amd_low_latency_decode"],
         &["steamos_dock_vrr_recovery"],
+        &["mcp_troubleshooting_enabled"],
         &["mcp_computer_use_enabled"],
         &["mcp_require_session_approval"],
         &["mcp_human_takeover_cooldown_ms"],
         &["mcp_max_actions_per_sec"],
-        &["mcp_spectator_virtual_display"],
     ],
     &[
         &["error_correction"],
@@ -307,30 +334,41 @@ pub(super) const CUSTOM_FPS: std::ops::RangeInclusive<u32> = 10..=500;
 pub(super) const MOBILE_BITRATES_KBPS: [u32; 8] =
     [0, 3_000, 5_000, 10_000, 15_000, 20_000, 30_000, 50_000];
 
-/// The page lays the section list beside the rows from this width on; below it, chips.
-const SIDE_LIST_FROM: f32 = 940.0;
+/// The page lays the section list beside the rows from this width on; below it, the list is a page of its own.
+const SIDE_LIST_FROM: f32 = 860.0;
 /// The section list's width; narrower on an Apple TV, whose 960 dp canvas keeps it beside the rows.
 const SIDE_LIST_W: f32 = if cfg!(target_os = "tvos") {
     208.0
 } else {
-    236.0
+    240.0
+};
+/// Between the section list and the rows.
+const SIDE_LIST_GAP: f32 = if cfg!(target_os = "tvos") {
+    space::XL
+} else {
+    56.0
 };
 /// The section list's inner margin: on an Apple TV room for the focus ring (6 out from an item)
 /// inside the list's edge.
-const SIDE_INSET: f32 = if cfg!(target_os = "tvos") { 12.0 } else { 6.0 };
+const SIDE_INSET: f32 = if cfg!(target_os = "tvos") { 12.0 } else { 0.0 };
 const SIDE_ITEM_H: f32 = if cfg!(target_os = "tvos") { 72.0 } else { 48.0 };
-/// The width a row's control column takes, as on the other settings pages.
-const CONTROL_W: f32 = 240.0;
 /// The PC list in a test's row.
 const TEST_PC_W: f32 = 150.0;
 
 mod advanced_sections;
+mod assist_card;
+mod bitrate;
 mod choices;
 pub(super) mod controller_section;
 mod controls_sections;
+mod finger_tap_rows;
 pub(in crate::ui) mod ios;
+mod narrow;
+mod private_networks;
 mod profiles;
+mod row;
 mod rows;
+mod scope;
 mod tv;
 mod video_sections;
 mod view;
@@ -353,14 +391,14 @@ use super::settings_previews::{self, Mark, Picture};
 pub(crate) use choices::closest_fullscreen_mode;
 #[cfg(test)]
 pub(super) use choices::vrr_choice_where;
-pub use choices::{DISPLAY_CHOICES, FullscreenMode, pick_display_choice};
+pub use choices::{DISPLAY_CHOICES, FullscreenMode, overlay_size_list, pick_display_choice};
 pub(super) use choices::{
-    Preview, VrrChoice, apply_preset, codec_name, display_choice, display_choice_name,
-    display_scale_gate, display_scale_name, emulated_controller_name, enhancement_name,
-    error_correction_name, fractional_vsync_applies, fractional_vsync_display_reason,
-    hdr_format_name, host_display_name, preset_current, preset_key, preset_label, preset_section,
-    preset_value, reset_to_defaults, set_vrr_choice, sharp_color, video_driver, vrr_choice,
-    vrr_tear_free_applies,
+    Preview, VrrChoice, apply_preset, codec_name, controller_source, display_choice,
+    display_choice_name, display_scale_gate, display_scale_name, emulated_controller_name,
+    enhancement_name, error_correction_name, fractional_vsync_applies,
+    fractional_vsync_display_reason, hdr_format_name, host_display_name, overlay_size_name,
+    preset_current, preset_key, preset_label, preset_section, preset_value, reset_to_defaults,
+    set_vrr_choice, sharp_color, video_driver, vrr_choice, vrr_tear_free_applies,
 };
 #[cfg(test)]
 pub(super) use rows::{
@@ -370,6 +408,7 @@ pub(super) use rows::{
     Rows, VIBRATION_CHOICES, network_test_pc, set_start_screen, set_vibration_choice, start_screen,
     test_pcs, value_text_for, vibration_choice, vibration_name,
 };
+pub(in crate::ui) use tv::starts_games;
 pub use tv::{decoder_falling_behind_warning, fall_behind_warning, stream_may_fall_behind};
 pub(super) use view::SettingsView;
 pub(crate) use view::{
@@ -379,31 +418,66 @@ pub(crate) use view::{
 pub(super) use widgets::setting_row;
 
 use choices::{
-    EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED, back_button_name, controllers_name,
-    decoder_name, emulated_controller_matches, enhancement_choice, lower_bitrate_name, mouse_name,
-    no_results, offers_extended_emulated_controllers, picked_keys, roaming_name, scrolling_name,
-    sharp_color_name, short_edge_name, system_keys_name, unused_with, video_position_name,
+    EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED, NoResults, back_button_name,
+    controllers_name, decoder_name, emulated_controller_matches, enhancement_choice,
+    lower_bitrate_name, mouse_name, no_results, not_used_with, nothing_customized,
+    offers_extended_emulated_controllers, picked_keys, roaming_name, scrolling_name,
+    sharp_color_name, short_edge_name, system_keys_name, trackpad_name, video_position_name,
     vrr_choice_name, window_name,
 };
+use frame::Form;
+use row::{LayerState, PreviewSlot, settings_row};
 use rows::{
-    audio_name, drawable_language_name, guide_hold_name, menu_combo_name, mobile_bitrate_name,
-    network_grace_name, offline, reduce_motion_name, start_screen_name, stream_menu_button,
-    test_pc_choice,
+    audio_name, drawable_language_name, guide_hold_name, gyro_button_name, menu_combo_name,
+    mobile_bitrate_name, network_grace_name, offline, reduce_motion_name, start_screen_name,
+    stream_menu_button, test_pc_choice,
 };
 #[cfg(test)]
 use rows::{stream_menu_button_choice, stream_menu_button_name};
-use view::{found, search_id, search_words, section_index, simple_picture_name};
+use view::{search_id, section_index, simple_picture_name};
 pub(in crate::ui) use view::{simple_hdr_name, simple_smoothness_name};
 #[cfg(test)]
 use widgets::banner;
-use widgets::{Badge, KEYS_IN_HAND, notice, section_chip, section_chip_with};
+use widgets::{ListPlace, notice, section_chip};
+
+/// A title's line in the page heads' type, a little smaller where `width` is short of it.
+fn title_line(ui: &Ui, words: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+    let wanted = chrome::measure(ui, words, bold(text::LARGE_TITLE));
+    let size = (text::LARGE_TITLE * width / wanted.max(1.0)).clamp(text::TITLE, text::LARGE_TITLE);
+    let format = egui::TextFormat {
+        font_id: bold(size),
+        color: *ON_SURFACE,
+        extra_letter_spacing: design_tokens::TYPE_LARGE_TITLE_TRACK,
+        line_height: Some(design_tokens::TYPE_LARGE_TITLE_LINE),
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::single_section(words.to_owned(), format);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+/// A page's title, for a screen reader too, at most `width` wide.
+fn heading(ui: &mut Ui, words: &str, width: f32) {
+    let title = title_line(ui, words, width);
+    let (rect, _) = ui.allocate_exact_size(title.size(), Sense::hover());
+    // A page can have two: the header's over a section's, or a search's under the page's.
+    let said = ui.interact(rect, Id::unique(("page-title", words)), Sense::hover());
+    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, words));
+    ui.painter().galley(rect.min, title, *ON_SURFACE);
+}
 
 /// Borrowed state passed into the section-drawing submodules of [`Launcher::settings_rows`].
 pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) display: Display,
     pub(super) screen_keyboard: bool,
+    /// The system keeps three- and four-finger touches for itself (Windows 11's own gestures).
+    pub(super) taps_kept: bool,
     pub(super) wayland: bool,
     pub(super) layered: bool,
+    /// The live overlay follows the launcher's zoom even in a scoped editor.
+    pub(super) ui_zoom: u32,
+    /// The controller remaps of the PC or game the page is for.
+    pub(super) layers: &'a crate::controller_layers::MappingLayers,
     pub(super) open: &'static str,
     pub(super) vrr_offered: bool,
     pub(super) vrr_capable: bool,
@@ -418,9 +492,12 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) confirm_reset: &'a mut bool,
     pub(super) test_pc: &'a mut Option<u64>,
     pub(super) game_info_keys: &'a mut nightjar_policy::game_info::job::Keys,
+    pub(super) show_steamgriddb: bool,
+    pub(super) show_igdb: bool,
     pub(super) links: &'a mut Vec<(&'static str, Response)>,
     pub(super) reset_all: bool,
     pub(super) reset_stream: bool,
+    pub(super) controller_test: &'a mut controller_studio::ControllerTest,
     pub(super) open_controllers: Option<bool>,
     pub(super) open_help: bool,
     /// Settings' Restart now, after a change to or from a Mac's Own Space.
@@ -446,6 +523,7 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) sign_in: Option<bool>,
     pub(super) wake_relay: &'a WakeRelayView,
     pub(super) mcp_bridge_status: &'a McpBridgeStatus,
+    pub(super) assist: &'a AssistView,
     pub(super) pad_rumble_support: &'a std::collections::BTreeMap<String, bool>,
     pub(super) update_status: &'a UpdateCheckStatus,
     pub(super) screen: Screen,
@@ -480,9 +558,20 @@ impl Launcher {
         commands.push(Command::SaveSettings);
     }
 
-    /// Escape or B dismisses one layer at a time: an inline confirmation, the search field,
-    /// then its results. True when the page stays.
+    /// Escape or B dismisses one layer at a time: the menu of who the settings are for, an inline
+    /// confirmation, the search field, its results, "Customized only", then on a narrow window a section's page for the
+    /// list. True when the page stays.
     pub(super) fn escape_search(&mut self) -> bool {
+        // A row's "…" menu, whose button takes the focus back.
+        if let Some(menu) = self.settings_view.row_menu.take()
+            && matches!(
+                self.screen,
+                Screen::Profiles | Screen::Shortcuts | Screen::StreamHotkeys | Screen::Controllers
+            )
+        {
+            self.settings_view.row_menu_left = Some(menu);
+            return true;
+        }
         if !matches!(
             self.screen,
             Screen::Settings
@@ -493,6 +582,10 @@ impl Launcher {
             return false;
         }
         let view = &mut self.settings_view;
+        if std::mem::take(&mut view.scope_open) {
+            view.scope_refocus = true;
+            return true;
+        }
         if std::mem::take(&mut view.confirm_reset) {
             view.focus_reset = true;
             return true;
@@ -509,6 +602,21 @@ impl Launcher {
             view.to_top = true;
             return true;
         }
+        if view.customized_only {
+            view.set_customized_only(false);
+            view.focus_rows = true;
+            return true;
+        }
+        // A section that a game's page linked to leads back to that page.
+        if view.page_linked {
+            // Closed on the way out, so the main settings open on their list again.
+            (view.page_linked, view.page_open) = (false, false);
+            return false;
+        }
+        if view.stacked && view.page_open {
+            self.leave_section();
+            return true;
+        }
         false
     }
 
@@ -518,31 +626,32 @@ impl Launcher {
         view: &View<'_>,
         commands: &mut Vec<Command>,
     ) {
+        self.enter_scope(view);
         let layered = self.screen != Screen::Settings;
         // A profile editor has its own search. Back steps through Profiles and then restores
         // the search and focus in the main settings, even if a different setting was edited.
         if let Screen::ProfileSettings(id) = self.screen {
             if self.settings_view.profile_editor.is_none()
-                && self.settings_return == Screen::Profiles
+                && self.settings_return.screen == Screen::Profiles
             {
-                self.settings_view.profile_editor =
-                    Some((id, std::mem::take(&mut self.settings_view.query)));
+                self.settings_view.profile_editor = Some((
+                    id,
+                    std::mem::take(&mut self.settings_view.query),
+                    self.settings_view.customized_only,
+                ));
             }
         } else {
             self.settings_view.profile_editor = None;
         }
         // Debug only on request, while one of its settings is changed (here or in the layer being
-        // edited), while it is open (a link led there) or while a search looks everywhere.
+        // edited), while it is open (a link led there) or while the rows come from every section.
         let debug = self.settings_view.section == en("Debug")
-            || self.settings_view.searching()
+            || self.settings_view.listing()
             || debug_listed(&self.settings, layered.then_some(&self.edit_overrides));
-        let sections: Vec<&'static str> = (!layered)
-            .then_some(ESSENTIALS)
+        let sections: Vec<&'static str> = SETTINGS_SECTIONS
             .into_iter()
-            .chain(SETTINGS_SECTIONS)
             .filter(|s| {
-                !(layered && (*s == "App" || *s == "Recommended" || *s == "Advanced"))
-                    && (debug || *s != en("Debug"))
+                !(layered && (*s == "App" || *s == QUICK_SETTINGS)) && (debug || *s != en("Debug"))
             })
             .filter(|s| !(self.tv && tv::hides_section(s)))
             .collect();
@@ -562,11 +671,11 @@ impl Launcher {
                 .is_some_and(|last| last + 1 < ui.ctx().cumulative_frame_nr())
         {
             // A fresh tab visit starts at the defaults. Explicit links and Back keep their destination.
-            self.settings_view.open(ESSENTIALS);
-            self.settings_view.customize = false;
+            self.settings_view.open(QUICK_SETTINGS);
+            self.settings_view.page_open = false;
         }
         if !sections.contains(&self.settings_view.section) {
-            // A page opened anew starts on its first section: Essentials on the main settings, the
+            // A page opened anew starts on its first section: Quick settings on the main settings, the
             // few choices most people need, and Video on a PC's, game's or profile's.
             self.settings_view.section = sections[0];
         }
@@ -578,7 +687,13 @@ impl Launcher {
         if self.focus_screen && self.restore_key.is_none() {
             let view = &mut self.settings_view;
             view.query.clear();
+            view.set_customized_only(false);
             view.open_previews.clear();
+            view.scope_open = false;
+            // A PC's, game's or profile's settings start on the list where there is one, unless a game's
+            // page linked to the section.
+            view.page_linked &= view.focus_rows;
+            view.page_open &= !(layered && view.stacked) || view.page_linked;
             (view.confirm_reset, view.to_top) = (false, true);
             view.hdr_probed = false;
         }
@@ -589,6 +704,8 @@ impl Launcher {
         if matches!(self.dialog, Dialog::None)
             && ui.input(|i| i.modifiers.command && i.key_pressed(Key::F))
         {
+            // The field is on the list.
+            self.settings_view.page_open &= !self.settings_view.stacked;
             ui.memory_mut(|m| m.request_focus(search_id()));
         }
         // A changed search, typed or set, shows its results from the top, heading and all.
@@ -603,14 +720,19 @@ impl Launcher {
         } else {
             self.chrome_to_top()
         };
-        let open = self.settings_view.section;
+        let open = if self.settings_view.stacked && !self.settings_view.page_open {
+            "list"
+        } else {
+            self.settings_view.section
+        };
         self.page_scrolled = page_scroll(ui, ("settings", open), to_top, |ui| {
             self.settings_body(ui, view, &sections, layered, commands)
         });
     }
 
     /// What scrolls on a settings page. The side list stays in its place below the chrome while the
-    /// rows go by, for as long as the window has the room for all of it.
+    /// rows go by, for as long as the window has the room for all of it. On an open iPhone Duo it always
+    /// stays and scrolls by itself (`own_scroll`): each half of the screen follows the finger on it.
     fn settings_body(
         &mut self,
         ui: &mut Ui,
@@ -619,55 +741,51 @@ impl Launcher {
         layered: bool,
         commands: &mut Vec<Command>,
     ) {
-        self.header(ui, view, commands);
-        if layered {
-            self.layer_header(ui);
-        } else if self.settings_view.section != ESSENTIALS
-            && !self.settings_view.searching()
-            && let Some(profile) = self.active_profile().map(|p| p.name.clone())
-        {
-            let manage = notice(
-                ui,
-                &trf(
-                    "Streams on this network use the profile {}. The settings it changes win over the ones here.",
-                    &[&profile],
-                ),
-                en("Manage profiles"),
-            );
-            self.focus_item(&manage, "profiles-notice", false);
-            if manage.clicked() {
-                self.focused_key = Some("profiles-notice".into());
-                commands.push(Command::SaveSettings);
-                self.open(Screen::Profiles);
-                return;
-            }
+        let screen = self.screen;
+        // A page of one section, in place of the list, leads back to it instead.
+        let page_of = self.settings_view.stacked && self.settings_view.page_open;
+        let page_start = ui.available_rect_before_wrap().top();
+        if !page_of || self.settings_view.listing() {
+            self.header(ui, view, commands);
         }
-        // iPhone Duo open and held sideways has little height to give away to a search field and chips
-        // over the rows, and width enough for the list beside them.
-        let duo = safe_area::duo(ui.ctx()).is_some();
         let fold = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
-        // An Apple TV lists the sections down the side, as its own Settings does: a remote's Down
-        // then always goes into the rows, never along a wrapped run of chips.
+        // An Apple TV lists the sections down the side, as its own Settings does.
         let wide =
             cfg!(target_os = "tvos") || ui.available_width() >= SIDE_LIST_FROM || fold.is_some();
+        if self.settings_view.stacked == wide {
+            self.settings_view.stacked = !wide;
+            ui.ctx().request_repaint();
+        }
+        // A window made narrow keeps the page it shows.
+        self.settings_view.page_open |= wide;
+        // The Controller section's first row stands under a tall card: with the focus there the page would
+        // open scrolled, its way back out of sight. The focus waits at the top instead.
+        let land = layered
+            && self.focus_screen
+            && self.restore_key.is_none()
+            && self.settings_view.page_open
+            && self.settings_view.section == en("Controller");
+        if land {
+            (self.focus_screen, self.settings_view.focus_rows) = (false, false);
+        }
         let page = ui.available_rect_before_wrap();
         // The list's right edge and the rows' left one: there, the two sides of the fold.
         let (list_right, rows_left) = fold.map_or(
             (
                 page.left() + SIDE_LIST_W,
-                page.left() + SIDE_LIST_W + space::XL,
+                page.left() + SIDE_LIST_W + SIDE_LIST_GAP,
             ),
             |fold| (fold.min, fold.max),
         );
         let mut entries: Vec<(&'static str, Id)> = Vec::new();
         let mut side_bottom = page.top();
         let mut profiles = false;
-        // On a narrow window: the chips that stand for the sections.
-        let mut chips: Vec<Id> = Vec::new();
+        // On a narrow window the list and the rows of a search or "Customized only" stand alone.
+        let mut rows_shown = true;
         let rows_rect = if wide {
             let height_id = Id::unique("settings-side-height");
             let height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
-            let view_top = ui.clip_rect().top() + chrome::page_top(ui.ctx());
+            let view_top = ui.clip_rect().top() + frame::page_top(ui.ctx());
             let fits = height <= ui.clip_rect().bottom() - view_top;
             let top = if fits {
                 page.top().max(view_top)
@@ -678,172 +796,78 @@ impl Launcher {
                 Pos2::new(page.left(), top),
                 Pos2::new(list_right, page.bottom()),
             );
-            let mut side = ui.new_child(
-                UiBuilder::new()
-                    .id_salt("settings-sections")
-                    .max_rect(list)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            self.search_field(&mut side);
-            side.add_space(space::M);
-            (entries, profiles) = self.section_list(&mut side, sections, layered, commands);
-            let drawn = side.min_rect().height();
-            ui.data_mut(|d| d.insert_temp(height_id, drawn));
-            side_bottom = page.top() + drawn;
-            Rect::from_min_max(Pos2::new(rows_left, page.top()), page.max)
-        } else {
-            self.search_field(ui);
-            ui.add_space(space::S);
-            let size = if duo {
-                Size::DUO_CHIP
-            } else {
-                Size {
-                    height: 48.0,
-                    pad: 11.0,
-                    ..Size::CHIP
-                }
+            let mut add = |side: &mut Ui| {
+                self.settings_search(side);
+                self.customized_switch(side);
+                side.add_space(space::S);
+                self.section_list(side, sections, layered, ListPlace::Side, commands)
             };
-            let section_chips = |ui: &mut Ui| {
-                // The list's order on a wide window: the simple sections, More settings, then
-                // Profiles (a page of its own, not a section) and the sections of detail.
-                let searching = self.settings_view.searching();
-                let open = layered || self.settings_view.rail_open() || cfg!(target_os = "tvos");
-                let mut toggled = false;
-                let mut opened_at = None;
-                let mut current_at = None;
-                for folded in [false, true] {
-                    if folded && !layered {
-                        if !searching && !cfg!(target_os = "tvos") {
-                            let more = section_chip_with(
-                                ui,
-                                en("More settings"),
-                                false,
-                                Badge::None,
-                                Some(open),
-                                size,
-                            );
-                            more.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::Role::Button,
-                                    true,
-                                    open,
-                                    tr("More settings"),
-                                )
-                            });
-                            self.focus_item(&more, "rail-more", false);
-                            chips.push(more.id);
-                            toggled = more.clicked();
-                            opened_at = (toggled && !open).then_some(more.rect.left());
-                        }
-                        if open {
-                            let chip = section_chip(ui, en("Profiles"), false, size);
-                            self.focus_item(&chip, "profiles-link", false);
-                            chips.push(chip.id);
-                            profiles = chip.clicked();
-                        }
-                    }
-                    for name in sections.iter().filter(|s| {
-                        if layered {
-                            !folded
-                        } else {
-                            rail_folded(s) == folded
-                        }
-                    }) {
-                        if folded && !open {
-                            break;
-                        }
-                        let at = section_index(name);
-                        let badge = if *name == ESSENTIALS {
-                            Badge::None
-                        } else if searching {
-                            Badge::Found(self.settings_view.found[at])
-                        } else if layered {
-                            Badge::Set(
-                                SECTION_KEYS[at]
-                                    .iter()
-                                    .filter(|keys| self.edit_overrides.has(keys))
-                                    .count(),
-                            )
-                        } else {
-                            Badge::None
-                        };
-                        let current = !searching && self.settings_view.section == *name;
-                        let chip = section_chip_with(ui, name, current, badge, None, size);
-                        if current {
-                            current_at = Some(chip.rect);
-                        }
-                        entries.push((*name, chip.id));
-                        chips.push(chip.id);
-                        if chip.clicked() {
-                            self.settings_view.open(name);
-                        }
-                    }
-                }
-                if toggled {
-                    self.toggle_more_settings(commands);
-                }
-                (opened_at, current_at)
-            };
-            if duo {
-                // One line that scrolls sideways: wrapped, the chips take two or three lines of a
-                // folded Duo's short screen.
-                let go_to = Id::unique("duo-section-chips-go-to");
-                let mut line = egui::ScrollArea::horizontal()
-                    .id_salt("duo-section-chips")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-                // Once the line has been drawn with its new chips: before, the place is past its
-                // end, and the line springs back.
-                match ui.data_mut(|d| d.remove_temp::<(f32, bool)>(go_to)) {
-                    Some((offset, true)) => line = line.horizontal_scroll_offset(offset),
-                    Some((offset, false)) => {
-                        ui.data_mut(|d| d.insert_temp(go_to, (offset, true)));
-                        ui.ctx().request_repaint();
-                    }
-                    None => {}
-                }
-                let line = line.show(ui, |ui| ui.horizontal(section_chips).inner);
-                scroll_right_fade(ui, &line);
-                // More settings adds its chips past the line's end, out of sight: it moves to the
-                // start, so they come into view beside it.
-                let (opened_at, current_at) = line.inner;
-                // Another section, or this one kept from the open phone's list: its chip comes into
-                // view, with the end of the one before it.
-                let seen = Id::unique("duo-section-chips-seen");
-                let now = (self.settings_view.section, ui.ctx().content_rect().width());
-                let new = current_at.is_some()
-                    && ui.data(|d| d.get_temp::<(&'static str, f32)>(seen)) != Some(now);
-                if new {
-                    ui.data_mut(|d| d.insert_temp(seen, now));
-                }
-                let hidden = current_at
-                    .filter(|r| {
-                        new && (r.left() < line.inner_rect.left()
-                            || r.right() > line.inner_rect.right() - 2.0 * space::XL)
-                    })
-                    .map(|r| r.left() - 2.0 * space::XL);
-                if let Some(left) = opened_at.or(hidden) {
-                    let end = (line.content_size.x - line.inner_rect.width()).max(0.0);
-                    let offset = line.state.clamped_offset().x + left - line.inner_rect.left();
-                    // More settings' new chips make the line longer than it is known to be yet.
-                    let offset = if opened_at.is_some() {
-                        offset
-                    } else {
-                        offset.clamp(0.0, end)
-                    };
-                    ui.data_mut(|d| d.insert_temp(go_to, (offset, false)));
-                    ui.ctx().request_repaint();
-                }
+            if fold.is_some() {
+                // It goes with the page's own name above it. Without one nothing moves it, not even the
+                // page pulled down past its top.
+                let named = page.top() > page_start + 0.5;
+                let top = if named {
+                    page.top().max(view_top)
+                } else {
+                    view_top
+                };
+                let list = list.with_min_y(top);
+                (entries, profiles) = narrow::own_scroll(ui, screen, list, add);
             } else {
-                ui.horizontal_wrapped(section_chips);
+                let mut side = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("settings-sections")
+                        .max_rect(list)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                (entries, profiles) = add(&mut side);
+                let drawn = side.min_rect().height();
+                ui.data_mut(|d| d.insert_temp(height_id, drawn));
+                side_bottom = page.top() + drawn;
             }
-            ui.add_space(space::S);
+            // A row wider than this parts a name from its control.
+            let right = if cfg!(target_os = "tvos") {
+                page.right()
+            } else {
+                page.right()
+                    .min(rows_left + design_tokens::LAYOUT_SETTINGS_MAX_WIDTH)
+            };
+            Rect::from_min_max(
+                Pos2::new(rows_left, page.top()),
+                Pos2::new(right, page.bottom()),
+            )
+        } else {
+            if self.settings_view.page_open && !self.settings_view.listing() {
+                self.section_way_back(ui, view, layered, commands);
+            } else {
+                (entries, profiles) = self.section_page(ui, view, sections, layered, commands);
+                rows_shown = self.settings_view.listing();
+            }
             let rest = ui.available_rect_before_wrap();
             Rect::from_min_max(rest.min, page.max)
         };
+        if self.screen != screen {
+            // The menu of who the settings are for led to Profiles, which takes the focus.
+            return;
+        }
         if profiles {
             self.focused_key = Some("profiles-link".into());
             commands.push(Command::SaveSettings);
             self.open(Screen::Profiles);
+            return;
+        }
+        if !rows_shown {
+            self.settings_view.drawn.clear();
+            self.settings_view.actions.clear();
+            // The page just chosen comes next frame; its rows take the focus then.
+            if !self.settings_view.page_open
+                && std::mem::take(&mut self.settings_view.focus_rows)
+                && let Some(&(_, entry)) = entries
+                    .iter()
+                    .find(|&&(name, _)| name == self.settings_view.section)
+            {
+                ui.memory_mut(|m| m.request_focus(entry));
+            }
             return;
         }
         let mut column = ui.new_child(
@@ -852,30 +876,33 @@ impl Launcher {
                 .max_rect(rows_rect)
                 .layout(Layout::top_down(Align::Min)),
         );
-        // A row grows for its help only where no pointer aims at the rows (`settings_row`).
         let keys = !matches!(self.input_source, crate::input_source::InputSource::None);
-        column.data_mut(|d| d.insert_temp(Id::unique(KEYS_IN_HAND), keys));
-        let screen = self.screen;
         let profile_result = !layered && self.profiles_match_search();
-        if self.section_title(&mut column, profile_result) {
+        let mut manage = self.section_title(&mut column, view, profile_result, commands);
+        if self.screen != screen {
+            // The menu of who the settings are for led to Profiles.
+            return;
+        }
+        if layered {
+            self.layer_header(&mut column);
+        } else if !self.settings_view.listing() {
+            manage |= self.active_profile_notice(&mut column);
+        }
+        if manage {
+            self.focused_key = Some("profiles-notice".into());
             commands.push(Command::SaveSettings);
             self.open(Screen::Profiles);
             return;
         }
         // Android's Presets, under the section's title and above the rows they change; a PC's,
-        // game's or profile's settings and a search have none.
-        if !layered && !self.settings_view.searching() && preset_section(self.settings_view.section)
-        {
+        // game's or profile's settings, a search and "Customized only" have none.
+        if !layered && !self.settings_view.listing() && preset_section(self.settings_view.section) {
             self.presets_row(&mut column);
             // A card of its own: the rows' group would otherwise join it.
             column.add_space(space::L);
         }
         let before = (layered && keys).then(|| self.edit_overrides.keys().count());
         self.settings_rows(&mut column, view, commands, profile_result);
-        if !layered && self.settings_view.section == ESSENTIALS && !self.settings_view.searching() {
-            self.customization(&mut column, view, commands);
-            column.add_space(space::XL);
-        }
         // The first override adds Clear all above the rows and the row's scope can wrap.
         // Follow the same control once the new layout has placed it, even if its id didn't change.
         if let Some(id) = self.settings_view.reveal_after_edit.take()
@@ -904,60 +931,16 @@ impl Launcher {
             {
                 ui.memory_mut(|m| m.request_focus(entry));
             }
-            self.left_to_sections(ui, rows_rect, &entries);
+            if land {
+                let entry = entries.iter().find(|&&(name, _)| name == en("Controller"));
+                let at = entry.map_or(Id::unique("back"), |&(_, entry)| entry);
+                ui.memory_mut(|m| m.request_focus(at));
+            }
+            self.keep_to_values(ui);
             if wide {
+                self.left_to_sections(ui, rows_rect, &entries);
                 self.right_to_rows(ui, &entries);
             }
-            if !wide {
-                self.chips_to_rows(ui, rows_rect, &chips, &entries);
-            }
-        }
-    }
-
-    /// On a narrow window the sections are chips above the rows, and egui's arrow search (a cone of
-    /// 45° either side) finds no row under a chip at the left, nor a chip over a row's control at
-    /// the right: Down stayed on the chip or skipped to a full-width row at the end, and Up went
-    /// past the chips to the search or the chrome. Down from a chip goes to the first row, and Up
-    /// from the rows that passed over the chips goes to the open section's chip.
-    fn chips_to_rows(&mut self, ui: &Ui, rows: Rect, chips: &[Id], entries: &[(&'static str, Id)]) {
-        if egui::Popup::is_any_open(ui.ctx()) {
-            self.settings_view.vertical_from = None;
-            return;
-        }
-        let focused = ui.memory(|m| m.focused());
-        let rect = |id: Id| ui.ctx().read_response(id).map(|r| r.rect);
-        if let Some((from, down)) = self.settings_view.vertical_from.take() {
-            let open = entries
-                .iter()
-                .find(|&&(name, _)| name == self.settings_view.section);
-            // Down from a chip goes on to another chip, or else to the first row: egui stays put or
-            // takes a full-width row further down (a section's "More … settings"), past the rest.
-            if down && focused.is_none_or(|id| id == from || !chips.contains(&id)) {
-                // The first row takes it next frame.
-                self.settings_view.focus_rows = true;
-                ui.ctx().request_repaint();
-            } else if !down
-                && let Some(&(_, entry)) = open
-                && focused.is_none_or(|id| {
-                    id != from
-                        && !chips.contains(&id)
-                        && rect(id).is_none_or(|r| !rows.contains(r.center()))
-                })
-            {
-                ui.memory_mut(|m| m.request_focus(entry));
-                ui.ctx().request_repaint();
-            }
-        }
-        let pressed = |key: Key| {
-            ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && !modifiers.any())))
-        };
-        let Some(id) = focused else { return };
-        if pressed(Key::ArrowDown) && chips.contains(&id) {
-            self.settings_view.vertical_from = Some((id, true));
-            ui.ctx().request_repaint();
-        } else if pressed(Key::ArrowUp) && rect(id).is_some_and(|r| rows.contains(r.center())) {
-            self.settings_view.vertical_from = Some((id, false));
-            ui.ctx().request_repaint();
         }
     }
 
@@ -1040,8 +1023,12 @@ impl Launcher {
                     measured[at] = 0.0;
                     return;
                 }
-                let chip =
-                    section_chip(ui, preset_label(preset), chosen == Some(preset), Size::CHIP);
+                let chip = section_chip(
+                    ui,
+                    preset_label(preset),
+                    chosen == Some(preset),
+                    Size::COMPACT,
+                );
                 name_for_readers(
                     ui,
                     &chip,
@@ -1117,8 +1104,38 @@ impl Launcher {
         }
     }
 
-    /// Left from a control in the rows goes to the open section's entry in the list (its chip
-    /// on a narrow window), never to whatever egui's nearest-widget search finds above, such as
+    /// Up and Down from a row's value go to the next row's value, not to the Reset or Keep beside it, which
+    /// can stand right under a wider value. From one of those they stay with them. egui moves the focus at
+    /// the end of the frame, so its move is corrected on the next one.
+    fn keep_to_values(&mut self, ui: &Ui) {
+        let view = &mut self.settings_view;
+        let from = view.vertical_from.take();
+        let Some(id) = ui.memory(|m| m.focused()) else {
+            return;
+        };
+        if egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
+        let beside = view.actions.iter().find(|(action, _)| *action == id);
+        if let (Some(from), Some(&(_, value))) = (from, beside)
+            && from != value
+        {
+            ui.memory_mut(|m| m.request_focus(value));
+            ui.ctx().request_repaint();
+            return;
+        }
+        let vertical = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: Key::ArrowDown | Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any())
+            })
+        });
+        if vertical && beside.is_none() {
+            view.vertical_from = Some(id);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Left from a control in the rows goes to the open section's entry in the list, never to whatever egui's nearest-widget search finds above, such as
     /// the header, another chip or another row's Reset. egui moves the focus at the end of the
     /// frame, so a move to anything outside the row it left is corrected on the next one: a
     /// control with another left of it in its row (its Reset) still goes there, and a slider or a
@@ -1159,79 +1176,106 @@ impl Launcher {
         }
     }
 
-    /// The open section's name over its presets and rows, or what a search found.
-    fn section_title(&mut self, ui: &mut Ui, profile_result: bool) -> bool {
-        let mut manage = None;
-        if self.settings_view.searching() {
-            let total: usize = self.settings_view.found.iter().sum();
-            let width = ui.available_width().min(SETTINGS_W);
-            let mut clear = false;
-            ui.allocate_ui(vec2(width, 0.0), |ui| {
-                ui.set_width(width);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()]))
-                            .font(semibold(text::SECTION))
-                            .color(PAPER),
-                    );
-                    if total > 0 || profile_result {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            clear = text_button(ui, "Clear search").clicked();
-                        });
-                    }
-                });
-            });
-            if clear {
+    /// While a profile is in use, the page says so: some of its settings win over these. True when
+    /// Manage profiles was chosen.
+    fn active_profile_notice(&mut self, ui: &mut Ui) -> bool {
+        let Some(name) = self.active_profile().map(|p| p.name.clone()) else {
+            return false;
+        };
+        let words = trf(
+            "Streams on this network use the profile {}. The settings it changes win over the ones here.",
+            &[&name],
+        );
+        let manage = notice(ui, &words, en("Manage profiles"));
+        self.focus_item(&manage, "profiles-notice", false);
+        manage.clicked()
+    }
+
+    /// The open section's name with the control that says who the settings are for, or what a search
+    /// found. True when the search's link to Profiles was chosen.
+    fn section_title(
+        &mut self,
+        ui: &mut Ui,
+        view: &View<'_>,
+        profile_result: bool,
+        commands: &mut Vec<Command>,
+    ) -> bool {
+        if !self.settings_view.searching() {
+            let words = if self.settings_view.customized_only {
+                tr("Customized settings")
+            } else {
+                tr(self.settings_view.section)
+            };
+            // The stacked global list already has the picker beside Settings.
+            // A Duo section puts Back in the rail, so it still needs its own picker.
+            let global_list = self.screen == Screen::Settings && self.settings_view.listing();
+            if self.settings_view.stacked && (global_list || safe_area::duo(ui.ctx()).is_none()) {
+                heading(ui, words, ui.available_width());
+                ui.add_space(space::S);
+            } else {
+                self.page_head(ui, view, words, commands);
+            }
+            return false;
+        }
+        let query = self.settings_view.query.trim().to_owned();
+        heading(
+            ui,
+            &trf("Results for “{}”", &[&query]),
+            ui.available_width().min(SETTINGS_W),
+        );
+        ui.add_space(space::S);
+        let total: usize = self.settings_view.found.iter().sum();
+        let mut manage = false;
+        ui.horizontal_wrapped(|ui| {
+            if (total > 0 || profile_result) && quiet_button(ui, "Clear search").clicked() {
                 self.settings_view.query.clear();
                 self.settings_view.to_top = true;
                 ui.memory_mut(|m| m.request_focus(search_id()));
-            } else if profile_result {
-                let link = button(
-                    ui,
-                    Some(Icon::Sliders),
-                    tr("Manage profiles"),
-                    Tone::Quiet,
-                    Size::CONTROL,
-                );
+            }
+            if profile_result {
+                let link = quiet_button(ui, "Manage profiles");
                 if std::mem::take(&mut self.settings_view.focus_rows) {
                     link.request_focus();
                 }
-                manage = Some(link);
+                self.focus_item(&link, "profiles-notice", false);
+                manage = link.clicked();
             }
-        } else {
-            let section = self.settings_view.section;
-            let size = if section == ESSENTIALS {
-                30.
-            } else if self.screen == Screen::Settings {
-                text::TITLE
-            } else {
-                text::SECTION
-            };
-            ui.label(
-                RichText::new(tr(section))
-                    .font(semibold(size))
-                    .color(ON_SURFACE),
-            );
-            if self.screen == Screen::Settings {
-                ui.label(
-                    RichText::new(tr("Applies to every PC and game unless overridden"))
-                        .font(regular(text::BODY))
-                        .color(ON_SURFACE_VARIANT),
-                );
-            }
-        }
-        ui.add_space(space::S);
-        if let Some(link) = manage {
-            self.focus_item(&link, "profiles-notice", false);
-            if link.clicked() {
-                self.focused_key = Some("profiles-notice".into());
-                return true;
-            }
-        }
-        false
+        });
+        manage
     }
 
-    /// The open section's rows, or every row the search finds.
+    /// A title with the control that says who the settings are for at its end, or under it where both
+    /// have no room beside each other.
+    fn page_head(
+        &mut self,
+        ui: &mut Ui,
+        view: &View<'_>,
+        words: &str,
+        commands: &mut Vec<Command>,
+    ) {
+        let width = ui.available_width().min(SETTINGS_W);
+        let title_w = title_line(ui, words, f32::MAX).size().x;
+        let room = width - title_w - space::L;
+        if room >= 160.0 {
+            ui.allocate_ui_with_layout(
+                vec2(width, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(vec2(width, CONTROL_HEIGHT));
+                    heading(ui, words, title_w + 1.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.scope_control(ui, view, room.min(360.0), commands);
+                    });
+                },
+            );
+        } else {
+            heading(ui, words, width);
+            self.scope_control(ui, view, width, commands);
+        }
+        ui.add_space(space::S);
+    }
+
+    /// The open section's rows, or every row the search finds or "Customized only" lists.
     fn settings_rows(
         &mut self,
         ui: &mut Ui,
@@ -1241,16 +1285,18 @@ impl Launcher {
     ) {
         let display = self.display;
         let (screen_keyboard, wayland) = (self.screen_keyboard, self.wayland);
+        let taps_kept = self.taps_kept;
         let layered = self.screen != Screen::Settings;
-        let searching = self.settings_view.searching();
+        let (searching, listing) = (self.settings_view.searching(), self.settings_view.listing());
         let open = self.settings_view.section;
         let mut links: Vec<(&str, Response)> = Vec::new();
+        let layers = self.edit_layers();
         let inherited = &self.inherited_settings;
         let overrides = &mut self.edit_overrides;
         let own = match self.screen {
             Screen::HostSettings(_) => en("For this PC"),
             Screen::ProfileSettings(_) => en("In this profile"),
-            _ => en("For this game"),
+            _ => en("Custom for this game"),
         };
         let style = crate::glyphs::Style::of(view.pads);
         // Coming back from a sub-page, the link that opened it takes focus instead.
@@ -1261,6 +1307,7 @@ impl Launcher {
         let focus_first = focus_first || self.settings_view.focus_rows;
         let mut rows = Rows {
             layer: layered.then_some((inherited, overrides)),
+            screen: self.screen,
             layer_id: Id::unique((
                 "settings-layer",
                 self.screen,
@@ -1268,12 +1315,22 @@ impl Launcher {
             )),
             display_modes: true,
             sources: &self.inherited_from,
+            commands_offered: self.client_commands
+                && !self.tv
+                && !self.ios
+                && !matches!(self.screen, Screen::ProfileSettings(_)),
             own,
-            words: search_words(&self.settings_view.query),
+            query: Query::new(&self.settings_view.query),
+            pass: 0,
+            hits: Vec::new(),
+            at: 0,
+            also: None,
             open,
             section: "",
             group: "",
             heading: None,
+            only: &[],
+            actions: Vec::new(),
             found: [0; SECTION_COUNT],
             shown: true,
             more: self.settings_view.more,
@@ -1301,8 +1358,12 @@ impl Launcher {
             preview_override: None,
             preview_matched: false,
             open_previews: &mut self.settings_view.open_previews,
+            customized: (self.settings_view.customized_only)
+                .then_some(&mut self.settings_view.customized_kept),
             tv: self.tv,
+            apple_tv: self.apple_tv,
             ios: self.ios,
+            touch_screen: self.touch_screen,
         };
         let screen = self.screen;
         // Variable refresh rate needs tearing on Windows and VRR capability on Linux: where the
@@ -1335,7 +1396,16 @@ impl Launcher {
         let (custom_size_on, custom_fps_on) = (&mut self.custom_size, &mut self.custom_fps);
         let confirm_reset = &mut self.settings_view.confirm_reset;
         let test_pc = &mut self.settings_view.test_pc;
+        let requested = |provider: &str| {
+            self.settings_view
+                .query
+                .split_whitespace()
+                .any(|w| w.eq_ignore_ascii_case(provider))
+        };
+        let show_steamgriddb = self.picture_waits.is_some() || requested("SteamGridDB");
+        let show_igdb = requested("IGDB");
         let game_info_keys = &mut self.game_info_keys;
+        let ui_zoom = self.settings.ui_zoom;
         let s = if layered {
             &mut self.edit_settings
         } else {
@@ -1345,17 +1415,22 @@ impl Launcher {
             before_window_mode,
             before_windowed_launcher,
             before_wake_relay,
+            before_internet_play,
             before_mcp_enabled,
+            before_troubleshooting,
             before_sharp_color,
         ) = (
             s.window_mode,
             s.windowed_launcher,
             s.wake_relay,
+            s.internet_play,
             s.mcp_computer_use_enabled,
+            s.mcp_troubleshooting_enabled,
             sharp_color(s),
         );
         let before_digest = (!self.settings_dirty).then(|| s.digest());
-        let (mut reset_all, mut clear_search) = (false, false);
+        let mut reset_all = false;
+        let mut instead = None;
         let reset_stream;
         // A page the rows open: Controller buttons (with the test on or off), Help, About, the
         // latency benchmark.
@@ -1387,8 +1462,11 @@ impl Launcher {
             let mut ctx = SectionsCtx {
                 display,
                 screen_keyboard,
+                taps_kept,
                 wayland,
                 layered,
+                ui_zoom,
+                layers: &layers,
                 open,
                 vrr_offered,
                 vrr_capable,
@@ -1403,9 +1481,12 @@ impl Launcher {
                 confirm_reset,
                 test_pc,
                 game_info_keys,
+                show_steamgriddb,
+                show_igdb,
                 links: &mut links,
                 reset_all,
                 reset_stream: false,
+                controller_test: &mut self.controller_test,
                 open_controllers,
                 open_help,
                 restart,
@@ -1435,14 +1516,39 @@ impl Launcher {
                 sign_in: self.sign_in,
                 wake_relay: &self.wake_relay,
                 mcp_bridge_status: &self.mcp_bridge_status,
+                assist: &self.assist,
                 pad_rumble_support: &self.pad_rumble_support,
                 update_status: &self.update_status,
                 screen,
                 style,
             };
-            video_sections::draw_video_sections(ui, view, s, &mut rows, &mut ctx);
-            controls_sections::draw_controls_sections(ui, view, commands, s, &mut rows, &mut ctx);
-            advanced_sections::draw_advanced_sections(ui, commands, s, &mut rows, &mut ctx);
+            // Browsing draws the rows once, the essential settings once for each of their passes, a
+            // search once for each rank it found, best first.
+            const ALL: &[&str] = &[];
+            let passes: Vec<(u8, &'static [&'static str])> = if searching {
+                (0..settings_search::RANKS)
+                    .map(|rank| (rank, ALL))
+                    .collect()
+            } else if rows.essentials() {
+                essentials::PASSES
+                    .iter()
+                    .map(|(_, only)| (0, *only))
+                    .collect()
+            } else {
+                vec![(0, ALL)]
+            };
+            for (rank, only) in passes {
+                if !rows.start_pass(rank) {
+                    continue;
+                }
+                rows.only = only;
+                video_sections::draw_video_sections(ui, view, s, &mut rows, &mut ctx);
+                controls_sections::draw_controls_sections(
+                    ui, view, commands, s, &mut rows, &mut ctx,
+                );
+                advanced_sections::draw_advanced_sections(ui, commands, s, &mut rows, &mut ctx);
+                rows.finish(ui);
+            }
             mobile_limit = ctx.mobile_limit;
             reset_all = ctx.reset_all;
             reset_stream = ctx.reset_stream;
@@ -1456,23 +1562,32 @@ impl Launcher {
             section_toast = ctx.toast.take();
             self.hdr_display = ctx.hdr_display;
             self.settings_view.hdr_probed = ctx.hdr_probed;
-            rows.finish(ui);
 
             if searching && !profile_result && rows.found.iter().sum::<usize>() == 0 {
-                clear_search = no_results(ui, self.settings_view.query.trim());
+                instead = no_results(ui, self.settings_view.query.trim());
+            } else if listing && !searching && rows.drawn.is_empty() {
+                nothing_customized(ui, layered);
             }
-            if open != ESSENTIALS || searching {
-                ui.add_space(space::XL);
-            }
+            ui.add_space(space::XL);
         }
-        if clear_search {
-            self.settings_view.query.clear();
-            self.settings_view.to_top = true;
-            ui.memory_mut(|m| m.request_focus(search_id()));
+        match instead {
+            Some(NoResults::Clear) => {
+                self.settings_view.query.clear();
+                self.settings_view.to_top = true;
+                ui.memory_mut(|m| m.request_focus(search_id()));
+            }
+            Some(NoResults::ConnectionTest) => jump_section = Some(en("Streaming")),
+            Some(NoResults::ControllerButtons) => open_controllers = Some(false),
+            Some(NoResults::Help) => open_help = true,
+            None => {}
         }
         if reset_all {
             *s = reset_to_defaults(s);
             (*custom_size_on, *custom_fps_on) = (None, None);
+            // The cap for mobile data is a row of the page too, though the profiles keep it.
+            if mobile_shown && !self.ios {
+                mobile_limit = 0;
+            }
             if self.sign_in == Some(true) {
                 commands.push(Command::SetSignIn(false));
             }
@@ -1480,14 +1595,15 @@ impl Launcher {
         if before_digest.is_some_and(|before| s.digest() != before) {
             self.settings_dirty = true;
         }
-        // The Window row moves the launcher's own window at once, as Fullscreen moves a stream's;
-        // the other rows wait for the page to close. A PC's, game's or profile's Window value is
-        // theirs alone and acts when it streams.
+        // Apply device-wide changes while the page is open. Private networks
+        // must see the Internet Play switch before the user chooses Add.
         if !layered
             && (s.window_mode != before_window_mode
                 || s.windowed_launcher != before_windowed_launcher
                 || s.wake_relay != before_wake_relay
-                || s.mcp_computer_use_enabled != before_mcp_enabled)
+                || s.internet_play != before_internet_play
+                || s.mcp_computer_use_enabled != before_mcp_enabled
+                || s.mcp_troubleshooting_enabled != before_troubleshooting)
         {
             commands.push(Command::SaveSettings);
         }
@@ -1501,13 +1617,14 @@ impl Launcher {
         }
         let toggled = rows.toggled;
         let found = rows.found;
-        let drawn = rows.drawn;
+        let (drawn, actions) = (rows.drawn, rows.actions);
         let focus_first = rows.focus_first;
-        if searching && found != self.settings_view.found {
+        if listing && found != self.settings_view.found {
             ui.ctx().request_repaint();
         }
         self.settings_view.found = found;
         self.settings_view.drawn = drawn;
+        self.settings_view.actions = actions;
         // Still waiting when no row was drawn to take it.
         self.settings_view.focus_rows &= focus_first;
         if let Some(at) = toggled {
@@ -1515,12 +1632,35 @@ impl Launcher {
             self.settings.settings_more_sections = self.settings_view.remembered_sections();
             commands.push(Command::SaveSettings);
         }
+        let link = open_controllers.map(|test| match test {
+            true => "controller-test-link",
+            false => "controllers-link",
+        });
+        let link = link.filter(|link| links.iter().any(|(key, _)| key == link));
         for (key, response) in links {
             self.focus_item(&response, key, false);
         }
         if let Some(test) = open_controllers {
-            self.controller_test = test;
-            commands.push(Command::ControllerSettings);
+            if test {
+                self.controller_test.start();
+            } else {
+                self.controller_test.finish();
+            }
+            // Back returns to the row, also when a pointer opened it and the focus was elsewhere.
+            if let Some(link) = link {
+                self.focused_key = Some(link.to_owned());
+            }
+            let scope = match self.screen {
+                Screen::HostSettings(id) => ControllerScope::Pc(id),
+                Screen::AppSettings(id) => ControllerScope::Game(id),
+                _ => ControllerScope::Main,
+            };
+            if scope == ControllerScope::Main {
+                commands.push(Command::ControllerSettings);
+            } else {
+                commands.extend(self.screen.save_command());
+                self.open_controllers(scope, view.pads);
+            }
         }
         if open_help {
             commands.push(Command::SaveSettings);
@@ -1556,7 +1696,7 @@ impl Launcher {
         }
     }
 
-    /// Use the current screen's capabilities, as a choice in the Recommended section would.
+    /// Use the current screen's capabilities, as a choice in Quick settings would.
     pub(super) fn reset_stream_settings(&mut self, commands: &mut Vec<Command>) {
         if self.screen != Screen::Settings {
             return;
@@ -1580,9 +1720,16 @@ impl Launcher {
         commands.push(Command::SaveSettings);
     }
 
-    /// Settings at one of its sections with the focus on its rows: a game's page opens the controller editor so.
+    /// Settings at one of its sections with the focus on its rows: leaving a stream for the controller editor opens it so.
     pub fn open_settings_section(&mut self, section: &'static str) {
         self.open_settings();
+        // The main settings' own section would come back in its place.
+        self.settings_view.from_layered = false;
+        self.show_settings_section(section);
+    }
+
+    /// The settings just opened, the main ones or a PC's or game's, at one of their sections with the focus on its rows.
+    pub(super) fn show_settings_section(&mut self, section: &'static str) {
         self.settings_view.open(section);
         self.settings_view.focus_rows = true;
     }

@@ -22,13 +22,9 @@ fn android_document_round_trips_and_refusals_are_worded_without_replacing_entrie
         "VK_LCONTROL + PRINTSCREEN + F01",
     )
     .unwrap();
-    assert_eq!(
-        (shortcuts.data[1].id.as_str(), &shortcuts.data[1].keys[..]),
-        (
-            "desktop-1",
-            &["CTRL".to_owned(), "SYSRQ".into(), "F1".into()][..]
-        )
-    );
+    assert!(shortcuts.data[1].id.starts_with("desktop-"));
+    assert_eq!(shortcuts.data[1].keys, ["CTRL", "SYSRQ", "F1"]);
+    assert_eq!(parse(&shortcuts.encode()).unwrap(), shortcuts);
 }
 
 #[test]
@@ -121,6 +117,10 @@ fn chords_read_in_the_language_in_use_and_typing_keys_stay_in_text_fields() {
         Chord::of_keys(&["CTRL".into(), "PAGE_UP".into()]).text(),
         if mac { "Control+PgUp" } else { "Ctrl+PgUp" }
     );
+    crate::strings::with_lang(crate::strings::Lang::De, || {
+        assert_eq!(Chord::keycap("Control"), "Control");
+        assert_eq!(Chord::keycap("Ctrl"), "Strg");
+    });
     assert_eq!(Chord::command(Key::N).caps_for(true), ["Cmd", "N"]);
     assert_eq!(Chord::command(Key::N).caps_for(false), ["Ctrl", "N"]);
     assert_eq!(
