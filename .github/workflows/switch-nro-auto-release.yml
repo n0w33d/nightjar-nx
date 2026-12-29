@@ -99,10 +99,9 @@ jobs:
 
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
 
-        # 3. Clone latest XorTroll/Plutonium + Switch MbedTLS-3.6 moonlight-common-c (+ optional moonlight-stream upstream)
+        # 3. Clone latest XorTroll/Plutonium + Switch MbedTLS-3.6 moonlight-common-c
         subprocess.run(["git","clone","--depth","1","https://github.com/XorTroll/Plutonium.git",f"{wk}/pu"], check=True)
         pu_sha = subprocess.check_output(["git","rev-parse","--short","HEAD"], cwd=f"{wk}/pu", text=True).strip()
-        subprocess.run(["git","clone","--depth","1","--recurse-submodules","https://github.com/moonlight-stream/moonlight-common-c.git",f"{wk}/mlc_up"], check=False)
         subprocess.run(["git","clone","--depth","1","https://github.com/antoinebou12/Artemis-Switch.git",f"{wk}/ts"], check=True)
         subprocess.run(["git","submodule","update","--init","--recursive","extern/moonlight-common-c"], cwd=f"{wk}/ts", check=True)
         shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc_sw"); shutil.rmtree(f"{wk}/ts")
@@ -115,6 +114,14 @@ jobs:
             nt = re.sub(r"if\s*\(\s*IMG_Init\(([^)]+)\)\s*!=\s*\1\s*\)","IMG_Init(IMG_INIT_PNG|IMG_INIT_JPG);if(false)",nt)
             if nt != t: open(p,"w",encoding="utf-8").write(nt)
 
+        # Normalize libnx 1-arg padInitializeBoth(mpads) & Plutonium CallForRender() in main.cpp
+        ah = open(f"{wk}/pu/Plutonium/include/pu/ui/ui_Application.hpp",errors="ignore").read()
+        mcpp = open(f"{wk}/app/main.cpp",encoding="utf-8",errors="ignore").read()
+        mcpp = mcpp.replace("padInitializeBoth(mpads,HidNpadIdType_No1,HidNpadIdType_Handheld)", "padInitializeBoth(mpads)")
+        if "CallForRender(" not in ah:
+          mcpp = mcpp.replace("this->CallForRender();", "")
+        open(f"{wk}/app/main.cpp","w",encoding="utf-8").write(mcpp)
+
         hx = f"#{org_r:02x}{org_g:02x}{org_b:02x}ff"
         for fn, nm, bg, cd, fc, ac in (
           ("nightjar_official.json","Nightjar Official","#0b0c10ff","#131620f5","#22293eff",hx),
@@ -125,6 +132,13 @@ jobs:
 
         mh = open(f"{wk}/pu/Plutonium/include/pu/ui/elm/elm_Menu.hpp",errors="ignore").read()
         mc = "ly->menu->SetItemsColor(njClr(g_t.cd));" if "SetItemsColor(" in mh else ""
+        lh = open(f"{wk}/mlc_sw/src/Limelight.h",errors="ignore").read()
+        svf = 1 if "supportedVideoFormats" in lh else 0
+        mot = 1 if "LiSendControllerMotionEvent" in lh else 0
+        open(f"{wk}/app/nj_gen.h","w").write(
+          f'#pragma once\n#define MBEDTLS_ALLOW_PRIVATE_ACCESS\n#ifndef SPECIAL_FLAG\n#define SPECIAL_FLAG 0x0400\n#endif\n'
+          f'#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MOTION {mot}\n#define NJ_MC {mc}\n'
+        )
 
         sh = "\n".join([
           "#!/bin/bash","set -e","export DEVKITPRO=/opt/devkitpro",
@@ -138,16 +152,15 @@ jobs:
           "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
           "cd /work/pu/Plutonium && make -j$(nproc) && PU_A=$(find /work/pu -name 'libpu*.a')",
           "cd /work/mlc_sw && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
-          "MLC_DIR=/work/mlc_sw",
-          "SVF=$(grep -q 'supportedVideoFormats' \"$MLC_DIR/src/Limelight.h\" && echo 1 || echo 0)",
-          "MOT=$(grep -q 'LiSendControllerMotionEvent' \"$MLC_DIR/src/Limelight.h\" && echo 1 || echo 0)",
-          f'printf "#pragma once\\n#define MBEDTLS_ALLOW_PRIVATE_ACCESS\\n#define padInitializeBoth(p,a,b) padInitialize(p,a,b)\\n#define NJ_VER \\"{ver}\\"\\n#define NJ_GH \\"{repo}\\"\\n#define NJ_HEX \\"{hx}\\"\\n#define NJ_SVF $SVF\\n#define NJ_MOTION $MOT\\n#define NJ_MC {mc}\\n" > /work/app/nj_gen.h',
-          "MLC=$(find \"$MLC_DIR/build\" -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
-          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I\"$MLC_DIR/src\" -I\"$MLC_DIR/enet/include\" main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+          "MLC=$(find /work/mlc_sw/build -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
+          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc_sw/src -I/work/mlc_sw/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
           f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
         ])
         open(f"{wk}/b.sh","w").write(sh); os.chmod(f"{wk}/b.sh",0o755)
-        subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], check=True)
+        proc = subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], capture_output=True, text=True)
+        if proc.returncode != 0:
+          print("=== DOCKER COMPILER ERROR TAIL ===\n" + proc.stdout[-3500:] + "\n" + proc.stderr[-3500:])
+          sys.exit(proc.returncode)
 
         nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
         if os.path.getsize(nro_s) < 65536: raise RuntimeError("NRO failed size check")
