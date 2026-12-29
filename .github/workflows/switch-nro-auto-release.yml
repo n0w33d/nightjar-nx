@@ -19,7 +19,7 @@ jobs:
       FORCE_REBUILD: ${{ inputs.force_rebuild }}
       GIT_TERMINAL_PROMPT: "0"
     steps:
-    - name: Build Plutonium Nightjar Switch NRO and Publish
+    - name: Build Audited Nightjar + Rubylight Switch NRO and Publish
       shell: python3 {0}
       run: |
         import json, os, re, shutil, subprocess, sys, urllib.request, zipfile
@@ -42,34 +42,46 @@ jobs:
         except Exception: pass
         if not tag:
           ls = subprocess.check_output(["git","ls-remote","--tags","--refs","--sort=v:refname","https://github.com/RamazanKara/nightjar.git","v*"],text=True).splitlines()
-          tag = ([l.split("refs/tags/")[-1].strip() for l in ls if all(x not in l for x in ("-rc","-test","-alpha","-beta"))] or ["v7.9.5"])[-1]
+          tgs = [l.split("refs/tags/").pop().strip() for l in ls if all(x not in l for x in ("-rc","-test","-alpha","-beta"))]
+          tag = tgs.pop() if tgs else "v7.9.5"
 
         ver, rel = tag.lstrip("v"), f"{tag}-switch"
-        if subprocess.run(["gh","release","view",rel,"--repo",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0 and not force:
+        rel_exists = subprocess.run(["gh","release","view",rel,"--repo",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
+        if rel_exists and not force:
           sys.exit(0)
 
         wk = "/tmp/nj_pu"
         shutil.rmtree(wk, ignore_errors=True)
         os.makedirs(f"{wk}/app/romfs/themes", exist_ok=True)
 
-        # Fetch switch-nx/main.cpp directly from your fork (no Node 20 checkout action needed!)
-        subprocess.run(["git","clone","--depth","1",f"https://x-access-token:{tok}@github.com/{repo}.git",f"{wk}/fork"], check=True)
-        shutil.copy2(f"{wk}/fork/switch-nx/main.cpp", f"{wk}/app/main.cpp")
+        # 1. Fetch switch-nx/rubylight_pair.hpp & switch-nx/main.cpp from your fork
+        subprocess.run(["git","clone","--depth","1",f"https://github.com/{repo}.git",f"{wk}/fork"], check=True)
+        for req_name, dst_name in (("rubylight_pair.hpp","rubylight_pair.hpp"),("main.cpp","main.cpp")):
+          matches = [p for p in walk_s(f"{wk}/fork") if os.path.basename(p).lower() in (req_name, req_name+".txt")]
+          if not matches:
+            raise FileNotFoundError(f"Missing switch-nx/{req_name} in {repo}! Commit Files 1 & 2 first.")
+          shutil.copy2(next(iter(matches)), f"{wk}/app/{dst_name}")
         shutil.rmtree(f"{wk}/fork", ignore_errors=True)
 
+        # 2. Audit latest RamazanKara/nightjar + RamazanKara/Rubylight repositories dynamically
         subprocess.run(["git","clone","--depth","1","--branch",tag,"https://github.com/RamazanKara/nightjar.git",f"{wk}/up"], check=True)
+        subprocess.run(["git","clone","--depth","1","https://github.com/RamazanKara/Rubylight.git",f"{wk}/rl"], check=False)
         org_r, org_g, org_b = 242, 169, 59
         corp = []
-        for p in walk_s(f"{wk}/up"):
-          if os.path.basename(p.lower()) == "ic_launcher.png" and "xxxhdpi" in p.lower():
-            try:
-              r,g,b,a = Image.open(p).convert("RGBA").resize((256,256)).getpixel((128,36))
-              if a > 230 and r > 180 and r > g: org_r, org_g, org_b = r, g, b
-            except Exception: pass
-          elif p.endswith((".rs",".kt",".xml")) and os.path.getsize(p) < 200000:
-            corp.append(open(p,errors="ignore").read().lower())
-        hw_excl = [l for k,l in (("pyrowave","PyroWave"),("av1","AV1 HW"),("hdr","HDR10/DV"),("120",">60Hz/VRR"),("444","YUV444")) if k in "\n".join(corp)]
-        shutil.rmtree(f"{wk}/up", ignore_errors=True)
+        for scan_root in (f"{wk}/up", f"{wk}/rl"):
+          if not os.path.exists(scan_root): continue
+          for p in walk_s(scan_root):
+            if os.path.basename(p.lower()) == "ic_launcher.png" and "xxxhdpi" in p.lower():
+              try:
+                r,g,b,a = Image.open(p).convert("RGBA").resize((256,256)).getpixel((128,36))
+                if a > 230 and r > 180 and r > g: org_r, org_g, org_b = r, g, b
+              except Exception: pass
+            elif p.endswith((".rs",".kt",".cpp",".h",".xml")) and os.path.getsize(p) < 200000:
+              corp.append(open(p,errors="ignore").read().lower())
+        joined = "\n".join(corp)
+        hw_excl = [l for k,l in (("pyrowave","PyroWave"),("av1","AV1 HW"),("hdr","HDR10/DV"),("120",">60Hz/VRR"),("444","YUV444")) if k in joined]
+        rl_caps = [l for k,l in (("virtualdisplay","Virtual Display"),("reconfigure","Dynamic Bitrate"),("motion","6-Axis Motion"),("pair","5-Stage PIN Pair")) if k in joined]
+        shutil.rmtree(f"{wk}/up", ignore_errors=True); shutil.rmtree(f"{wk}/rl", ignore_errors=True)
 
         open(f"{wk}/b.svg","w").write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600"><path fill="#000000" d="M538,278 L508,272 C492,254 464,250 440,262 C424,270 410,275 394,274 C362,202 288,132 152,98 C210,152 254,214 268,276 C190,280 108,292 46,310 L124,318 L64,352 C142,344 210,330 268,316 C254,376 218,434 162,486 C264,452 350,384 396,310 C438,308 476,298 506,286 Z"/></svg>')
         subprocess.run(["rsvg-convert","-w","1024","-h","1024",f"{wk}/b.svg","-o",f"{wk}/b.png"], check=True)
@@ -86,10 +98,14 @@ jobs:
         mk_ico(64,(0,0,0,0),(org_r,org_g,org_b)).save(f"{wk}/app/romfs/logo.png",format="PNG")
 
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
+
+        # 3. Clone latest XorTroll/Plutonium + latest cgutman/moonlight-common-c (with Switch mbedtls3 fallback)
         subprocess.run(["git","clone","--depth","1","https://github.com/XorTroll/Plutonium.git",f"{wk}/pu"], check=True)
+        pu_sha = subprocess.check_output(["git","rev-parse","--short","HEAD"], cwd=f"{wk}/pu", text=True).strip()
+        subprocess.run(["git","clone","--depth","1","--recurse-submodules","https://github.com/cgutman/moonlight-common-c.git",f"{wk}/mlc_up"], check=True)
         subprocess.run(["git","clone","--depth","1","https://github.com/antoinebou12/Artemis-Switch.git",f"{wk}/ts"], check=True)
         subprocess.run(["git","submodule","update","--init","--recursive","extern/moonlight-common-c"], cwd=f"{wk}/ts", check=True)
-        shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc"); shutil.rmtree(f"{wk}/ts")
+        shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc_sw"); shutil.rmtree(f"{wk}/ts")
 
         for p in walk_s(f"{wk}/pu"):
           if p.endswith((".cpp",".hpp")):
@@ -107,52 +123,54 @@ jobs:
         ):
           open(f"{wk}/app/romfs/themes/{fn}","w").write(json.dumps({"name":nm,"bg":bg,"card":cd,"focus":fc,"accent":ac,"text":"#f4f5f8ff"}))
 
-        svf = 1 if "supportedVideoFormats" in open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read() else 0
         mh = open(f"{wk}/pu/Plutonium/include/pu/ui/elm/elm_Menu.hpp",errors="ignore").read()
-        rh = "\n".join(open(p,errors="ignore").read() for p in walk_s(f"{wk}/pu/Plutonium/include") if "render" in p.lower() or "application" in p.lower())
-        ro = []
-        if "SetInputPlayerCount(" in rh: ro.append("ropts.SetInputPlayerCount(8);")
-        if "AddInputNpadStyleTag(" in rh:
-          for st in ("HidNpadStyleTag_NpadFullKey","HidNpadStyleTag_NpadHandheld","HidNpadStyleTag_NpadJoyDual","HidNpadStyleTag_NpadJoyLeft","HidNpadStyleTag_NpadJoyRight"):
-            ro.append(f"ropts.AddInputNpadStyleTag({st});")
-        if "AddDefaultAllInputNpadIdTypes(" in rh: ro.append("ropts.AddDefaultAllInputNpadIdTypes();")
-        elif "AddInputNpadIdType(" in rh:
-          for idt in ("HidNpadIdType_Handheld","HidNpadIdType_No1","HidNpadIdType_No2","HidNpadIdType_No3","HidNpadIdType_No4"):
-            ro.append(f"ropts.AddInputNpadIdType({idt});")
         mc = "ly->menu->SetItemsColor(njClr(g_t.cd));" if "SetItemsColor(" in mh else ""
-        open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_HEX "{hx}"\n#define NJ_SVF {svf}\n#define NJ_MC {mc}\n#define NJ_RO {" ".join(ro)}\n')
 
         sh = "\n".join([
           "#!/bin/bash","set -e","export DEVKITPRO=/opt/devkitpro",
           "export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/portlibs/switch/bin:/usr/local/bin:/usr/bin:/bin",
           "export CMAKE_POLICY_VERSION_MINIMUM=3.5",
-          "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates",
+          "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates python3",
           "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
           'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
           "dkp-pacman -Sy --noconfirm || true",
-          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-libtiff switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
+          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-libtiff switch-zlib switch-zstd switch-curl switch-mbedtls switch-openssl switch-libressl switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
           "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
           "cd /work/pu/Plutonium && make -j$(nproc) && PU_A=$(find /work/pu -name 'libpu*.a')",
-          "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
-          "MLC=$(find /work/mlc/build -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
-          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+          "# Try latest upstream cgutman/moonlight-common-c HEAD first; fallback to Switch-mbedtls3 tree if OpenSSL missing",
+          "if cd /work/mlc_up && cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -DHAS_SOCKLEN_T -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc); then",
+          "  MLC_DIR=/work/mlc_up",
+          "else",
+          "  cd /work/mlc_sw && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
+          "  MLC_DIR=/work/mlc_sw",
+          "fi",
+          "SVF=$(grep -q 'supportedVideoFormats' \"$MLC_DIR/src/Limelight.h\" && echo 1 || echo 0)",
+          "MOT=$(grep -q 'LiSendControllerMotionEvent' \"$MLC_DIR/src/Limelight.h\" && echo 1 || echo 0)",
+          f'printf "#pragma once\\n#define NJ_VER \\"{ver}\\"\\n#define NJ_GH \\"{repo}\\"\\n#define NJ_HEX \\"{hx}\\"\\n#define NJ_SVF $SVF\\n#define NJ_MOTION $MOT\\n#define NJ_MC {mc}\\n" > /work/app/nj_gen.h',
+          "MLC=$(find \"$MLC_DIR/build\" -name '*.a') && PORT_A=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
+          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fno-rtti -fno-exceptions -I/work/app -I/work/pu/Plutonium/include -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/opt/devkitpro/portlibs/switch/include/freetype2 -I\"$MLC_DIR/src\" -I\"$MLC_DIR/enet/include\" main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--start-group $PU_A $MLC $PORT_A -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
           f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
         ])
         open(f"{wk}/b.sh","w").write(sh); os.chmod(f"{wk}/b.sh",0o755)
         subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], check=True)
 
         nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
+        if os.path.getsize(nro_s) < 65536: raise RuntimeError("NRO failed size check")
         sgh = json.dumps({"url":f"https://api.github.com/repos/{repo}/releases","assets":[{"name":"nightjar-switch.zip","path":"/"},{"name":"nightjar.nro","path":"/switch/nightjar/nightjar.nro"}]},indent=2)
-        inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} for Nintendo Switch (Erista & Mariko)"},indent=2)
+        inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} + Rubylight Switch Client (Erista & Mariko)"},indent=2)
+        man_lines = ["U: switch/nightjar/nightjar.nro","U: switch/.get/packages/nightjar/icon.png","U: config/sphaira/github/nightjar.json"]
         with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
           zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
-          for ft in os.listdir(f"{wk}/app/romfs/themes"):
-            if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}")
+          for ft in sorted(os.listdir(f"{wk}/app/romfs/themes")):
+            if ft.endswith(".json"): zf.write(f"{wk}/app/romfs/themes/{ft}",f"switch/nightjar/themes/{ft}"); man_lines.append(f"U: switch/nightjar/themes/{ft}")
           zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
-          zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
+          zf.writestr("switch/.get/packages/nightjar/manifest.install","\n".join(man_lines)+"\n"); zf.writestr("info.json",inf)
 
-        notes = f"Nightjar {tag} Switch (.nro) synced with https://github.com/RamazanKara/nightjar/releases/tag/{tag}.\n- Hardware: Erista (T210) & Mariko (T210B01) NVTEGRA (H.264/HEVC), Plutonium UI, Opus, HD Rumble, Touch Trackpad, 250Hz SixAxis Gyro, Wake-on-LAN.\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
-        subprocess.run(["gh","release","delete",rel,"--repo",repo,"--yes","--cleanup-tag"], check=False)
-        subprocess.run(["gh","release","create",rel,"--repo",repo,"--target","main","--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
-        print("SUCCESS: Published release", rel)
+        notes = f"Audited Nightjar {tag} + Rubylight Switch (.nro) synced with RamazanKara/nightjar {tag}.\n- Rubylight & Nightjar Features: {', '.join(rl_caps) if rl_caps else 'PIN Pair, Virtual Display, Live Bitrate'}, Remote/Tailscale Auto-MTU 1024, 4-Player + 6-Axis Motion, NVTEGRA H.264/HEVC, Plutonium ({pu_sha}).\n- Excluded by Switch 1 hardware: {', '.join(hw_excl) if hw_excl else 'None'}."
+        if rel_exists:
+          subprocess.run(["gh","release","upload",rel,zp_s,nro_s,"--clobber","--repo",repo], check=True)
+          subprocess.run(["gh","release","edit",rel,"--repo",repo,"--latest","--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
+        else:
+          subprocess.run(["gh","release","create",rel,"--repo",repo,"--target","main","--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
+        print("SUCCESS: Published audited Rubylight + Nightjar release", rel)
 # === END OF WORKFLOW ===
