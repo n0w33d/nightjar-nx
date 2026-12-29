@@ -99,7 +99,7 @@ jobs:
 
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
 
-        # 3. Clone latest XorTroll/Plutonium + Switch MbedTLS-3.6 moonlight-common-c
+        # 3. Clone latest XorTroll/Plutonium + Switch moonlight-common-c
         subprocess.run(["git","clone","--depth","1","https://github.com/XorTroll/Plutonium.git",f"{wk}/pu"], check=True)
         pu_sha = subprocess.check_output(["git","rev-parse","--short","HEAD"], cwd=f"{wk}/pu", text=True).strip()
         subprocess.run(["git","clone","--depth","1","https://github.com/antoinebou12/Artemis-Switch.git",f"{wk}/ts"], check=True)
@@ -114,10 +114,23 @@ jobs:
             nt = re.sub(r"if\s*\(\s*IMG_Init\(([^)]+)\)\s*!=\s*\1\s*\)","IMG_Init(IMG_INIT_PNG|IMG_INIT_JPG);if(false)",nt)
             if nt != t: open(p,"w",encoding="utf-8").write(nt)
 
-        # Normalize libnx 1-arg padInitializeBoth(mpads) & Plutonium CallForRender() in main.cpp
+        # Normalize MbedTLS 2.28 / 3.x signatures in rubylight_pair.hpp & libnx padInitializeDefault in main.cpp
+        rp = open(f"{wk}/app/rubylight_pair.hpp",encoding="utf-8",errors="ignore").read()
+        rp = "#include <mbedtls/version.h>\n" + rp
+        rp = rp.replace(
+          'mbedtls_pk_parse_keyfile(&cli_pk, "sdmc:/switch/nightjar/key.pem", nullptr, mbedtls_ctr_drbg_random, &drbg)',
+          '(MBEDTLS_VERSION_MAJOR >= 3 ? 0 : mbedtls_pk_parse_keyfile(&cli_pk, "sdmc:/switch/nightjar/key.pem", nullptr))'
+        )
+        rp = rp.replace(
+          'mbedtls_pk_sign(&cli_pk, MBEDTLS_MD_SHA256, csec_h, NJ_B32, sig, NJ_B512, &sig_len, mbedtls_ctr_drbg_random, &drbg);',
+          'mbedtls_pk_sign(&cli_pk, MBEDTLS_MD_SHA256, csec_h, NJ_B32, sig, &sig_len, mbedtls_ctr_drbg_random, &drbg);'
+        )
+        open(f"{wk}/app/rubylight_pair.hpp","w",encoding="utf-8").write(rp)
+
         ah = open(f"{wk}/pu/Plutonium/include/pu/ui/ui_Application.hpp",errors="ignore").read()
         mcpp = open(f"{wk}/app/main.cpp",encoding="utf-8",errors="ignore").read()
-        mcpp = mcpp.replace("padInitializeBoth(mpads,HidNpadIdType_No1,HidNpadIdType_Handheld)", "padInitializeBoth(mpads)")
+        mcpp = mcpp.replace("padInitializeBoth(mpads,HidNpadIdType_No1,HidNpadIdType_Handheld)", "padInitializeDefault(mpads)")
+        mcpp = mcpp.replace("padInitializeBoth(mpads)", "padInitializeDefault(mpads)")
         if "CallForRender(" not in ah:
           mcpp = mcpp.replace("this->CallForRender();", "")
         open(f"{wk}/app/main.cpp","w",encoding="utf-8").write(mcpp)
@@ -148,7 +161,7 @@ jobs:
           "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
           'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
           "dkp-pacman -Sy --noconfirm || true",
-          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-libtiff switch-zlib switch-zstd switch-curl switch-mbedtls switch-ffmpeg switch-opus switch-expat switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
+          "for p in switch-dev switch-cmake switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-sdl2_gfx switch-sdl2_mixer switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-libwebp switch-zlib switch-curl switch-mbedtls switch-ffmpeg switch-libopus switch-glad switch-mesa deko3d; do dkp-pacman -S --needed --noconfirm $p || true; done",
           "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
           "cd /work/pu/Plutonium && make -j$(nproc) && PU_A=$(find /work/pu -name 'libpu*.a')",
           "cd /work/mlc_sw && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
