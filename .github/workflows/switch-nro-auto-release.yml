@@ -1,0 +1,150 @@
+name: Auto-Sync Upstream and Build Switch NRO
+on:
+  schedule:
+    - cron: '0 0 1 * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild even if release exists'
+        required: false
+        default: true
+        type: boolean
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      FORCE_REBUILD: ${{ inputs.force_rebuild }}
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+    - name: Build Borealis Moody-Ruby Nightjar + Rubylight NRO
+      shell: python3 {0}
+      run: |
+        import json, os, re, shutil, subprocess, sys, urllib.request, zipfile
+        subprocess.run(["sudo","apt-get","update","-qq"], check=True)
+        subprocess.run(["sudo","apt-get","install","-y","-qq","--no-install-recommends","git","librsvg2-bin","python3-pil","curl","openssl"], check=True)
+        from PIL import Image
+
+        def walk_s(b):
+          return sorted(os.path.join(r,f) for r,_,fs in os.walk(b,followlinks=False) if ".git" not in r for f in fs if not os.path.islink(os.path.join(r,f)))
+
+        repo, ev = os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_EVENT_NAME","workflow_dispatch")
+        force = False if ev == "schedule" else (os.environ.get("FORCE_REBUILD","true").strip().lower() != "false")
+        tok = os.environ.get("GH_TOKEN","")
+        hd = {"User-Agent":"nj-nx","Accept":"application/vnd.github+json"}
+        if tok: hd["Authorization"] = f"Bearer {tok}"
+
+        tag = ""
+        try:
+          tag = (json.loads(urllib.request.urlopen(urllib.request.Request("https://api.github.com/repos/RamazanKara/nightjar/releases/latest",headers=hd),timeout=20).read().decode()).get("tag_name") or "").strip()
+        except Exception: pass
+        if not tag: tag = "v7.9.5"
+        ver, rel = tag.lstrip("v"), f"{tag}-switch"
+        rel_ex = subprocess.run(["gh","release","view",rel,"--repo",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
+        if rel_ex and not force: sys.exit(0)
+
+        wk = "/tmp/nj_b"
+        shutil.rmtree(wk, ignore_errors=True); os.makedirs(f"{wk}/app/romfs", exist_ok=True)
+
+        subprocess.run(["git","clone","--depth","1",f"https://github.com/{repo}.git",f"{wk}/fork"], check=True)
+        for req in ("rubylight_pair.hpp","stream_engine.hpp","main.cpp"):
+          ms = [p for p in walk_s(f"{wk}/fork") if os.path.basename(p).lower() in (req, req+".txt")]
+          if not ms: raise FileNotFoundError(f"Missing switch-nx/{req} in {repo}!")
+          shutil.copy2(next(iter(ms)), f"{wk}/app/{req}")
+
+        open(f"{wk}/b.svg","w").write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600"><path fill="#000000" d="M538,278 L508,272 C492,254 464,250 440,262 C424,270 410,275 394,274 C362,202 288,132 152,98 C210,152 254,214 268,276 C190,280 108,292 46,310 L124,318 L64,352 C142,344 210,330 268,316 C254,376 218,434 162,486 C264,452 350,384 396,310 C438,308 476,298 506,286 Z"/></svg>')
+        subprocess.run(["rsvg-convert","-w","1024","-h","1024",f"{wk}/b.svg","-o",f"{wk}/b.png"], check=True)
+        bm = Image.open(f"{wk}/b.png").convert("RGBA").getchannel("A"); cr = bm.crop(bm.getbbox()); cw, ch = cr.size
+        def mk_i(sz, bg, fg):
+          cv = Image.new("RGBA",(sz,sz),bg); sc = min((sz*0.82)/cw,(sz*0.82)/ch); nw, nh = max(1,round(cw*sc)), max(1,round(ch*sc))
+          ly = Image.new("RGBA",(nw,nh),fg+(0,)); ly.putalpha(cr.resize((nw,nh),Image.Resampling.LANCZOS)); cv.alpha_composite(ly,((sz-nw)//2,(sz-nh)//2)); return cv
+        mk_i(256,(168,20,46,255),(11,6,9)).convert("RGB").save(f"{wk}/app/icon.jpg",format="JPEG",quality=95,subsampling=2)
+        mk_i(256,(168,20,46,255),(11,6,9)).save(f"{wk}/icon.png",format="PNG")
+        mk_i(128,(0,0,0,0),(228,38,68)).save(f"{wk}/app/romfs/logo.png",format="PNG")
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
+
+        subprocess.run(["git","clone","https://github.com/natinusala/borealis.git",f"{wk}/brls"], check=True)
+        for br in ("HEAD","origin/legacy","origin/master"):
+          subprocess.run(["git","checkout",br], cwd=f"{wk}/brls", check=False)
+          if any(os.path.basename(p)=="select_list_item.hpp" for p in walk_s(f"{wk}/brls")): break
+        gm = f"{wk}/brls/.gitmodules"
+        if os.path.exists(gm):
+          subprocess.run(["git","submodule","init"], cwd=f"{wk}/brls", check=False)
+          for sm in re.findall(r"path\s*=\s*(\S+)", open(gm).read()):
+            if "glfw" not in sm.lower() and "pulsar" not in sm.lower():
+              subprocess.run(["git","submodule","update","--init","--recursive",sm], cwd=f"{wk}/brls", check=False)
+        if os.path.exists(f"{wk}/brls/resources"):
+          shutil.copytree(f"{wk}/brls/resources", f"{wk}/app/romfs", dirs_exist_ok=True)
+          shutil.copytree(f"{wk}/brls/resources", f"{wk}/app/romfs/borealis", dirs_exist_ok=True)
+
+        # Fix HOS 22 libnx API renames in Borealis (plInitialize, swkbdConfigSetStringLenMax, PsmChargerType)
+        for p in walk_s(f"{wk}/brls/library"):
+          if p.endswith((".cpp",".hpp",".c")):
+            t = open(p,errors="ignore").read()
+            nt = re.sub(r"\bplInitialize\s*\(\s*\)","plInitialize(PlServiceType_User)",t)
+            nt = nt.replace("swkbdConfigSetStringLenMaxExt","swkbdConfigSetStringLenMax")
+            nt = re.sub(r"\bChargerType\b","PsmChargerType",nt).replace("ChargerType_","PsmChargerType_")
+            if os.path.basename(p)=="switch_audio.cpp":
+              nt = '#include <borealis/platforms/switch/switch_audio.hpp>\nnamespace brls{SwitchAudioPlayer::SwitchAudioPlayer(){}SwitchAudioPlayer::~SwitchAudioPlayer(){}bool SwitchAudioPlayer::load(enum Sound){return true;}bool SwitchAudioPlayer::play(enum Sound){return true;}}\n'
+            if nt!=t: open(p,"w").write(nt)
+
+        th_hp = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="theme.hpp")
+        th_cp = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="theme.cpp")
+        th_h = open(th_hp).read(); open(th_hp,"w").write(re.sub(r"\b(private|protected)\s*:","public:",th_h))
+        ra = [f"t.{k}={v};" for k,v in (("backgroundColorRGB","nvgRGB(br,bg,bb)"),("sidebarColor","nvgRGB(sr,sg,sb)"),("highlightBackgroundColor","nvgRGB(38,14,23)"),("highlightColor1","nvgRGB(ar,ag,ab)"),("highlightColor2","nvgRGB(138,16,38)"),("activeTabColor","nvgRGB(ar,ag,ab)"),("listItemValueColor","nvgRGB(240,68,98)"),("headerRectangleColor","nvgRGB(ar,ag,ab)"),("textColor","nvgRGB(245,236,239)"),("descriptionColor","nvgRGB(164,134,144)"),("listItemSeparatorColor","nvgRGBA(214,31,60,42)"),("sidebarSeparatorColor","nvgRGBA(214,31,60,36)")) if k in th_h]
+        open(th_cp,"a").write(f"\nvoid njSetRubyVariant(int v){{int br=v==1?0:(v==2?18:11),bg=v==1?0:6,bb=v==1?0:9,sr=v==1?9:19,sg=v==1?4:9,sb=v==1?7:14,ar=v==2?255:218,ag=v==2?58:32,ab=v==2?92:62;for(auto* p:{{&brls::Theme::lightTheme,&brls::Theme::darkTheme}}){{auto& t=*p;*t.backgroundColor=br/255.f;*(t.backgroundColor+1)=bg/255.f;*(t.backgroundColor+2)=bb/255.f;{' '.join(ra)}}}}}\n")
+
+        # Expose View::actions safely (no brace regex!) + inject Touchscreen Tap/Scroll into application.cpp
+        vh_p = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="view.hpp")
+        vc_p = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="view.cpp")
+        ac_p = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="application.cpp")
+        open(vh_p,"w").write(re.sub(r"\b(private|protected)\s*:","public:",open(vh_p).read()))
+        open(vc_p,"w").write("struct NjH{brls::View* v;int x,y,w,h;};std::vector<NjH> g_nh;\n"+re.sub(r"(void\s+View::frame\s*\([^{]*\{)",r"\1 if(!this->isHidden()&&this->getWidth()>0)g_nh.push_back({this,this->getX(),this->getY(),(int)this->getWidth(),(int)this->getHeight()});",open(vc_p).read(),count=1))
+        thk = r'\1 {static bool td=false,dg=false;static int sx=0,sy=0,ly=0;HidTouchScreenState ts{};auto fk=[](Key k){for(View* v=Application::currentFocus;v;v=v->getParent())for(auto& a:v->actions)if(a.key==k&&a.available)return a.actionListener();return false;};if(hidGetTouchScreenStates(&ts,1)&&ts.count>0){int tx=(*ts.touches).x,ty=(*ts.touches).y;if(!td){td=true;dg=false;sx=tx;sy=ty;ly=ty;for(int i=(int)g_nh.size()-1;i>=0;i--){auto& h=g_nh.at((size_t)i);if(h.v->isFocusable()&&tx>=h.x&&tx<=h.x+h.w&&ty>=h.y&&ty<=h.y+h.h){if(Application::currentFocus!=h.v)Application::giveFocus(h.v);break;}}}else if(abs(ty-ly)>=42){dg=true;Application::navigate(ty<ly?FocusDirection::DOWN:FocusDirection::UP);ly=ty;}}else if(td){td=false;if(!dg){if(sy>=655&&sx>=880&&sx<=1140){if(!fk(Key::B)&&Application::viewStack.size()>1)Application::popView();}else if(sx>=380||Application::viewStack.size()>1)fk(Key::A);}}}'
+        open(ac_p,"w").write("#include <switch.h>\nstruct NjH{brls::View* v;int x,y,w,h;};extern std::vector<NjH> g_nh;\n"+re.sub(r"(glfwPollEvents\s*\(\s*\)\s*;)",thk,re.sub(r"(void\s+Application::frame\s*\(\s*\)\s*\{)",r"\1 g_nh.clear();",open(ac_p).read(),count=1),count=1))
+
+        subprocess.run(["git","clone","--depth","1","https://github.com/antoinebou12/Artemis-Switch.git",f"{wk}/ts"], check=True)
+        subprocess.run(["git","submodule","update","--init","--recursive","extern/moonlight-common-c"], cwd=f"{wk}/ts", check=True)
+        shutil.copytree(f"{wk}/ts/extern/moonlight-common-c", f"{wk}/mlc"); shutil.rmtree(f"{wk}/ts")
+        lh = open(f"{wk}/mlc/src/Limelight.h",errors="ignore").read()
+        open(f"{wk}/app/nj_gen.h","w").write(f'#pragma once\n#ifndef SPECIAL_FLAG\n#define SPECIAL_FLAG 0x0400\n#endif\n#define NJ_VER "{ver}"\n#define NJ_GH "{repo}"\n#define NJ_SVF {1 if "supportedVideoFormats" in lh else 0}\n#define NJ_MOTION {1 if "LiSendControllerMotionEvent" in lh else 0}\n')
+
+        sh = "\n".join([
+          "#!/bin/bash","set -e","export DEVKITPRO=/opt/devkitpro",
+          "export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:/opt/devkitpro/portlibs/switch/bin:/usr/local/bin:/usr/bin:/bin",
+          "export CMAKE_POLICY_VERSION_MINIMUM=3.5",
+          "apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config git curl ca-certificates python3",
+          "sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/* 2>/dev/null || true",
+          'sed -i \'/\\[options\\]/a XferCommand = /usr/bin/curl -sSL -A "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0" -f --retry 3 -o %o %u\' /opt/devkitpro/pacman/etc/pacman.conf || true',
+          "dkp-pacman -Sy --noconfirm || true",
+          "for p in switch-dev switch-cmake switch-pkg-config switch-glfw switch-glm switch-glad switch-mesa switch-sdl2 switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-zlib switch-curl switch-mbedtls switch-ffmpeg switch-libopus nlohmann-json; do dkp-pacman -S --needed --noconfirm $p || true; done",
+          "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
+          "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
+          "python3 -c \"import os,subprocess,concurrent.futures as cf; ic={'/work/brls/library/include','/opt/devkitpro/libnx/include','/opt/devkitpro/portlibs/switch/include'}|{os.path.join(r,d) for r,ds,_ in os.walk('/work/brls/library') if not any(x in r for x in ('glfw','pulsar','test')) for d in ds if d in ('include','extern','nanovg','yoga','nlohmann','glad','tweeny')}; inc=[f'-I{x}' for x in sorted(ic)]; open('/work/inc.txt','w').write(' '.join(inc)); df=['-D__SWITCH__','-DBRLS_RESOURCES=\\\"romfs:/\\\"','-DYG_ENABLE_EVENTS','-DFMT_HEADER_ONLY=1','-O2','-march=armv8-a+crc+crypto','-mtune=cortex-a57','-mtp=soft','-fPIE','-ffunction-sections','-fdata-sections']; sr=[os.path.join(r,f) for r,_,fs in os.walk('/work/brls/library/lib') if not any(x in r for x in ('glfw/src','fmt/test','yoga/tests','pulsar')) for f in fs if f.endswith(('.cpp','.c'))]; os.makedirs('/work/bo',exist_ok=True); cp=lambda p:(subprocess.run((['aarch64-none-elf-gcc'] if p[1].endswith('.c') else ['aarch64-none-elf-g++','-std=gnu++17','-include','cstdint','-include','cstdio','-include','cstring','-fpermissive'])+df+inc+['-c',p[1],'-o',f'/work/bo/o_{p[0]}.o'],check=True),f'/work/bo/o_{p[0]}.o'); ob=[x[1] for x in cf.ThreadPoolExecutor(4).map(cp,enumerate(sr))]; subprocess.run(['aarch64-none-elf-ar','rcs','/work/libbrls.a']+ob,check=True)\"",
+          "MLC=$(find /work/mlc/build -name '*.a') && PA=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
+          "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fpermissive -I/work/app $(cat /work/inc.txt) -DFMT_HEADER_ONLY=1 -DBRLS_RESOURCES='\"romfs:/\"' -D__SWITCH__ -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--gc-sections -Wl,--start-group /work/libbrls.a $MLC $PA -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
+          f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
+        ])
+        open(f"{wk}/b.sh","w").write(sh); os.chmod(f"{wk}/b.sh",0o755)
+        pr = subprocess.run(["docker","run","--rm","-v",f"{wk}:/work","-w","/work","devkitpro/devkita64:latest","/bin/bash","/work/b.sh"], capture_output=True, text=True)
+        if pr.returncode != 0:
+          print("=== DOCKER COMPILER ERROR ===\n" + pr.stdout[-3500:] + "\n" + pr.stderr[-3500:]); sys.exit(pr.returncode)
+
+        nro_s, zp_s = f"{wk}/nightjar.nro", f"{wk}/nightjar-switch.zip"
+        sgh = json.dumps({"url":f"https://api.github.com/repos/{repo}/releases","assets":[{"name":"nightjar-switch.zip","path":"/"},{"name":"nightjar.nro","path":"/switch/nightjar/nightjar.nro"}]},indent=2)
+        inf = json.dumps({"title":"Nightjar","author":"Ramazan Kara","category":"app","version":ver,"url":"https://github.com/RamazanKara/nightjar","license":"GPL-3.0","description":f"Nightjar {tag} + Rubylight Switch Client"},indent=2)
+        with zipfile.ZipFile(zp_s,"w",zipfile.ZIP_DEFLATED) as zf:
+          zf.write(nro_s,"switch/nightjar/nightjar.nro"); zf.write(f"{wk}/icon.png","switch/.get/packages/nightjar/icon.png")
+          zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
+          zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: switch/.get/packages/nightjar/icon.png\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
+
+        notes = f"Nightjar {tag} + Rubylight Switch (.nro) built on natinusala/borealis (Moody Deep Ruby theme, controller button prompts + touchscreen, NVTEGRA H.264/HEVC, 5-stage PIN pairing, Auto-MTU 1024)."
+        if rel_ex:
+          subprocess.run(["gh","release","upload",rel,zp_s,nro_s,"--clobber","--repo",repo], check=True)
+          subprocess.run(["gh","release","edit",rel,"--repo",repo,"--latest","--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
+        else:
+          subprocess.run(["gh","release","create",rel,"--repo",repo,"--target","main","--latest",zp_s,nro_s,"--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
+        print("SUCCESS:", rel)
+# === END OF WORKFLOW ===
