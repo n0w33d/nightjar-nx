@@ -36,11 +36,16 @@ jobs:
         hd = {"User-Agent":"nj-nx","Accept":"application/vnd.github+json"}
         if tok: hd["Authorization"] = f"Bearer {tok}"
 
+        # 1. Strict stable SemVer release resolution for RamazanKara/nightjar
         tag = ""
         try:
-          tag = (json.loads(urllib.request.urlopen(urllib.request.Request("https://api.github.com/repos/RamazanKara/nightjar/releases/latest",headers=hd),timeout=20).read().decode()).get("tag_name") or "").strip()
+          d = json.loads(urllib.request.urlopen(urllib.request.Request("https://api.github.com/repos/RamazanKara/nightjar/releases/latest",headers=hd),timeout=20).read().decode())
+          if not d.get("prerelease") and not d.get("draft"): tag = (d.get("tag_name") or "").strip()
         except Exception: pass
-        if not tag: tag = "v7.9.5"
+        if not tag:
+          ls = subprocess.check_output(["git","ls-remote","--tags","--refs","--sort=v:refname","https://github.com/RamazanKara/nightjar.git","v*"],text=True).splitlines()
+          sem = [l.split("refs/tags/").pop().strip() for l in ls if re.search(r"refs/tags/v\d+\.\d+\.\d+$", l.strip())]
+          tag = sem.pop() if sem else "v7.9.5"
         ver, rel = tag.lstrip("v"), f"{tag}-switch"
         rel_ex = subprocess.run(["gh","release","view",rel,"--repo",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
         if rel_ex and not force: sys.exit(0)
@@ -65,10 +70,23 @@ jobs:
         mk_i(128,(0,0,0,0),(228,38,68)).save(f"{wk}/app/romfs/logo.png",format="PNG")
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{wk}/app/romfs/key.pem","-out",f"{wk}/app/romfs/client.pem","-days","3650","-nodes","-subj","/CN=NVIDIA GameStream Client"], check=True)
 
-        subprocess.run(["git","clone","https://github.com/natinusala/borealis.git",f"{wk}/brls"], check=True)
-        for br in ("HEAD","origin/legacy","origin/master"):
-          subprocess.run(["git","checkout",br], cwd=f"{wk}/brls", check=False)
-          if any(os.path.basename(p)=="select_list_item.hpp" for p in walk_s(f"{wk}/brls")): break
+        # 2. ABI-Verified Stable Branch Selector for natinusala/borealis (skips broken 'yoga' HEAD!)
+        subprocess.run(["git","clone","--no-single-branch","--depth","1","https://github.com/natinusala/borealis.git",f"{wk}/brls"], check=True)
+        rem_brs = [b.strip() for b in subprocess.check_output(["git","branch","-r"],cwd=f"{wk}/brls",text=True).splitlines() if "->" not in b and "yoga" not in b.lower()]
+        cands = ["origin/master","origin/legacy","origin/main"] + [b for b in rem_brs if b not in ("origin/master","origin/legacy","origin/main")]
+        picked = ""
+        for br in cands:
+          if subprocess.run(["git","checkout","-f",br], cwd=f"{wk}/brls", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0: continue
+          vh_list = [p for p in walk_s(f"{wk}/brls") if os.path.basename(p)=="view.hpp"]
+          has_sli = any(os.path.basename(p)=="select_list_item.hpp" for p in walk_s(f"{wk}/brls"))
+          if vh_list and has_sli:
+            vtxt = open(vh_list[0],errors="ignore").read()
+            if "setBoundaries" in vtxt and "getWidth" in vtxt:
+              picked = br; break
+        if not picked: raise RuntimeError("No stable Borealis branch matched the View::setBoundaries ABI contract!")
+        b_sha = subprocess.check_output(["git","rev-parse","--short","HEAD"],cwd=f"{wk}/brls",text=True).strip()
+        print(f"Selected verified stable Borealis branch: {picked} ({b_sha})")
+
         gm = f"{wk}/brls/.gitmodules"
         if os.path.exists(gm):
           subprocess.run(["git","submodule","init"], cwd=f"{wk}/brls", check=False)
@@ -79,12 +97,10 @@ jobs:
           shutil.copytree(f"{wk}/brls/resources", f"{wk}/app/romfs", dirs_exist_ok=True)
           shutil.copytree(f"{wk}/brls/resources", f"{wk}/app/romfs/borealis", dirs_exist_ok=True)
 
-        # Fix HOS 22 libnx API renames in Borealis (plInitialize, swkbdConfigSetStringLenMax, PsmChargerType)
         for p in walk_s(f"{wk}/brls/library"):
           if p.endswith((".cpp",".hpp",".c")):
             t = open(p,errors="ignore").read()
-            nt = re.sub(r"\bplInitialize\s*\(\s*\)","plInitialize(PlServiceType_User)",t)
-            nt = nt.replace("swkbdConfigSetStringLenMaxExt","swkbdConfigSetStringLenMax")
+            nt = re.sub(r"\bplInitialize\s*\(\s*\)","plInitialize(PlServiceType_User)",t).replace("swkbdConfigSetStringLenMaxExt","swkbdConfigSetStringLenMax")
             nt = re.sub(r"\bChargerType\b","PsmChargerType",nt).replace("ChargerType_","PsmChargerType_")
             if os.path.basename(p)=="switch_audio.cpp":
               nt = '#include <borealis/platforms/switch/switch_audio.hpp>\nnamespace brls{SwitchAudioPlayer::SwitchAudioPlayer(){}SwitchAudioPlayer::~SwitchAudioPlayer(){}bool SwitchAudioPlayer::load(enum Sound){return true;}bool SwitchAudioPlayer::play(enum Sound){return true;}}\n'
@@ -96,7 +112,6 @@ jobs:
         ra = [f"t.{k}={v};" for k,v in (("backgroundColorRGB","nvgRGB(br,bg,bb)"),("sidebarColor","nvgRGB(sr,sg,sb)"),("highlightBackgroundColor","nvgRGB(38,14,23)"),("highlightColor1","nvgRGB(ar,ag,ab)"),("highlightColor2","nvgRGB(138,16,38)"),("activeTabColor","nvgRGB(ar,ag,ab)"),("listItemValueColor","nvgRGB(240,68,98)"),("headerRectangleColor","nvgRGB(ar,ag,ab)"),("textColor","nvgRGB(245,236,239)"),("descriptionColor","nvgRGB(164,134,144)"),("listItemSeparatorColor","nvgRGBA(214,31,60,42)"),("sidebarSeparatorColor","nvgRGBA(214,31,60,36)")) if k in th_h]
         open(th_cp,"a").write(f"\nvoid njSetRubyVariant(int v){{int br=v==1?0:(v==2?18:11),bg=v==1?0:6,bb=v==1?0:9,sr=v==1?9:19,sg=v==1?4:9,sb=v==1?7:14,ar=v==2?255:218,ag=v==2?58:32,ab=v==2?92:62;for(auto* p:{{&brls::Theme::lightTheme,&brls::Theme::darkTheme}}){{auto& t=*p;*t.backgroundColor=br/255.f;*(t.backgroundColor+1)=bg/255.f;*(t.backgroundColor+2)=bb/255.f;{' '.join(ra)}}}}}\n")
 
-        # Expose View::actions safely (no brace regex!) + inject Touchscreen Tap/Scroll into application.cpp
         vh_p = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="view.hpp")
         vc_p = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="view.cpp")
         ac_p = next(p for p in walk_s(f"{wk}/brls/library") if os.path.basename(p)=="application.cpp")
@@ -122,7 +137,7 @@ jobs:
           "for p in switch-dev switch-cmake switch-pkg-config switch-glfw switch-glm switch-glad switch-mesa switch-sdl2 switch-freetype switch-harfbuzz switch-bzip2 switch-libpng switch-libjpeg-turbo switch-zlib switch-curl switch-mbedtls switch-ffmpeg switch-libopus nlohmann-json; do dkp-pacman -S --needed --noconfirm $p || true; done",
           "dkp-pacman -Rdd --noconfirm switch-enet 2>/dev/null || true && rm -rf /opt/devkitpro/portlibs/switch/include/enet /opt/devkitpro/portlibs/switch/lib/libenet*",
           "cd /work/mlc && cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM_SWITCH=ON -DBUILD_SHARED_LIBS=OFF -DUSE_MBEDTLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_C_FLAGS='-D__SWITCH__ -I/opt/devkitpro/libnx/include -I/opt/devkitpro/portlibs/switch/include' && cmake --build build --parallel $(nproc)",
-          "python3 -c \"import os,subprocess,concurrent.futures as cf; ic={'/work/brls/library/include','/opt/devkitpro/libnx/include','/opt/devkitpro/portlibs/switch/include'}|{os.path.join(r,d) for r,ds,_ in os.walk('/work/brls/library') if not any(x in r for x in ('glfw','pulsar','test')) for d in ds if d in ('include','extern','nanovg','yoga','nlohmann','glad','tweeny')}; inc=[f'-I{x}' for x in sorted(ic)]; open('/work/inc.txt','w').write(' '.join(inc)); df=['-D__SWITCH__','-DBRLS_RESOURCES=\\\"romfs:/\\\"','-DYG_ENABLE_EVENTS','-DFMT_HEADER_ONLY=1','-O2','-march=armv8-a+crc+crypto','-mtune=cortex-a57','-mtp=soft','-fPIE','-ffunction-sections','-fdata-sections']; sr=[os.path.join(r,f) for r,_,fs in os.walk('/work/brls/library/lib') if not any(x in r for x in ('glfw/src','fmt/test','yoga/tests','pulsar')) for f in fs if f.endswith(('.cpp','.c'))]; os.makedirs('/work/bo',exist_ok=True); cp=lambda p:(subprocess.run((['aarch64-none-elf-gcc'] if p[1].endswith('.c') else ['aarch64-none-elf-g++','-std=gnu++17','-include','cstdint','-include','cstdio','-include','cstring','-fpermissive'])+df+inc+['-c',p[1],'-o',f'/work/bo/o_{p[0]}.o'],check=True),f'/work/bo/o_{p[0]}.o'); ob=[x[1] for x in cf.ThreadPoolExecutor(4).map(cp,enumerate(sr))]; subprocess.run(['aarch64-none-elf-ar','rcs','/work/libbrls.a']+ob,check=True)\"",
+          "python3 -c \"import os,subprocess,concurrent.futures as cf; ic={'/work/brls/library/include','/opt/devkitpro/libnx/include','/opt/devkitpro/portlibs/switch/include'}|{os.path.join(r,d) for r,ds,_ in os.walk('/work/brls/library') if not any(x in r for x in ('glfw','pulsar','test')) for d in ds if d in ('include','extern','nanovg','yoga','nlohmann','glad','tweeny')}; inc=[f'-I{x}' for x in sorted(ic)]; open('/work/inc.txt','w').write(' '.join(inc)); df=['-D__SWITCH__','-DBRLS_RESOURCES=\\\"romfs:/\\\"','-DFMT_HEADER_ONLY=1','-O2','-march=armv8-a+crc+crypto','-mtune=cortex-a57','-mtp=soft','-fPIE','-ffunction-sections','-fdata-sections']; sr=[os.path.join(r,f) for r,_,fs in os.walk('/work/brls/library/lib') if not any(x in r for x in ('glfw/src','desktop','sdl','fmt/test','yoga/tests','pulsar')) for f in fs if f.endswith(('.cpp','.c'))]; os.makedirs('/work/bo',exist_ok=True); cp=lambda p:(subprocess.run((['aarch64-none-elf-gcc'] if p[1].endswith('.c') else ['aarch64-none-elf-g++','-std=gnu++17','-include','cstdint','-include','cstdio','-include','cstring','-fpermissive'])+df+inc+['-c',p[1],'-o',f'/work/bo/o_{p[0]}.o'],check=True),f'/work/bo/o_{p[0]}.o'); ob=[x[1] for x in cf.ThreadPoolExecutor(4).map(cp,enumerate(sr))]; subprocess.run(['aarch64-none-elf-ar','rcs','/work/libbrls.a']+ob,check=True)\"",
           "MLC=$(find /work/mlc/build -name '*.a') && PA=$(find /opt/devkitpro/portlibs/switch/lib /opt/devkitpro/libnx/lib -maxdepth 1 -name 'lib*.a' ! -name '*SDL2main*' ! -name '*SDL2_test*' ! -name '*enet*' ! -name '*gtest*' ! -name '*gmock*')",
           "cd /work/app && aarch64-none-elf-g++ -std=gnu++20 -O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -fpermissive -I/work/app $(cat /work/inc.txt) -DFMT_HEADER_ONLY=1 -DBRLS_RESOURCES='\"romfs:/\"' -D__SWITCH__ -I/opt/devkitpro/portlibs/switch/include/SDL2 -I/work/mlc/src -I/work/mlc/enet/include main.cpp -specs=/opt/devkitpro/libnx/switch.specs -L/opt/devkitpro/libnx/lib -L/opt/devkitpro/portlibs/switch/lib -Wl,--gc-sections -Wl,--start-group /work/libbrls.a $MLC $PA -lnx -lm -lpthread -lstdc++ -Wl,--end-group -o nightjar.elf",
           f'nacptool --create "Nightjar" "Ramazan Kara" "{ver}" nightjar.nacp && elf2nro nightjar.elf /work/nightjar.nro --icon=icon.jpg --nacp=nightjar.nacp --romfsdir=romfs && chmod -R a+rwX /work',""
@@ -140,7 +155,7 @@ jobs:
           zf.writestr("config/sphaira/github/nightjar.json",sgh); zf.writestr("switch/.get/packages/nightjar/info.json",inf)
           zf.writestr("switch/.get/packages/nightjar/manifest.install","U: switch/nightjar/nightjar.nro\nU: switch/.get/packages/nightjar/icon.png\nU: config/sphaira/github/nightjar.json\n"); zf.writestr("info.json",inf)
 
-        notes = f"Nightjar {tag} + Rubylight Switch (.nro) built on natinusala/borealis (Moody Deep Ruby theme, controller button prompts + touchscreen, NVTEGRA H.264/HEVC, 5-stage PIN pairing, Auto-MTU 1024)."
+        notes = f"Nightjar {tag} + Rubylight Switch (.nro) built on verified stable natinusala/borealis ({picked}@{b_sha}, Moody Deep Ruby theme, controller button prompts + touchscreen, NVTEGRA H.264/HEVC)."
         if rel_ex:
           subprocess.run(["gh","release","upload",rel,zp_s,nro_s,"--clobber","--repo",repo], check=True)
           subprocess.run(["gh","release","edit",rel,"--repo",repo,"--latest","--title",f"Nightjar {tag} (Nintendo Switch)","--notes",notes], check=True)
